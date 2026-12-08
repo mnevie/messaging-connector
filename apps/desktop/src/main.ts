@@ -390,12 +390,18 @@ if (isSmokeMode) {
     }
   };
 
+  const requestedTimeoutMs = Number(process.env.MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS);
+  const smokeTimeoutMs =
+    Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs >= 10_000
+      ? Math.min(300_000, requestedTimeoutMs)
+      : 90_000;
+
   const timeout = setTimeout(() => {
-    console.error("Electron smoke timed out waiting for app.whenReady() / checks");
+    console.error(`Electron smoke timed out after ${smokeTimeoutMs}ms waiting for app.whenReady() / checks`);
     cleanupSmokeUserData();
     app.exit(1);
     setTimeout(() => process.exit(1), 500).unref();
-  }, 90_000);
+  }, smokeTimeoutMs);
 
   logSmokeDebug("waiting for app.whenReady");
   void app

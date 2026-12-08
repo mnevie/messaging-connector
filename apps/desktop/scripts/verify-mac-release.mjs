@@ -11,19 +11,22 @@ const args = process.argv.slice(2);
 const requireNotarization = args.includes("--require-notarization");
 const allowUnnotarizedSpctl = args.includes("--allow-unnotarized-spctl");
 
-function runCmd(cmd, cmdArgs, extraEnv = {}) {
+function runCmd(cmd, cmdArgs, extraEnv = {}, timeoutMs = 120_000) {
   const res = spawnSync(cmd, cmdArgs, {
     cwd: root,
     encoding: "utf8",
     shell: false,
-    timeout: 120_000,
+    timeout: timeoutMs,
     env: {
       ...process.env,
       ...extraEnv,
     },
   });
   if (res.error) {
-    throw res.error;
+    throw new Error(
+      `Command ${cmd} ${cmdArgs.join(" ")} failed (${res.error.message})\nstdout:\n${res.stdout ?? ""}\nstderr:\n${res.stderr ?? ""}`,
+      { cause: res.error },
+    );
   }
   return res;
 }
@@ -56,12 +59,20 @@ function assertSmokeJson(stdout, label, expectedArch) {
   console.log(`Release smoke passed (${label}): ${line}`);
 }
 
+function macDirSortOrder(name) {
+  if (name === "mac-arm64") return 0;
+  if (name === "mac-universal") return 1;
+  if (name === "mac-x64") return 2;
+  if (name === "mac") return 3;
+  return 4;
+}
+
 assert.ok(fs.existsSync(releaseDir), `Missing release directory: ${releaseDir}`);
 const macDirs = fs
   .readdirSync(releaseDir, { withFileTypes: true })
   .filter((entry) => entry.isDirectory() && entry.name.startsWith("mac"))
-  .map((entry) => path.join(releaseDir, entry.name))
-  .sort();
+  .sort((a, b) => macDirSortOrder(a.name) - macDirSortOrder(b.name) || a.name.localeCompare(b.name))
+  .map((entry) => path.join(releaseDir, entry.name));
 
 const appBundles = macDirs
   .map((dir) => path.join(dir, `${productName}.app`))
@@ -74,6 +85,7 @@ assert.ok(
 
 const verifiedArchs = new Set();
 const isArmHost = process.arch === "arm64";
+let rosettaChecked = false;
 
 for (const appPath of appBundles) {
   const relApp = path.relative(root, appPath);
@@ -108,25 +120,55 @@ for (const appPath of appBundles) {
     const smokeRes = runCmd(
       binPath,
       ["--disable-gpu"],
-      { MNEVIE_ELECTRON_SMOKE: "1", MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1" },
+      {
+        MNEVIE_ELECTRON_SMOKE: "1",
+        MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+        MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+      },
+      120_000,
     );
+    if (smokeRes.stderr.trim()) {
+      console.log(`[${relApp} arm64 stderr]\n${smokeRes.stderr.trim()}`);
+    }
     assertOk(smokeRes, `smoke arm64 ${relApp}`);
     assertSmokeJson(smokeRes.stdout, `${relApp} (arm64)`, "arm64");
     verifiedArchs.add("arm64");
   }
 
   if (archs.includes("x86_64")) {
+    if (isArmHost && !rosettaChecked) {
+      const rosettaProbe = runCmd("arch", ["-x86_64", "/usr/bin/true"], {}, 30_000);
+      assertOk(rosettaProbe, "Rosetta x86_64 pre-check (arch -x86_64 /usr/bin/true)");
+      console.log("Rosetta x86_64 pre-check passed (arch -x86_64 /usr/bin/true).");
+      rosettaChecked = true;
+    }
+
     const smokeRes = isArmHost
       ? runCmd(
           "arch",
           ["-x86_64", binPath, "--disable-gpu"],
-          { MNEVIE_ELECTRON_SMOKE: "1", MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1" },
+          {
+            MNEVIE_ELECTRON_SMOKE: "1",
+            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+          },
+          240_000,
         )
       : runCmd(
           binPath,
           ["--disable-gpu"],
-          { MNEVIE_ELECTRON_SMOKE: "1", MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1" },
+          {
+            MNEVIE_ELECTRON_SMOKE: "1",
+            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+          },
+          180_000,
         );
+    if (smokeRes.stderr.trim()) {
+      console.log(`[${relApp} x64 stderr]\n${smokeRes.stderr.trim()}`);
+    }
     assertOk(smokeRes, `smoke x64 ${relApp}`);
     assertSmokeJson(smokeRes.stdout, `${relApp} (x64)`, "x64");
     verifiedArchs.add("x64");
