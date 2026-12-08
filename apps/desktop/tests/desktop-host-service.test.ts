@@ -367,9 +367,9 @@ describe("DesktopHostService", () => {
         "whatsapp",
         "google-messages",
       ]);
-      expect(state.outgoing.map((s) => s.manifest.id)).toEqual(["mnevie"]);
+      expect(state.outgoing.map((s) => s.manifest.id)).toEqual(["mnevie", "local-brain"]);
       expect(state.incoming.every((s) => s.available && s.snapshot !== null)).toBe(true);
-      expect(state.outgoing[0]!.available).toBe(true);
+      expect(state.outgoing.every((s) => s.available && s.snapshot !== null)).toBe(true);
 
       const macGmsgSlot = state.incoming.find((s) => s.manifest.id === "google-messages")!;
       expect(macGmsgSlot.manifest.capabilities.chatFilters).toBe(true);
@@ -378,6 +378,13 @@ describe("DesktopHostService", () => {
         expect.objectContaining({
           incomingId: "google-messages",
           outgoingId: "mnevie",
+          enabled: true,
+        }),
+      );
+      expect(state.routes).toContainEqual(
+        expect.objectContaining({
+          incomingId: "google-messages",
+          outgoingId: "local-brain",
           enabled: true,
         }),
       );

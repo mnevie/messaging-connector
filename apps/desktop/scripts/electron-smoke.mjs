@@ -55,6 +55,12 @@ function assertSmokePayload(stdout, label, expectedArch) {
   assert.equal(payload.googleMessagesOk, true);
   assert.equal(payload.uiSandboxOk, true);
   assert.equal(payload.hostServiceOk, true);
+  assert.equal(payload.brainWorkerOk, true);
+  assert.equal(payload.connectorWorkerOk, true);
+  assert.equal(payload.localBrainOk, true);
+  assert.equal(payload.dualDestinationOk, true);
+  assert.equal(payload.messageChannelOk, true);
+  assert.equal(payload.vaultDekIsolatedOk, true);
   assert.equal(payload.sqliteEncryptionOk, true);
   assert.equal(payload.fts5Ok, true);
   assert.equal(payload.vectorBackendOk, true);

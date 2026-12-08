@@ -5,5 +5,5 @@
     "rootDir": "./src"
   },
   "include": ["src/**/*.ts", "src/ui/preload.cts"],
-  "exclude": ["src/ui/renderer.ts"]
+  "exclude": ["src/ui/renderer.ts", "src/**/*.test.ts"]
 }

@@ -9,7 +9,9 @@ export const ALLOWED_MNEVIE_PACKAGES = new Set([
   "@mnevie/ingestion-client",
   "@mnevie/connector-kit",
   "@mnevie/connector-core",
+  "@mnevie/brain-ports",
   "@mnevie/outgoing-mnevie",
+  "@mnevie/outgoing-local-brain",
   "@mnevie/incoming-apple-messages",
   "@mnevie/incoming-whatsapp",
   "@mnevie/incoming-google-messages",
@@ -135,6 +137,28 @@ const APPLE_MESSAGES_INTERNALS_PATTERNS = [
   },
 ];
 
+const FORBIDDEN_VAULT_SQLITE_PACKAGES = new Set([
+  "@mnevie/brain-storage-sqlite",
+  "better-sqlite3",
+  "better-sqlite3-multiple-ciphers",
+  "sqlite-vec",
+]);
+
+const VAULT_SQLITE_REFERENCE_PATTERNS = [
+  {
+    label: "direct Vault SQLite storage package reference",
+    regex: /@mnevie\/brain-storage-sqlite/,
+  },
+  {
+    label: "direct SqliteBrainStorage reference",
+    regex: /\bSqliteBrainStorage\b/,
+  },
+  {
+    label: "direct Vault SQLite database filename reference",
+    regex: /\bvault\.(?:sqlite|db)\b/i,
+  },
+];
+
 const E164_PHONE_REGEX = /(?<!\d)\+[1-9]\d{9,14}(?!\d)/g;
 
 function normalizeRel(root, file) {
@@ -199,6 +223,15 @@ function isLegacyJidScanTarget(relFile) {
   );
 }
 
+function isVaultSqliteIsolationTarget(relFile) {
+  return (
+    relFile.startsWith("packages/incoming-") ||
+    relFile.startsWith("packages/outgoing-") ||
+    relFile.startsWith("apps/desktop/src/ui/") ||
+    relFile.startsWith("apps/desktop/src/runtime/connector-worker")
+  );
+}
+
 function checkPackageNameAllowed(pkgName, relFile) {
   if (!pkgName) return;
   if (FORBIDDEN_APP_NAMES.has(pkgName)) {
@@ -221,6 +254,11 @@ function checkPackageNameAllowed(pkgName, relFile) {
     const incomingPkgDir = incomingDirMatch[1];
     const ownNpmPkg = `@mnevie/${incomingPkgDir}`;
     if (
+      pkgName === "@mnevie/brain-storage-sqlite"
+    ) {
+      throw new Error(`Forbidden direct Vault SQLite import in ${relFile}: ${pkgName}`);
+    }
+    if (
       pkgName === "@mnevie/ingestion-client" ||
       pkgName.startsWith("@mnevie/outgoing-") ||
       pkgName.startsWith("@mnevie/channel-") ||
@@ -241,6 +279,9 @@ function checkPackageNameAllowed(pkgName, relFile) {
   const outgoingDirMatch = relFile.match(/^packages\/(outgoing-[^/]+)\//);
   if (outgoingDirMatch) {
     const ownNpmPkg = `@mnevie/${outgoingDirMatch[1]}`;
+    if (FORBIDDEN_VAULT_SQLITE_PACKAGES.has(pkgName)) {
+      throw new Error(`Forbidden direct Vault SQLite import in ${relFile}: ${pkgName}`);
+    }
     if (
       pkgName.startsWith("@mnevie/incoming-") ||
       pkgName.startsWith("@mnevie/channel-") ||
@@ -250,6 +291,14 @@ function checkPackageNameAllowed(pkgName, relFile) {
     ) {
       throw new Error(`Forbidden incoming/cross-outgoing dependency in ${relFile}: ${pkgName}`);
     }
+  }
+
+  if (
+    (relFile.startsWith("apps/desktop/src/ui/") ||
+      relFile.startsWith("apps/desktop/src/runtime/connector-worker")) &&
+    FORBIDDEN_VAULT_SQLITE_PACKAGES.has(pkgName)
+  ) {
+    throw new Error(`Forbidden direct Vault SQLite import in ${relFile}: ${pkgName}`);
   }
 
   const inDesktopRuntimeOrUi =
@@ -363,6 +412,14 @@ export function checkBoundaries(root = ROOT) {
       }
       if (isAppleMessagesInternalsScanTarget(relFile)) {
         for (const { label, regex } of APPLE_MESSAGES_INTERNALS_PATTERNS) {
+          const hit = content.match(regex);
+          if (hit) {
+            throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);
+          }
+        }
+      }
+      if (isVaultSqliteIsolationTarget(relFile)) {
+        for (const { label, regex } of VAULT_SQLITE_REFERENCE_PATTERNS) {
           const hit = content.match(regex);
           if (hit) {
             throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);
