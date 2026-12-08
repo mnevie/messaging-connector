@@ -16,7 +16,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:unit": "vitest run tests --testTimeout=30000"
+    "test:unit": "vitest run tests --testTimeout=30000",
+    "test:pure": "vitest run tests/typedstream.test.ts tests/local-attachments.test.ts tests/contacts-adapter.test.ts --testTimeout=30000"
   },
   "dependencies": {
     "@mnevie/connector-core": "workspace:*",

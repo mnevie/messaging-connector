@@ -4,8 +4,12 @@ electronVersion: "45.6.0"
 asar: true
 asarUnpack:
   - "**/*.node"
+  - "**/*.dylib"
+  - "**/*.dll"
+  - "**/*.so"
 directories:
   output: release-smoke
+  buildResources: build
 files:
   - dist/**
   - package.json
@@ -15,7 +19,15 @@ extraResources:
 extraMetadata:
   main: dist/main.js
 mac:
-  target: dir
+  target:
+    - target: dir
+      arch:
+        - arm64
+        - x64
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
   identity: null
 win:
   target: dir

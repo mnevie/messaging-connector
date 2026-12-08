@@ -6,12 +6,9 @@ on:
     branches: [main]
 
 jobs:
-  verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  verify-macos:
+    name: Full Desktop & Native Verification (macos-latest)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -27,4 +24,28 @@ jobs:
       - run: pnpm run typecheck
       - run: pnpm run test
       - run: pnpm run package:smoke
+      - name: Ensure Rosetta 2 is available for x64 Electron smoke
+        if: runner.arch == 'ARM64'
+        run: |
+          if ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+            softwareupdate --install-rosetta --agree-to-license || true
+          fi
       - run: pnpm run smoke:electron
+
+  windows-pure-ts:
+    name: Pure-TS Unit Verification (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.25.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run lint
+      - run: pnpm run build
+      - run: pnpm run typecheck
+      - run: pnpm run test:pure

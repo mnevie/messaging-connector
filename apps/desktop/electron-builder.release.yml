@@ -4,6 +4,9 @@ electronVersion: "45.6.0"
 asar: true
 asarUnpack:
   - "**/*.node"
+  - "**/*.dylib"
+  - "**/*.dll"
+  - "**/*.so"
 directories:
   output: release
   buildResources: build
@@ -25,8 +28,14 @@ mac:
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.inherit.plist
   target:
-    - dmg
-    - zip
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
 win:
   target:
     - nsis

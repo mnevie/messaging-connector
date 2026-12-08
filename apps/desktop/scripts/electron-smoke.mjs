@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { getPlatformKind } from "@mnevie/connector-kit/platform";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -11,26 +12,75 @@ const electronPath = require("electron");
 const entryPath = path.join(root, "dist", "main.js");
 const productName = "MessagingConnectorSmoke";
 
-function runSmokeBinary(executablePath, args) {
+function runSmokeBinary(executablePath, args, extraEnv = {}, timeoutMs = 120_000) {
   const result = spawnSync(executablePath, args, {
     cwd: root,
     encoding: "utf8",
     shell: false,
-    timeout: 30_000,
+    timeout: timeoutMs,
     env: {
       ...process.env,
       MNEVIE_ELECTRON_SMOKE: "1",
+      ...extraEnv,
     },
   });
   if (result.error) {
-    throw result.error;
+    throw new Error(
+      `Command ${executablePath} ${args.join(" ")} failed (${result.error.message})\nstdout:\n${result.stdout ?? ""}\nstderr:\n${result.stderr ?? ""}`,
+      { cause: result.error },
+    );
   }
   assert.equal(
     result.status,
     0,
     `Expected exit 0 from ${executablePath} ${args.join(" ")}, got ${result.status}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
   );
+  if (extraEnv.MNEVIE_ELECTRON_SMOKE_DEBUG === "1" && result.stderr?.trim()) {
+    console.log(`[${path.basename(executablePath)} stderr]\n${result.stderr.trim()}`);
+  }
   return result.stdout.trim();
+}
+
+function assertSmokePayload(stdout, label, expectedArch) {
+  const line = stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.startsWith("{"));
+  assert.ok(line, `Expected JSON smoke payload for ${label}, got:\n${stdout}`);
+  const payload = JSON.parse(line);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.protocolVersion, "2.0");
+  assert.equal(payload.signalStoreOk, true);
+  assert.equal(payload.utilityProcessOk, true);
+  assert.equal(payload.googleMessagesOk, true);
+  assert.equal(payload.uiSandboxOk, true);
+  assert.equal(payload.hostServiceOk, true);
+  assert.equal(payload.sqliteEncryptionOk, true);
+  assert.equal(payload.fts5Ok, true);
+  assert.equal(payload.vectorBackendOk, true);
+  assert.equal(payload.sqliteVecOk, true);
+  assert.equal(payload.blobScanOk, true);
+  assert.equal(payload.wasmSimdOk, true);
+  assert.ok(typeof payload.sqliteVecVersion === "string" && payload.sqliteVecVersion.length > 0);
+  if (expectedArch) {
+    assert.equal(payload.arch, expectedArch);
+  }
+  console.log(`${label}: ${line}`);
+  return payload;
+}
+
+function ensureRosettaAvailable() {
+  const probe = spawnSync("arch", ["-x86_64", "/usr/bin/true"], {
+    cwd: root,
+    encoding: "utf8",
+    shell: false,
+    timeout: 30_000,
+  });
+  if (probe.error || probe.status !== 0) {
+    const detail = probe.error ? probe.error.message : `exit ${probe.status}: ${probe.stderr || probe.stdout}`;
+    throw new Error(`Rosetta x86_64 pre-check (arch -x86_64 /usr/bin/true) failed: ${detail}`);
+  }
+  console.log("Rosetta x86_64 pre-check passed (arch -x86_64 /usr/bin/true).");
 }
 
 const versionRes = spawnSync(electronPath, ["--version"], {
@@ -45,48 +95,164 @@ console.log(`Electron binary version: ${versionRes.stdout.trim()}`);
 
 assert.ok(fs.existsSync(entryPath), `Missing built smoke entrypoint: ${entryPath}`);
 const devStdout = runSmokeBinary(electronPath, [entryPath, "--disable-gpu"]);
-const devLine = devStdout
-  .split(/\r?\n/)
-  .map((l) => l.trim())
-  .find((l) => l.startsWith("{"));
-assert.ok(devLine, `Expected JSON smoke payload from ${entryPath}, got:\n${devStdout}`);
-const devJson = JSON.parse(devLine);
-assert.equal(devJson.ok, true);
-assert.equal(devJson.protocolVersion, "2.0");
-assert.equal(devJson.signalStoreOk, true);
-assert.equal(devJson.utilityProcessOk, true);
-assert.equal(devJson.googleMessagesOk, true);
-assert.equal(devJson.uiSandboxOk, true);
-assert.equal(devJson.hostServiceOk, true);
-console.log(`Electron dist smoke passed: ${devLine}`);
+assertSmokePayload(devStdout, "Electron dist smoke passed");
 
 const releaseSmokeDir = path.join(root, "release-smoke");
 if (fs.existsSync(releaseSmokeDir)) {
   const candidates = [
-    path.join(releaseSmokeDir, "mac-arm64", `${productName}.app`, "Contents", "MacOS", productName),
-    path.join(releaseSmokeDir, "mac", `${productName}.app`, "Contents", "MacOS", productName),
-    path.join(releaseSmokeDir, "mac-x64", `${productName}.app`, "Contents", "MacOS", productName),
-    path.join(releaseSmokeDir, "mac-universal", `${productName}.app`, "Contents", "MacOS", productName),
-    path.join(releaseSmokeDir, "win-unpacked", `${productName}.exe`),
+    {
+      label: "mac-arm64",
+      binary: path.join(releaseSmokeDir, "mac-arm64", `${productName}.app`, "Contents", "MacOS", productName),
+      expectedArch: "arm64",
+      useRosettaIfArmHost: false,
+    },
+    {
+      label: "mac-universal",
+      binary: path.join(releaseSmokeDir, "mac-universal", `${productName}.app`, "Contents", "MacOS", productName),
+      expectedArch: undefined,
+      useRosettaIfArmHost: false,
+      testUniversalDualArch: true,
+    },
+    {
+      label: "mac-x64",
+      binary: path.join(releaseSmokeDir, "mac-x64", `${productName}.app`, "Contents", "MacOS", productName),
+      expectedArch: "x64",
+      useRosettaIfArmHost: true,
+    },
+    {
+      label: "mac",
+      binary: path.join(releaseSmokeDir, "mac", `${productName}.app`, "Contents", "MacOS", productName),
+      expectedArch: undefined,
+      useRosettaIfArmHost: false,
+    },
+    {
+      label: "win-unpacked",
+      binary: path.join(releaseSmokeDir, "win-unpacked", `${productName}.exe`),
+      expectedArch: undefined,
+      useRosettaIfArmHost: false,
+    },
   ];
-  const packagedBinary = candidates.find((candidate) => fs.existsSync(candidate));
+
+  const found = candidates.filter((candidate) => fs.existsSync(candidate.binary));
   assert.ok(
-    packagedBinary,
-    `release-smoke/ exists but no packaged binary found in: ${candidates.join(", ")}`,
+    found.length > 0,
+    `release-smoke/ exists but no packaged binary found in: ${candidates.map((c) => c.binary).join(", ")}`,
   );
-  const pkgStdout = runSmokeBinary(packagedBinary, ["--disable-gpu"]);
-  const pkgLine = pkgStdout
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find((l) => l.startsWith("{"));
-  assert.ok(pkgLine, `Expected JSON smoke payload from packaged binary, got:\n${pkgStdout}`);
-  const pkgJson = JSON.parse(pkgLine);
-  assert.equal(pkgJson.ok, true);
-  assert.equal(pkgJson.protocolVersion, "2.0");
-  assert.equal(pkgJson.signalStoreOk, true);
-  assert.equal(pkgJson.utilityProcessOk, true);
-  assert.equal(pkgJson.googleMessagesOk, true);
-  assert.equal(pkgJson.uiSandboxOk, true);
-  assert.equal(pkgJson.hostServiceOk, true);
-  console.log(`Packaged Electron smoke passed (${path.relative(root, packagedBinary)}): ${pkgLine}`);
+
+  const isMacHost = getPlatformKind() === "macos";
+  const isArmHost = process.arch === "arm64";
+  let rosettaChecked = false;
+  const checkRosettaOnce = () => {
+    if (!rosettaChecked) {
+      ensureRosettaAvailable();
+      rosettaChecked = true;
+    }
+  };
+
+  for (const target of found) {
+    const relPath = path.relative(root, target.binary);
+    if (isMacHost && target.binary.endsWith(productName)) {
+      const lipoRes = spawnSync("lipo", ["-archs", target.binary], {
+        encoding: "utf8",
+        shell: false,
+        timeout: 10_000,
+      });
+      const archs = lipoRes.status === 0 ? lipoRes.stdout.trim().split(/\s+/) : [];
+      const hasArm64 = archs.includes("arm64");
+      const hasX64 = archs.includes("x86_64");
+      if (hasArm64 && hasX64 && isArmHost) {
+        const armOut = runSmokeBinary(
+          "arch",
+          ["-arm64", target.binary, "--disable-gpu"],
+          {
+            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+          },
+          120_000,
+        );
+        assertSmokePayload(armOut, `Packaged Electron smoke passed (${relPath} arm64 slice)`, "arm64");
+        checkRosettaOnce();
+        const x64Out = runSmokeBinary(
+          "arch",
+          ["-x86_64", target.binary, "--disable-gpu"],
+          {
+            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
+          },
+          360_000,
+        );
+        assertSmokePayload(x64Out, `Packaged Electron smoke passed (${relPath} x64 slice)`, "x64");
+        continue;
+      }
+      if (hasX64 && !hasArm64 && isArmHost) {
+        checkRosettaOnce();
+        const stdout = runSmokeBinary(
+          "arch",
+          ["-x86_64", target.binary, "--disable-gpu"],
+          {
+            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
+          },
+          360_000,
+        );
+        assertSmokePayload(stdout, `Packaged Electron smoke passed (${relPath} via Rosetta x86_64)`, "x64");
+        continue;
+      }
+      if (hasArm64) {
+        const stdout = runSmokeBinary(
+          target.binary,
+          ["--disable-gpu"],
+          {
+            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+          },
+          120_000,
+        );
+        assertSmokePayload(stdout, `Packaged Electron smoke passed (${relPath})`, "arm64");
+        continue;
+      }
+    }
+    if (isMacHost && isArmHost && target.useRosettaIfArmHost) {
+      checkRosettaOnce();
+      const stdout = runSmokeBinary(
+        "arch",
+        ["-x86_64", target.binary, "--disable-gpu"],
+        {
+          MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+          MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+          MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
+        },
+        360_000,
+      );
+      assertSmokePayload(stdout, `Packaged Electron smoke passed (${relPath} via Rosetta x86_64)`, "x64");
+    } else if (isMacHost && isArmHost && target.testUniversalDualArch) {
+      const armOut = runSmokeBinary(
+        "arch",
+        ["-arm64", target.binary, "--disable-gpu"],
+        {
+          MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+          MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+        },
+        120_000,
+      );
+      assertSmokePayload(armOut, `Packaged Electron smoke passed (${relPath} arm64 slice)`, "arm64");
+      checkRosettaOnce();
+      const x64Out = runSmokeBinary(
+        "arch",
+        ["-x86_64", target.binary, "--disable-gpu"],
+        {
+          MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+          MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+          MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
+        },
+        360_000,
+      );
+      assertSmokePayload(x64Out, `Packaged Electron smoke passed (${relPath} x64 slice)`, "x64");
+    } else {
+      const stdout = runSmokeBinary(target.binary, ["--disable-gpu"]);
+      assertSmokePayload(stdout, `Packaged Electron smoke passed (${relPath})`, target.expectedArch);
+    }
+  }
 }

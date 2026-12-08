@@ -2,6 +2,13 @@ packages:
   - "apps/*"
   - "packages/*"
 nodeLinker: hoisted
+supportedArchitectures:
+  os:
+    - current
+  cpu:
+    - current
+    - x64
+    - arm64
 allowBuilds:
   "@whiskeysockets/baileys": true
   better-sqlite3-multiple-ciphers: true
