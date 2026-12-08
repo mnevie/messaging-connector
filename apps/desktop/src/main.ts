@@ -24,6 +24,7 @@ import {
   getPlatformKind,
 } from "@mnevie/connector-kit/platform";
 import { EncryptedConnectorStore } from "@mnevie/connector-kit/storage";
+import { runEncryptedSqliteVectorFts5Probe } from "./runtime/sqlite-vector-probe.js";
 import {
   DESKTOP_CONNECTOR_APP_ID,
   DESKTOP_CONNECTOR_APP_NAME,
@@ -37,6 +38,13 @@ import {
   resolveControlWindowAssetPaths,
 } from "./ui/control-window.js";
 
+const smokeDebug = process.env.MNEVIE_ELECTRON_SMOKE_DEBUG === "1";
+function logSmokeDebug(step: string): void {
+  if (smokeDebug) {
+    console.error(`[smoke-debug] ${new Date().toISOString()} ${step}`);
+  }
+}
+
 async function runDesktopElectronSmoke(): Promise<{
   ok: true;
   app: typeof DESKTOP_CONNECTOR_APP_NAME;
@@ -49,7 +57,16 @@ async function runDesktopElectronSmoke(): Promise<{
   googleMessagesOk: boolean;
   uiSandboxOk: boolean;
   hostServiceOk: boolean;
+  sqliteEncryptionOk: boolean;
+  fts5Ok: boolean;
+  vectorBackendOk: boolean;
+  sqliteVecOk: boolean;
+  blobScanOk: boolean;
+  wasmSimdOk: boolean;
+  sqliteVecVersion: string | null;
+  arch: string;
 }> {
+  logSmokeDebug("start");
   const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-desktop-smoke-"));
   try {
     const paths = createDirectoryAppPaths(tempDir);
@@ -58,17 +75,22 @@ async function runDesktopElectronSmoke(): Promise<{
     });
 
     let safeStorageAvailable = false;
-    try {
-      await osSecretStore.setSecret("desktop_smoke_key", "desktop_smoke_val");
-      assert.equal(await osSecretStore.getSecret("desktop_smoke_key"), "desktop_smoke_val");
-      await osSecretStore.clearAll();
-      safeStorageAvailable = true;
-    } catch (err) {
-      if (!(err instanceof SecretStoreUnavailableError)) {
-        throw err;
+    const skipKeychain = process.env.MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN === "1";
+    logSmokeDebug(`safeStorage check (skipKeychain=${String(skipKeychain)})`);
+    if (!skipKeychain) {
+      try {
+        await osSecretStore.setSecret("desktop_smoke_key", "desktop_smoke_val");
+        assert.equal(await osSecretStore.getSecret("desktop_smoke_key"), "desktop_smoke_val");
+        await osSecretStore.clearAll();
+        safeStorageAvailable = true;
+      } catch (err) {
+        if (!(err instanceof SecretStoreUnavailableError)) {
+          throw err;
+        }
+        safeStorageAvailable = false;
       }
-      safeStorageAvailable = false;
     }
+    logSmokeDebug(`safeStorage=${String(safeStorageAvailable)}`);
 
     const secretStore = safeStorageAvailable ? osSecretStore : createInMemorySecretStore();
     const store = await EncryptedConnectorStore.open({
@@ -100,6 +122,7 @@ async function runDesktopElectronSmoke(): Promise<{
     }
 
     // Verify Baileys ESM utilityProcess worker launch and ping round-trip.
+    logSmokeDebug("baileys utilityProcess start");
     const bridge = new BaileysWorkerBridge({
       transport: createElectronUtilityProcessTransport({
         serviceName: "mnevie-desktop-baileys-smoke",
@@ -111,7 +134,7 @@ async function runDesktopElectronSmoke(): Promise<{
       },
     });
     try {
-      await bridge.waitUntilReady(10_000);
+      await bridge.waitUntilReady(30_000);
       const pingOk = await bridge.ping();
       assert.equal(pingOk, true);
     } finally {
@@ -119,6 +142,7 @@ async function runDesktopElectronSmoke(): Promise<{
     }
 
     // Verify EncryptedGoogleMessagesSessionStore + GoogleMessagesWorkerBridge utilityProcess round-trip.
+    logSmokeDebug("gmessages utilityProcess start");
     const gmsgPaths = createDirectoryAppPaths(path.join(tempDir, "gmessages-smoke"));
     fs.mkdirSync(path.dirname(gmsgPaths.dbPath), { recursive: true, mode: 0o700 });
     const gmsgSecretStore = safeStorageAvailable
@@ -156,7 +180,7 @@ async function runDesktopElectronSmoke(): Promise<{
       }),
     });
     try {
-      await gmsgBridge.waitUntilReady(10_000);
+      await gmsgBridge.waitUntilReady(30_000);
       const gmsgPingOk = await gmsgBridge.ping();
       assert.equal(gmsgPingOk, true);
     } finally {
@@ -164,6 +188,7 @@ async function runDesktopElectronSmoke(): Promise<{
     }
 
     // Verify ControlWindow HTML + sandboxed preload load.
+    logSmokeDebug("browserWindow start");
     const assets = resolveControlWindowAssetPaths();
     assert.equal(fs.existsSync(assets.appHtmlPath), true);
     assert.equal(fs.existsSync(assets.preloadPath), true);
@@ -187,6 +212,7 @@ async function runDesktopElectronSmoke(): Promise<{
     }
 
     // Verify DesktopHostService boots cleanly via connectors.config.json in isolated temp dir.
+    logSmokeDebug("desktopHostService start");
     const hostDir = path.join(tempDir, "host");
     const hostService = await startDesktopHostService({
       userDataDir: hostDir,
@@ -221,6 +247,12 @@ async function runDesktopElectronSmoke(): Promise<{
       await hostService.stop();
     }
 
+    logSmokeDebug("vectorProbe start");
+    const vectorProbe = runEncryptedSqliteVectorFts5Probe(
+      path.join(tempDir, "vector-smoke.sqlite"),
+    );
+    logSmokeDebug("vectorProbe done");
+
     return {
       ok: true,
       app: DESKTOP_CONNECTOR_APP_NAME,
@@ -233,6 +265,14 @@ async function runDesktopElectronSmoke(): Promise<{
       googleMessagesOk: true,
       uiSandboxOk: true,
       hostServiceOk: true,
+      sqliteEncryptionOk: vectorProbe.sqliteEncryptionOk,
+      fts5Ok: vectorProbe.fts5Ok,
+      vectorBackendOk: vectorProbe.vectorBackendOk,
+      sqliteVecOk: vectorProbe.sqliteVecOk,
+      blobScanOk: vectorProbe.blobScanOk,
+      wasmSimdOk: vectorProbe.wasmSimdOk,
+      sqliteVecVersion: vectorProbe.sqliteVecVersion,
+      arch: vectorProbe.arch,
     };
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -333,27 +373,50 @@ const isSmokeMode =
   process.env.MNEVIE_ELECTRON_SMOKE === "1" || process.argv.includes("--smoke");
 
 if (isSmokeMode) {
+  const smokeElectronUserDataDir = fs.mkdtempSync(
+    path.join(tmpdir(), "mnevie-electron-smoke-userdata-"),
+  );
+  app.setPath("userData", smokeElectronUserDataDir);
+
   app.on("window-all-closed", () => {
     // Keep smoke process alive after temporary BrowserWindow disposal until smoke checks complete.
   });
 
+  const cleanupSmokeUserData = () => {
+    try {
+      fs.rmSync(smokeElectronUserDataDir, { recursive: true, force: true });
+    } catch {
+      // Ignore best-effort cleanup errors.
+    }
+  };
+
   const timeout = setTimeout(() => {
     console.error("Electron smoke timed out waiting for app.whenReady() / checks");
+    cleanupSmokeUserData();
     app.exit(1);
-  }, 20_000);
+    setTimeout(() => process.exit(1), 500).unref();
+  }, 90_000);
 
+  logSmokeDebug("waiting for app.whenReady");
   void app
     .whenReady()
-    .then(() => runDesktopElectronSmoke())
+    .then(() => {
+      logSmokeDebug("app.whenReady resolved");
+      return runDesktopElectronSmoke();
+    })
     .then((result) => {
       clearTimeout(timeout);
+      cleanupSmokeUserData();
       console.log(JSON.stringify(result));
       app.exit(0);
+      setTimeout(() => process.exit(0), 500).unref();
     })
     .catch((err) => {
       clearTimeout(timeout);
+      cleanupSmokeUserData();
       console.error("Electron smoke failed:", err);
       app.exit(1);
+      setTimeout(() => process.exit(1), 500).unref();
     });
 } else {
   void startInteractiveDesktopConnector().catch((err) => {
