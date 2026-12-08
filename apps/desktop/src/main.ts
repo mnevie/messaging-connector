@@ -373,16 +373,18 @@ const isSmokeMode =
   process.env.MNEVIE_ELECTRON_SMOKE === "1" || process.argv.includes("--smoke");
 
 if (isSmokeMode) {
-  const smokeElectronUserDataDir = fs.mkdtempSync(
-    path.join(tmpdir(), "mnevie-electron-smoke-userdata-"),
-  );
-  app.setPath("userData", smokeElectronUserDataDir);
+  const exitAfterFlush = (stream: NodeJS.WriteStream, text: string, code: number): void => {
+    setTimeout(() => process.exit(code), 500).unref();
+    stream.write(text, () => {
+      process.exit(code);
+    });
+  };
 
-  app.on("window-all-closed", () => {
-    // Keep smoke process alive after temporary BrowserWindow disposal until smoke checks complete.
-  });
-
+  let smokeElectronUserDataDir: string | null = null;
   const cleanupSmokeUserData = () => {
+    if (!smokeElectronUserDataDir) {
+      return;
+    }
     try {
       fs.rmSync(smokeElectronUserDataDir, { recursive: true, force: true });
     } catch {
@@ -390,40 +392,54 @@ if (isSmokeMode) {
     }
   };
 
-  const requestedTimeoutMs = Number(process.env.MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS);
-  const smokeTimeoutMs =
-    Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs >= 10_000
-      ? Math.min(300_000, requestedTimeoutMs)
-      : 90_000;
+  try {
+    smokeElectronUserDataDir = fs.mkdtempSync(
+      path.join(tmpdir(), "mnevie-electron-smoke-userdata-"),
+    );
+    app.setPath("userData", smokeElectronUserDataDir);
 
-  const timeout = setTimeout(() => {
-    console.error(`Electron smoke timed out after ${smokeTimeoutMs}ms waiting for app.whenReady() / checks`);
-    cleanupSmokeUserData();
-    app.exit(1);
-    setTimeout(() => process.exit(1), 500).unref();
-  }, smokeTimeoutMs);
-
-  logSmokeDebug("waiting for app.whenReady");
-  void app
-    .whenReady()
-    .then(() => {
-      logSmokeDebug("app.whenReady resolved");
-      return runDesktopElectronSmoke();
-    })
-    .then((result) => {
-      clearTimeout(timeout);
-      cleanupSmokeUserData();
-      console.log(JSON.stringify(result));
-      app.exit(0);
-      setTimeout(() => process.exit(0), 500).unref();
-    })
-    .catch((err) => {
-      clearTimeout(timeout);
-      cleanupSmokeUserData();
-      console.error("Electron smoke failed:", err);
-      app.exit(1);
-      setTimeout(() => process.exit(1), 500).unref();
+    app.on("window-all-closed", () => {
+      // Keep smoke process alive after temporary BrowserWindow disposal until smoke checks complete.
     });
+
+    const requestedTimeoutMs = Number(process.env.MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS);
+    const smokeTimeoutMs =
+      Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs >= 10_000
+        ? Math.min(300_000, requestedTimeoutMs)
+        : 90_000;
+
+    const timeout = setTimeout(() => {
+      cleanupSmokeUserData();
+      exitAfterFlush(
+        process.stderr,
+        `Electron smoke timed out after ${smokeTimeoutMs}ms waiting for app.whenReady() / checks\n`,
+        1,
+      );
+    }, smokeTimeoutMs);
+
+    logSmokeDebug("waiting for app.whenReady");
+    void app
+      .whenReady()
+      .then(() => {
+        logSmokeDebug("app.whenReady resolved");
+        return runDesktopElectronSmoke();
+      })
+      .then((result) => {
+        clearTimeout(timeout);
+        cleanupSmokeUserData();
+        exitAfterFlush(process.stdout, `${JSON.stringify(result)}\n`, 0);
+      })
+      .catch((err) => {
+        clearTimeout(timeout);
+        cleanupSmokeUserData();
+        const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+        exitAfterFlush(process.stderr, `Electron smoke failed: ${detail}\n`, 1);
+      });
+  } catch (err) {
+    cleanupSmokeUserData();
+    const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+    exitAfterFlush(process.stderr, `Electron smoke initialization failed: ${detail}\n`, 1);
+  }
 } else {
   void startInteractiveDesktopConnector().catch((err) => {
     console.error(err);

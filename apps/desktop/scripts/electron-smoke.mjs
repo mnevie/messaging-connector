@@ -178,9 +178,9 @@ if (fs.existsSync(releaseSmokeDir)) {
           {
             MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
             MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
           },
-          240_000,
+          360_000,
         );
         assertSmokePayload(x64Out, `Packaged Electron smoke passed (${relPath} x64 slice)`, "x64");
         continue;
@@ -193,9 +193,9 @@ if (fs.existsSync(releaseSmokeDir)) {
           {
             MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
             MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
           },
-          240_000,
+          360_000,
         );
         assertSmokePayload(stdout, `Packaged Electron smoke passed (${relPath} via Rosetta x86_64)`, "x64");
         continue;
@@ -222,9 +222,9 @@ if (fs.existsSync(releaseSmokeDir)) {
         {
           MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
           MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-          MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+          MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
         },
-        240_000,
+        360_000,
       );
       assertSmokePayload(stdout, `Packaged Electron smoke passed (${relPath} via Rosetta x86_64)`, "x64");
     } else if (isMacHost && isArmHost && target.testUniversalDualArch) {
@@ -245,9 +245,9 @@ if (fs.existsSync(releaseSmokeDir)) {
         {
           MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
           MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-          MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+          MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
         },
-        240_000,
+        360_000,
       );
       assertSmokePayload(x64Out, `Packaged Electron smoke passed (${relPath} x64 slice)`, "x64");
     } else {

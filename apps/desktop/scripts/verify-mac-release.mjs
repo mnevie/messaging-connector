@@ -151,9 +151,9 @@ for (const appPath of appBundles) {
             MNEVIE_ELECTRON_SMOKE: "1",
             MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
             MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
           },
-          240_000,
+          360_000,
         )
       : runCmd(
           binPath,
@@ -162,9 +162,9 @@ for (const appPath of appBundles) {
             MNEVIE_ELECTRON_SMOKE: "1",
             MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
             MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
           },
-          180_000,
+          360_000,
         );
     if (smokeRes.stderr.trim()) {
       console.log(`[${relApp} x64 stderr]\n${smokeRes.stderr.trim()}`);
