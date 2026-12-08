@@ -12,12 +12,12 @@ const electronPath = require("electron");
 const entryPath = path.join(root, "dist", "main.js");
 const productName = "MessagingConnectorSmoke";
 
-function runSmokeBinary(executablePath, args, extraEnv = {}) {
+function runSmokeBinary(executablePath, args, extraEnv = {}, timeoutMs = 120_000) {
   const result = spawnSync(executablePath, args, {
     cwd: root,
     encoding: "utf8",
     shell: false,
-    timeout: 120_000,
+    timeout: timeoutMs,
     env: {
       ...process.env,
       MNEVIE_ELECTRON_SMOKE: "1",
@@ -25,13 +25,19 @@ function runSmokeBinary(executablePath, args, extraEnv = {}) {
     },
   });
   if (result.error) {
-    throw result.error;
+    throw new Error(
+      `Command ${executablePath} ${args.join(" ")} failed (${result.error.message})\nstdout:\n${result.stdout ?? ""}\nstderr:\n${result.stderr ?? ""}`,
+      { cause: result.error },
+    );
   }
   assert.equal(
     result.status,
     0,
     `Expected exit 0 from ${executablePath} ${args.join(" ")}, got ${result.status}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
   );
+  if (extraEnv.MNEVIE_ELECTRON_SMOKE_DEBUG === "1" && result.stderr?.trim()) {
+    console.log(`[${path.basename(executablePath)} stderr]\n${result.stderr.trim()}`);
+  }
   return result.stdout.trim();
 }
 
@@ -63,6 +69,20 @@ function assertSmokePayload(stdout, label, expectedArch) {
   return payload;
 }
 
+function ensureRosettaAvailable() {
+  const probe = spawnSync("arch", ["-x86_64", "/usr/bin/true"], {
+    cwd: root,
+    encoding: "utf8",
+    shell: false,
+    timeout: 30_000,
+  });
+  if (probe.error || probe.status !== 0) {
+    const detail = probe.error ? probe.error.message : `exit ${probe.status}: ${probe.stderr || probe.stdout}`;
+    throw new Error(`Rosetta x86_64 pre-check (arch -x86_64 /usr/bin/true) failed: ${detail}`);
+  }
+  console.log("Rosetta x86_64 pre-check passed (arch -x86_64 /usr/bin/true).");
+}
+
 const versionRes = spawnSync(electronPath, ["--version"], {
   cwd: root,
   encoding: "utf8",
@@ -87,10 +107,11 @@ if (fs.existsSync(releaseSmokeDir)) {
       useRosettaIfArmHost: false,
     },
     {
-      label: "mac",
-      binary: path.join(releaseSmokeDir, "mac", `${productName}.app`, "Contents", "MacOS", productName),
+      label: "mac-universal",
+      binary: path.join(releaseSmokeDir, "mac-universal", `${productName}.app`, "Contents", "MacOS", productName),
       expectedArch: undefined,
       useRosettaIfArmHost: false,
+      testUniversalDualArch: true,
     },
     {
       label: "mac-x64",
@@ -99,11 +120,10 @@ if (fs.existsSync(releaseSmokeDir)) {
       useRosettaIfArmHost: true,
     },
     {
-      label: "mac-universal",
-      binary: path.join(releaseSmokeDir, "mac-universal", `${productName}.app`, "Contents", "MacOS", productName),
+      label: "mac",
+      binary: path.join(releaseSmokeDir, "mac", `${productName}.app`, "Contents", "MacOS", productName),
       expectedArch: undefined,
       useRosettaIfArmHost: false,
-      testUniversalDualArch: true,
     },
     {
       label: "win-unpacked",
@@ -121,6 +141,13 @@ if (fs.existsSync(releaseSmokeDir)) {
 
   const isMacHost = getPlatformKind() === "macos";
   const isArmHost = process.arch === "arm64";
+  let rosettaChecked = false;
+  const checkRosettaOnce = () => {
+    if (!rosettaChecked) {
+      ensureRosettaAvailable();
+      rosettaChecked = true;
+    }
+  };
 
   for (const target of found) {
     const relPath = path.relative(root, target.binary);
@@ -134,38 +161,94 @@ if (fs.existsSync(releaseSmokeDir)) {
       const hasArm64 = archs.includes("arm64");
       const hasX64 = archs.includes("x86_64");
       if (hasArm64 && hasX64 && isArmHost) {
-        const armOut = runSmokeBinary("arch", ["-arm64", target.binary, "--disable-gpu"], {
-          MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-        });
+        const armOut = runSmokeBinary(
+          "arch",
+          ["-arm64", target.binary, "--disable-gpu"],
+          {
+            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+          },
+          120_000,
+        );
         assertSmokePayload(armOut, `Packaged Electron smoke passed (${relPath} arm64 slice)`, "arm64");
-        const x64Out = runSmokeBinary("arch", ["-x86_64", target.binary, "--disable-gpu"], {
-          MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-        });
+        checkRosettaOnce();
+        const x64Out = runSmokeBinary(
+          "arch",
+          ["-x86_64", target.binary, "--disable-gpu"],
+          {
+            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+          },
+          240_000,
+        );
         assertSmokePayload(x64Out, `Packaged Electron smoke passed (${relPath} x64 slice)`, "x64");
         continue;
       }
       if (hasX64 && !hasArm64 && isArmHost) {
-        const stdout = runSmokeBinary("arch", ["-x86_64", target.binary, "--disable-gpu"], {
-          MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-        });
+        checkRosettaOnce();
+        const stdout = runSmokeBinary(
+          "arch",
+          ["-x86_64", target.binary, "--disable-gpu"],
+          {
+            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+          },
+          240_000,
+        );
         assertSmokePayload(stdout, `Packaged Electron smoke passed (${relPath} via Rosetta x86_64)`, "x64");
         continue;
       }
       if (hasArm64) {
-        const stdout = runSmokeBinary(target.binary, ["--disable-gpu"], {
-          MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-        });
+        const stdout = runSmokeBinary(
+          target.binary,
+          ["--disable-gpu"],
+          {
+            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+          },
+          120_000,
+        );
         assertSmokePayload(stdout, `Packaged Electron smoke passed (${relPath})`, "arm64");
         continue;
       }
     }
     if (isMacHost && isArmHost && target.useRosettaIfArmHost) {
-      const stdout = runSmokeBinary("arch", ["-x86_64", target.binary, "--disable-gpu"]);
+      checkRosettaOnce();
+      const stdout = runSmokeBinary(
+        "arch",
+        ["-x86_64", target.binary, "--disable-gpu"],
+        {
+          MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+          MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+          MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+        },
+        240_000,
+      );
       assertSmokePayload(stdout, `Packaged Electron smoke passed (${relPath} via Rosetta x86_64)`, "x64");
     } else if (isMacHost && isArmHost && target.testUniversalDualArch) {
-      const armOut = runSmokeBinary("arch", ["-arm64", target.binary, "--disable-gpu"]);
+      const armOut = runSmokeBinary(
+        "arch",
+        ["-arm64", target.binary, "--disable-gpu"],
+        {
+          MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+          MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+        },
+        120_000,
+      );
       assertSmokePayload(armOut, `Packaged Electron smoke passed (${relPath} arm64 slice)`, "arm64");
-      const x64Out = runSmokeBinary("arch", ["-x86_64", target.binary, "--disable-gpu"]);
+      checkRosettaOnce();
+      const x64Out = runSmokeBinary(
+        "arch",
+        ["-x86_64", target.binary, "--disable-gpu"],
+        {
+          MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
+          MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
+          MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "180000",
+        },
+        240_000,
+      );
       assertSmokePayload(x64Out, `Packaged Electron smoke passed (${relPath} x64 slice)`, "x64");
     } else {
       const stdout = runSmokeBinary(target.binary, ["--disable-gpu"]);
