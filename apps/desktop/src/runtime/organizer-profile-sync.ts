@@ -10,6 +10,7 @@ import {
   constants as cryptoConstants,
   type KeyObject,
 } from "node:crypto";
+import { z } from "zod";
 import {
   AckPendingInboxRequestSchema,
   BoundedPersonPreferenceSchema,
@@ -35,6 +36,47 @@ import {
   type VaultRelationship,
 } from "@mnevie/brain-ports";
 import { MemoryOnlyInboxLearner } from "@mnevie/brain-memory";
+
+const CloudPendingInboxReplayItemSchema = z.object({
+  itemId: z.string().min(1),
+  organizerEventSeq: z.number().int().positive(),
+  kind: z.enum([
+    "ai_capture",
+    "email_forward",
+    "organizer_activity",
+    "calendar_change",
+    "contacts_change",
+    "profile_correction",
+  ]),
+  sourceDomain: z.string().min(1).optional(),
+  encryptionAlgorithm: z.string().min(1),
+  ciphertextB64: z.string().min(1).optional(),
+  encryptedPayload: z.string().min(1).optional(),
+  ephemeralPublicKey: z.string().min(1).nullable().optional(),
+  wrappedDek: z.string().min(1).nullable().optional(),
+  nonce: z.string().min(1).nullable().optional(),
+  payloadSha256: z.string().min(1).nullable().optional(),
+  recipientKeyFingerprint: z.string().nullable().optional(),
+  attachments: z.array(z.unknown()).optional(),
+  attachmentBlobRefs: z.array(z.string()).optional(),
+  occurredAt: z.string().min(1),
+  receivedAt: z.string().min(1),
+  deliveredAt: z.string().nullable().optional(),
+  firstAckedAt: z.string().nullable().optional(),
+  retainUntil: z.string().nullable().optional(),
+});
+
+const CloudPendingInboxReplayResponseSchema = z.object({
+  items: z.array(CloudPendingInboxReplayItemSchema),
+  afterSeq: z.number().int().nonnegative().optional(),
+  latestSeq: z.number().int().nonnegative().optional(),
+  highestAckedSeq: z.number().int().nonnegative().optional(),
+  backupWatermarkSeq: z.number().int().nonnegative().optional(),
+  hasMore: z.boolean().default(false),
+  nextAfterSeq: z.number().int().nonnegative().nullable().optional(),
+  nextCursor: z.string().min(1).nullable().optional(),
+});
+type CloudPendingInboxReplayItem = z.infer<typeof CloudPendingInboxReplayItemSchema>;
 import { StubInferencePort } from "@mnevie/brain-ports/stubs";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -328,13 +370,22 @@ function unwrapDekWithPrivateKey(params: {
 }
 
 export function decryptSealedPendingInboxPayload(params: {
-  item: Pick<
-    PendingInboxItemOutput,
-    "encryptedPayload" | "wrappedDek" | "ephemeralPublicKey" | "nonce" | "encryptionAlgorithm" | "payloadSha256"
-  >;
+  item: {
+    ciphertextB64?: string | null;
+    encryptedPayload?: string | null;
+    wrappedDek?: string | null;
+    ephemeralPublicKey?: string | null;
+    nonce?: string | null;
+    encryptionAlgorithm?: string | null;
+    payloadSha256?: string | null;
+  };
   recipientPrivateKeyPem: string;
 }): Record<string, unknown> {
-  const combined = Buffer.from(params.item.encryptedPayload, "base64");
+  const payloadB64 = params.item.ciphertextB64 ?? params.item.encryptedPayload;
+  if (!payloadB64) {
+    throw new Error("Pending inbox item is missing ciphertextB64 / encryptedPayload");
+  }
+  const combined = Buffer.from(payloadB64, "base64");
   if (params.item.payloadSha256) {
     const actualSha = createHash("sha256").update(combined).digest("hex");
     if (actualSha !== params.item.payloadSha256) {
@@ -665,18 +716,23 @@ export class OrganizerProfileSyncManager {
       if (!res.ok) {
         throw new Error(`GET /api/mobile/brain/inbox failed (${res.status})`);
       }
-      const batch = PendingInboxBatchSchema.parse(await res.json());
-      const { consumedCount } = await this.consumePendingInboxItems(batch.items);
+      const batchJson: unknown = await res.json();
+      const cloudParsed = CloudPendingInboxReplayResponseSchema.safeParse(batchJson);
+      const items: ReadonlyArray<CloudPendingInboxReplayItem | PendingInboxItemOutput> =
+        cloudParsed.success
+          ? cloudParsed.data.items
+          : PendingInboxBatchSchema.parse(batchJson).items;
+      const { consumedCount } = await this.consumePendingInboxItems(items);
 
       let maxSeq = baseSeq;
-      for (const item of batch.items) {
+      for (const item of items) {
         if (typeof item.organizerEventSeq === "number" && item.organizerEventSeq > maxSeq) {
           maxSeq = item.organizerEventSeq;
         }
       }
 
       let acked = false;
-      if (batch.items.length > 0 && maxSeq > baseSeq) {
+      if (items.length > 0 && maxSeq > baseSeq) {
         const ackPayload = AckPendingInboxRequestSchema.parse({
           deviceId: this.config.deviceId,
           vaultId: params?.vaultId ?? this.deps.getVaultId?.() ?? "default-vault",
@@ -701,7 +757,7 @@ export class OrganizerProfileSyncManager {
       }
 
       return {
-        fetchedCount: batch.items.length,
+        fetchedCount: items.length,
         consumedCount,
         highestSeq: maxSeq,
         acked,
@@ -715,27 +771,31 @@ export class OrganizerProfileSyncManager {
   }
 
   async consumePendingInboxItems(
-    items: ReadonlyArray<PendingInboxItemOutput | Record<string, unknown>>,
+    items: ReadonlyArray<CloudPendingInboxReplayItem | PendingInboxItemOutput | Record<string, unknown>>,
   ): Promise<{ consumedCount: number }> {
     let consumedCount = 0;
     const privPem = this.deps.getInboxPrivateKeyPem?.();
 
     for (const raw of items) {
-      if ("kind" in raw && raw.kind === "profile_correction" && !("encryptedPayload" in raw)) {
+      const hasSealedCiphertext =
+        ("ciphertextB64" in raw && typeof raw.ciphertextB64 === "string") ||
+        ("encryptedPayload" in raw && typeof raw.encryptedPayload === "string");
+
+      if ("kind" in raw && raw.kind === "profile_correction" && !hasSealedCiphertext) {
         const parsed = ProfileCorrectionPayloadSchema.parse(raw);
         await this.consumeProfileCorrectionPayload(parsed);
         consumedCount += 1;
         continue;
       }
 
-      if ("encryptedPayload" in raw && raw.kind === "profile_correction") {
+      if (hasSealedCiphertext && raw.kind === "profile_correction") {
         if (!privPem) {
           throw new Error(
             "Cannot decrypt sealed profile_correction pending inbox item without inboxPrivateKeyPem",
           );
         }
         const decrypted = decryptSealedPendingInboxPayload({
-          item: raw as PendingInboxItemOutput,
+          item: raw as CloudPendingInboxReplayItem,
           recipientPrivateKeyPem: privPem,
         });
         const parsed = ProfileCorrectionPayloadSchema.parse(decrypted);

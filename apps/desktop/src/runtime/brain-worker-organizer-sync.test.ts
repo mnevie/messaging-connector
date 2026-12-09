@@ -460,20 +460,31 @@ describe("OrganizerProfileSyncManager & Encrypted SQLite Vault Reconciliation (O
                 JSON.stringify({
                   items: [
                     {
-                      itemId: "corr-person-1",
+                      itemId: crypto.randomUUID(),
                       organizerEventSeq: 4,
                       kind: "profile_correction",
                       sourceDomain: "Actions & Coordination",
-                      ...sealedPersonForget,
-                      attachmentBlobRefs: [],
+                      encryptionAlgorithm: sealedPersonForget.encryptionAlgorithm,
+                      ciphertextB64: sealedPersonForget.encryptedPayload,
+                      ephemeralPublicKey: sealedPersonForget.ephemeralPublicKey,
+                      wrappedDek: sealedPersonForget.wrappedDek,
+                      nonce: sealedPersonForget.nonce,
+                      payloadSha256: sealedPersonForget.payloadSha256,
+                      recipientKeyFingerprint: "fp-test-1",
+                      attachments: [],
                       occurredAt: nowIso,
                       receivedAt: nowIso,
+                      deliveredAt: nowIso,
+                      firstAckedAt: null,
+                      retainUntil: null,
                     },
                   ],
-                  nextCursor: null,
-                  hasMore: false,
+                  afterSeq: 0,
                   latestSeq: 4,
                   highestAckedSeq: 0,
+                  backupWatermarkSeq: 0,
+                  hasMore: false,
+                  nextAfterSeq: null,
                 }),
                 { status: 200 },
               );
@@ -562,6 +573,7 @@ describe("OrganizerProfileSyncManager & Encrypted SQLite Vault Reconciliation (O
 
     let emitSseEvent: ((evt: { event: string; data: unknown }) => void) | undefined;
     const requestedUrls: string[] = [];
+    const ackBodies: Array<Record<string, unknown>> = [];
 
     const streamConnector: BrokerStreamConnector = async ({ onEvent }) => {
       emitSseEvent = onEvent;
@@ -602,31 +614,46 @@ describe("OrganizerProfileSyncManager & Encrypted SQLite Vault Reconciliation (O
           JSON.stringify({
             items: [
               {
-                itemId: "corr-live-1",
+                itemId: "11111111-1111-4111-8111-111111111199",
                 organizerEventSeq: 2,
                 kind: "profile_correction",
                 sourceDomain: "Actions & Coordination",
-                ...sealed,
-                attachmentBlobRefs: [],
+                encryptionAlgorithm: sealed.encryptionAlgorithm,
+                ciphertextB64: sealed.encryptedPayload,
+                ephemeralPublicKey: sealed.ephemeralPublicKey,
+                wrappedDek: sealed.wrappedDek,
+                nonce: sealed.nonce,
+                payloadSha256: sealed.payloadSha256,
+                recipientKeyFingerprint: "fp-live-1",
+                attachments: [],
                 occurredAt: nowIso,
                 receivedAt: nowIso,
+                deliveredAt: nowIso,
+                firstAckedAt: null,
+                retainUntil: null,
               },
             ],
-            nextCursor: null,
-            hasMore: false,
+            afterSeq: 0,
             latestSeq: 2,
             highestAckedSeq: 0,
+            backupWatermarkSeq: 0,
+            hasMore: false,
+            nextAfterSeq: null,
           }),
           { status: 200 },
         );
       }
       if (url.endsWith("/api/mobile/brain/inbox/ack")) {
+        ackBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
         return new Response(
           JSON.stringify({
-            acknowledgedItemIds: ["corr-live-1"],
+            acknowledgedCount: 1,
+            acknowledgedItemIds: ["11111111-1111-4111-8111-111111111199"],
             rejectedStaleGeneration: false,
             currentWriterGeneration: 2,
             highestAckedSeq: 2,
+            firstAckedAt: nowIso,
+            retainUntil: nowIso,
           }),
           { status: 200 },
         );
@@ -700,6 +727,9 @@ describe("OrganizerProfileSyncManager & Encrypted SQLite Vault Reconciliation (O
       expect(requestedUrls.some((u) => u.includes("GET http://cloud.local/api/mobile/brain/inbox"))).toBe(true);
       expect(requestedUrls.some((u) => u.includes("POST http://cloud.local/api/mobile/brain/inbox/ack"))).toBe(true);
       expect(requestedUrls.some((u) => u.includes("GET http://cloud.local/api/mobile/brain/organizer-profile"))).toBe(true);
+      // Verify Bug 2 fix: live writerGeneration=2 from /v1/brain/lease/acquire is sent on ACK (not stale 1)
+      expect(ackBodies[0]?.writerGeneration).toBe(2);
+      expect(ackBodies[0]?.upToSeq).toBe(2);
     } finally {
       await host.stop().catch(() => {});
       controller.dispose();
@@ -725,6 +755,144 @@ describe("OrganizerProfileSyncManager & Encrypted SQLite Vault Reconciliation (O
       expect(pwms.find((p) => p.personId === personBob)?.lastPushedRevision).toBe(2);
     } finally {
       reopened.close();
+    }
+  });
+
+  it("rebinds sqliteStorage & organizerProfileSync across resolve_vault_collision archive_and_create_new rotation", async () => {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-worker-collision-"));
+    tmpDirs.push(dir);
+    const oldDek = Buffer.alloc(32, 0x6a);
+    const secretStore = createInMemorySecretStore();
+    await secretStore.setSecret("vault_dek_v1", oldDek.toString("hex"));
+
+    const nowIso = "2026-12-09T13:00:00.000Z";
+    const streamConnector: BrokerStreamConnector = async ({ onEvent }) => {
+      onEvent({ event: "connected", data: { sessionId: "sess-col-1" } });
+      return { close: () => {} };
+    };
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/v1/brain/handshake")) {
+        return new Response(
+          JSON.stringify({ ok: true, upgradeRequired: false, minSupportedBrainVersion: "0.1.0" }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/v1/brain/lease/acquire")) {
+        return new Response(
+          JSON.stringify({
+            leaseId: "lease-col-1",
+            brainDeviceId: "mac-col-1",
+            writerGeneration: 3,
+            acquiredAt: nowIso,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            status: "active",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/v1/sessions/register")) {
+        return new Response(JSON.stringify({ sessionId: "sess-col-1" }), { status: 200 });
+      }
+      if (url.includes("/api/mobile/brain/inbox?afterSeq=")) {
+        return new Response(
+          JSON.stringify({
+            items: [],
+            afterSeq: 0,
+            latestSeq: 0,
+            highestAckedSeq: 0,
+            backupWatermarkSeq: 0,
+            hasMore: false,
+            nextAfterSeq: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/mobile/brain/organizer-profile") && init?.method === "GET") {
+        const state: OrganizerProfileStateOutput = {
+          explicitSettings: {
+            timeZone: "UTC",
+            notificationsEnabled: true,
+            userOverrides: { focusBlock: "13:00-15:00" },
+            settingsRevision: 5,
+            updatedAt: nowIso,
+          },
+          derivedSnapshot: {
+            profileRevision: 2,
+            schedulingPreferences: {},
+            suppressedPreferenceKeys: ["rotatedKey"],
+            updatedAt: nowIso,
+          },
+          personPreferences: [],
+        };
+        return new Response(JSON.stringify(state), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const { hostTransport, workerPort } = createInMemoryWorkerTransportPair();
+    const controller = createBrainWorkerController(workerPort, {
+      secretStore,
+      fetchImpl,
+      streamConnector,
+    });
+    const host = new BrainWorkerHost({
+      transport: hostTransport,
+      secretStore,
+    });
+
+    try {
+      await host.waitUntilReady();
+      await host.init({
+        deviceId: "mac-col-1",
+        vaultDir: dir,
+        vaultId: "vault-old-1",
+        useSqliteVault: true,
+      });
+
+      const evalRes = await host.evaluateSignInBinding({
+        userId: "user-col-1",
+        userLabel: "User",
+        cloudActiveVaultId: "vault-cloud-other",
+        cloudWriterGeneration: 3,
+      });
+      expect(evalRes.evaluation.status).toBe("collision");
+
+      const resolved = await host.resolveVaultCollision("archive_and_create_new");
+      expect(resolved.result.resolved).toBe(true);
+      expect(resolved.result.record.vaultId).not.toBe("vault-old-1");
+
+      await host.configureBrokerSession({
+        signedInUserId: "user-col-1",
+        brokerBaseUrl: "http://broker.local",
+        dashboardBaseUrl: "http://cloud.local",
+        authToken: "tok-col",
+        connect: true,
+      });
+
+      await new Promise((r) => setTimeout(r, 120));
+    } finally {
+      await host.stop().catch(() => {});
+      controller.dispose();
+    }
+
+    // Reopen newly rotated vault.sqlite using the new rotated DEK from secretStore
+    const rotatedDekHex = await secretStore.getSecret("vault_dek_v1");
+    expect(rotatedDekHex).toBeTruthy();
+    expect(rotatedDekHex).not.toBe(oldDek.toString("hex"));
+
+    const reopenedNew = await SqliteBrainStorage.open({
+      dbPath: path.join(dir, "vault.sqlite"),
+      encryptionKeyHexOrBuffer: rotatedDekHex!,
+    });
+    try {
+      const wm = await reopenedNew.getOrganizerProfileWatermark();
+      expect(wm?.lastKnownSettingsRevision).toBe(5);
+      expect(wm?.suppressedKeys).toContain("rotatedKey");
+      expect(wm?.userOverrides).toEqual({ focusBlock: "13:00-15:00" });
+    } finally {
+      reopenedNew.close();
     }
   });
 });
