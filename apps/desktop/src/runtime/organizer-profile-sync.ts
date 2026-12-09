@@ -36,6 +36,7 @@ import {
   type VaultRelationship,
 } from "@mnevie/brain-ports";
 import { MemoryOnlyInboxLearner } from "@mnevie/brain-memory";
+import { StubInferencePort } from "@mnevie/brain-ports/stubs";
 
 const CloudPendingInboxReplayItemSchema = z.object({
   itemId: z.string().min(1),
@@ -77,10 +78,10 @@ const CloudPendingInboxReplayResponseSchema = z.object({
   nextCursor: z.string().min(1).nullable().optional(),
 });
 type CloudPendingInboxReplayItem = z.infer<typeof CloudPendingInboxReplayItemSchema>;
-import { StubInferencePort } from "@mnevie/brain-ports/stubs";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const HKDF_INFO_PAYLOAD = Buffer.from("mnevie-pending-inbox-payload-v1", "utf8");
+const HKDF_INFO_PAYLOAD = Buffer.from("mnevie:pending-inbox:payload:v1", "utf8");
+const LEGACY_HKDF_INFO_PAYLOAD = Buffer.from("mnevie-pending-inbox-payload-v1", "utf8");
 const GCM_TAG_BYTES = 16;
 const DEK_BYTES = 32;
 
@@ -331,7 +332,10 @@ function unwrapDekWithPrivateKey(params: {
   algorithm: string;
   recipientPrivateKey: KeyObject;
 }): Buffer {
-  if (params.algorithm === "rsa-oaep-sha256+aes-256-gcm") {
+  if (
+    params.algorithm.startsWith("rsa-oaep-256") ||
+    params.algorithm === "rsa-oaep-sha256+aes-256-gcm"
+  ) {
     return privateDecrypt(
       {
         key: params.recipientPrivateKey,
@@ -342,21 +346,29 @@ function unwrapDekWithPrivateKey(params: {
     );
   }
 
-  if (params.algorithm === "ecdh-es+hkdf-sha256+aes-256-gcm") {
-    if (!params.ephemeralPublicKey) {
-      throw new Error("Missing ephemeralPublicKey for ECDH encrypted pending inbox item");
-    }
+  if (
+    params.algorithm.startsWith("x25519-hkdf-sha256") ||
+    params.algorithm.startsWith("ecdh-p256-hkdf-sha256") ||
+    params.algorithm === "ecdh-es+hkdf-sha256+aes-256-gcm"
+  ) {
     const parsed = JSON.parse(Buffer.from(params.wrappedDek, "base64").toString("utf8")) as {
+      epk?: string;
       iv: string;
       ct: string;
     };
+    const ephPem = params.ephemeralPublicKey ?? parsed.epk;
+    if (!ephPem) {
+      throw new Error("Missing ephemeralPublicKey for ECDH encrypted pending inbox item");
+    }
     const shared = diffieHellman({
       privateKey: params.recipientPrivateKey,
-      publicKey: createPublicKey(params.ephemeralPublicKey),
+      publicKey: createPublicKey(ephPem),
     });
-    const kek = Buffer.from(
-      hkdfSync("sha256", shared, Buffer.alloc(0), HKDF_INFO_PAYLOAD, DEK_BYTES),
-    );
+    const hkdfInfo =
+      params.algorithm === "ecdh-es+hkdf-sha256+aes-256-gcm"
+        ? LEGACY_HKDF_INFO_PAYLOAD
+        : HKDF_INFO_PAYLOAD;
+    const kek = Buffer.from(hkdfSync("sha256", shared, Buffer.alloc(0), hkdfInfo, DEK_BYTES));
     const wrapNonce = Buffer.from(parsed.iv, "base64");
     const ctWithTag = Buffer.from(parsed.ct, "base64");
     const ct = ctWithTag.subarray(0, ctWithTag.length - GCM_TAG_BYTES);
@@ -396,7 +408,7 @@ export function decryptSealedPendingInboxPayload(params: {
   const dek = unwrapDekWithPrivateKey({
     wrappedDek: params.item.wrappedDek ?? "",
     ephemeralPublicKey: params.item.ephemeralPublicKey,
-    algorithm: params.item.encryptionAlgorithm ?? "rsa-oaep-sha256+aes-256-gcm",
+    algorithm: params.item.encryptionAlgorithm ?? "rsa-oaep-256-aes-256-gcm",
     recipientPrivateKey: privKey,
   });
   const nonce = Buffer.from(params.item.nonce ?? "", "base64");

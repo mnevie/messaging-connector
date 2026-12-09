@@ -18,6 +18,7 @@ import { BrainWorkerHost } from "./brain-worker-host.js";
 import { createBrainWorkerController } from "./brain-worker.js";
 import {
   OrganizerProfileSyncManager,
+  decryptSealedPendingInboxPayload,
   type OrganizerProfilePutApiResponse,
 } from "./organizer-profile-sync.js";
 
@@ -38,10 +39,69 @@ function sealForPendingInbox(publicKeyPem: string, payload: Record<string, unkno
     dek,
   );
   return {
-    encryptionAlgorithm: "rsa-oaep-sha256+aes-256-gcm",
+    encryptionAlgorithm: "rsa-oaep-256-aes-256-gcm",
     encryptedPayload: combined.toString("base64"),
     ephemeralPublicKey: null,
     wrappedDek: wrappedDek.toString("base64"),
+    nonce: nonce.toString("base64"),
+    payloadSha256: crypto.createHash("sha256").update(combined).digest("hex"),
+  };
+}
+
+function sealWithCloudEcdhAlgorithm(params: {
+  keyType: "x25519" | "ec";
+  publicKeyPem: string;
+  payload: Record<string, unknown>;
+  omitTopLevelEpk?: boolean;
+}) {
+  const pubKey = crypto.createPublicKey(params.publicKeyPem);
+  const dek = crypto.randomBytes(32);
+  const nonce = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", dek, nonce);
+  const pt = Buffer.from(JSON.stringify(params.payload), "utf8");
+  const ct = Buffer.concat([cipher.update(pt), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const combined = Buffer.concat([ct, tag]);
+
+  const eph =
+    params.keyType === "x25519"
+      ? crypto.generateKeyPairSync("x25519")
+      : crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const shared = crypto.diffieHellman({
+    privateKey: eph.privateKey,
+    publicKey: pubKey,
+  });
+  const kek = Buffer.from(
+    crypto.hkdfSync(
+      "sha256",
+      shared,
+      Buffer.alloc(0),
+      Buffer.from("mnevie:pending-inbox:payload:v1", "utf8"),
+      32,
+    ),
+  );
+  const wrapNonce = crypto.randomBytes(12);
+  const wrapCipher = crypto.createCipheriv("aes-256-gcm", kek, wrapNonce);
+  const wrapped = Buffer.concat([wrapCipher.update(dek), wrapCipher.final()]);
+  const wrapTag = wrapCipher.getAuthTag();
+  const ephPem = eph.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const wrappedDek = Buffer.from(
+    JSON.stringify({
+      epk: ephPem,
+      iv: wrapNonce.toString("base64"),
+      ct: Buffer.concat([wrapped, wrapTag]).toString("base64"),
+    }),
+    "utf8",
+  ).toString("base64");
+
+  return {
+    encryptionAlgorithm:
+      params.keyType === "x25519"
+        ? "x25519-hkdf-sha256-aes-256-gcm"
+        : "ecdh-p256-hkdf-sha256-aes-256-gcm",
+    ciphertextB64: combined.toString("base64"),
+    ephemeralPublicKey: params.omitTopLevelEpk ? null : ephPem,
+    wrappedDek,
     nonce: nonce.toString("base64"),
     payloadSha256: crypto.createHash("sha256").update(combined).digest("hex"),
   };
@@ -894,5 +954,70 @@ describe("OrganizerProfileSyncManager & Encrypted SQLite Vault Reconciliation (O
     } finally {
       reopenedNew.close();
     }
+  });
+
+  it("decrypts all canonical sealPendingInboxPayload() wire algorithms (rsa-oaep-256, x25519-hkdf-sha256 with wrapped epk, ecdh-p256-hkdf-sha256)", async () => {
+    const nowIso = "2026-12-09T14:00:00.000Z";
+    const samplePayload = {
+      kind: "profile_correction",
+      itemId: "corr-vec-1",
+      occurredAt: nowIso,
+      reason: "incorrect",
+      targetKind: "preference",
+      preferenceKey: "morningFocus",
+      preferenceValue: "09:00-11:00",
+    };
+
+    // 1. Canonical RSA-OAEP-256
+    const rsaKeys = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const rsaSealed = sealForPendingInbox(rsaKeys.publicKey, samplePayload);
+    expect(rsaSealed.encryptionAlgorithm).toBe("rsa-oaep-256-aes-256-gcm");
+    expect(
+      decryptSealedPendingInboxPayload({
+        item: { ...rsaSealed, ciphertextB64: rsaSealed.encryptedPayload },
+        recipientPrivateKeyPem: rsaKeys.privateKey,
+      }),
+    ).toEqual(samplePayload);
+
+    // 2. Canonical X25519-HKDF-SHA256 with epk embedded inside wrappedDek (ephemeralPublicKey: null)
+    const x25519Keys = crypto.generateKeyPairSync("x25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const xSealed = sealWithCloudEcdhAlgorithm({
+      keyType: "x25519",
+      publicKeyPem: x25519Keys.publicKey,
+      payload: samplePayload,
+      omitTopLevelEpk: true,
+    });
+    expect(xSealed.ephemeralPublicKey).toBeNull();
+    expect(
+      decryptSealedPendingInboxPayload({
+        item: xSealed,
+        recipientPrivateKeyPem: x25519Keys.privateKey,
+      }),
+    ).toEqual(samplePayload);
+
+    // 3. Canonical ECDH-P256-HKDF-SHA256
+    const ecKeys = crypto.generateKeyPairSync("ec", {
+      namedCurve: "prime256v1",
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const ecSealed = sealWithCloudEcdhAlgorithm({
+      keyType: "ec",
+      publicKeyPem: ecKeys.publicKey,
+      payload: samplePayload,
+    });
+    expect(
+      decryptSealedPendingInboxPayload({
+        item: ecSealed,
+        recipientPrivateKeyPem: ecKeys.privateKey,
+      }),
+    ).toEqual(samplePayload);
   });
 });
