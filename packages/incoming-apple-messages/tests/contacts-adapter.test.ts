@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
 import {
   MacOsContactsAdapter,
@@ -306,7 +307,7 @@ describe("MacOsContactsAdapter & handle-only fallback", () => {
   it("applyContactPatch sends JSON stdin for birthday/email patches, detects version conflict, and deduplicates executionKey", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
-    const tmpDir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "mnevie-contacts-ledger-"));
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-contacts-ledger-"));
     const ledgerPath = path.join(tmpDir, "apple-contact-executions.json");
 
     try {

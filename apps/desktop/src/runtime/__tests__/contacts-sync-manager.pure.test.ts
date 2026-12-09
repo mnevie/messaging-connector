@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { type ParentPortLike } from "../brain-ipc-protocol.js";
@@ -68,7 +69,7 @@ describe("ContactsSyncManager & Cloud contacts_change normalization (MNE-678)", 
   });
 
   it("executes approved apple_contacts proposals idempotently with executionKey and detects manual macOS edits", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "mnevie-contacts-sync-"));
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-contacts-sync-"));
     const stateFilePath = path.join(tmpDir, "apple-contacts-sync-state.json");
 
     try {
@@ -280,7 +281,7 @@ describe("ContactsSyncManager & Cloud contacts_change normalization (MNE-678)", 
   });
 
   it("starts ContactsSyncManager on configure_broker_session and wires default adapter in brain-worker", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "mnevie-bw-contacts-"));
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-bw-contacts-"));
     const hostMsgs = new Set<(m: unknown) => void>();
     const workerMsgs = new Set<(ev: { data: unknown; ports?: unknown[] }) => void>();
     let syncHits = 0;
@@ -400,7 +401,7 @@ describe("ContactsSyncManager & Cloud contacts_change normalization (MNE-678)", 
   });
 
   it("loadDefaultMacOsContactsSyncAdapter passes executionLedgerPath to MacOsContactsAdapter", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "mnevie-bw-ledger-"));
+    const tmpDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-bw-ledger-"));
     try {
       const executionLedgerPath = path.join(tmpDir, "apple-contact-executions.json");
       const adapter = await loadDefaultMacOsContactsSyncAdapter({ executionLedgerPath });
