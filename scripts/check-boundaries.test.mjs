@@ -360,5 +360,19 @@ test("checkBoundaries allows @mnevie/brain-ports and @mnevie/outgoing-local-brai
       'import "better-sqlite3-multiple-ciphers";\n',
     );
     assert.throws(() => checkBoundaries(dir), /Forbidden direct Vault SQLite import/);
+    fs.rmSync(path.join(dir, "apps/desktop/src/runtime/connector-worker.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-local-brain/src/bad-node-sqlite.ts"),
+      'import { DatabaseSync } from "node:sqlite";\nexport { DatabaseSync };\n',
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden direct Vault SQLite import/);
+    fs.rmSync(path.join(dir, "packages/outgoing-local-brain/src/bad-node-sqlite.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/incoming-whatsapp/src/bad-sqlite3.ts"),
+      'import sqlite3 from "sqlite3";\nexport { sqlite3 };\n',
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden direct Vault SQLite import/);
   });
 });

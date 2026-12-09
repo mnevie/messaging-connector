@@ -142,6 +142,8 @@ const FORBIDDEN_VAULT_SQLITE_PACKAGES = new Set([
   "better-sqlite3",
   "better-sqlite3-multiple-ciphers",
   "sqlite-vec",
+  "sqlite3",
+  "node:sqlite",
 ]);
 
 const VAULT_SQLITE_REFERENCE_PATTERNS = [
@@ -254,7 +256,9 @@ function checkPackageNameAllowed(pkgName, relFile) {
     const incomingPkgDir = incomingDirMatch[1];
     const ownNpmPkg = `@mnevie/${incomingPkgDir}`;
     if (
-      pkgName === "@mnevie/brain-storage-sqlite"
+      pkgName === "@mnevie/brain-storage-sqlite" ||
+      pkgName === "node:sqlite" ||
+      pkgName === "sqlite3"
     ) {
       throw new Error(`Forbidden direct Vault SQLite import in ${relFile}: ${pkgName}`);
     }
@@ -377,6 +381,9 @@ export function checkBoundaries(root = ROOT) {
               throw new Error(`Deep cross-package relative import forbidden in ${relFile}: ${spec}`);
             }
           }
+        }
+        if (spec === "node:sqlite" || spec.startsWith("node:sqlite/")) {
+          checkPackageNameAllowed("node:sqlite", relFile);
         }
         if (
           spec.startsWith(".") ||

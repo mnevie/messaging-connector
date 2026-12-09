@@ -289,4 +289,112 @@ describe("@mnevie/outgoing-local-brain plugin", () => {
       "seq:2:dual-evt-2",
     );
   });
+
+  it("chunks >100-event ingests into <=100-event VaultCaptureRequest batches and deduplicates by Evidence ID + revision", async () => {
+    const brainBundle = createInMemoryBrainPortsBundle();
+    const batchLengths: number[] = [];
+
+    const ctxHandle = createTestPluginContext<LocalBrainOutgoingConfig>({
+      connectorId: "local-brain",
+      config: {
+        batchSize: 250,
+        sendVaultCaptureRequest: async (_ch, req) => {
+          batchLengths.push(req.events.length);
+          return await brainBundle.vaultCapture.handleCapture(req);
+        },
+      },
+    });
+    cleanups.push(() => ctxHandle.cleanup());
+
+    const instance = await LocalBrainOutgoingInstance.create(ctxHandle.context);
+    cleanups.push(() => instance.stop());
+    await instance.registerSource({
+      id: "whatsapp",
+      displayName: "WhatsApp",
+      kind: "whatsapp",
+    });
+    await instance.start();
+
+    const events = Array.from({ length: 205 }, (_, idx) =>
+      createSyntheticNormalizedIncomingEvent("whatsapp", {
+        sourceEventId: `chunk-evt-${idx + 1}`,
+      }),
+    );
+    await instance.ingest("whatsapp", events);
+
+    expect(batchLengths).toEqual([100, 100, 5]);
+    expect(brainBundle.storage.getEvidenceCount()).toBe(205);
+    expect(instance.getSourceStats("whatsapp")!.committedCount).toBe(205);
+
+    const editedRev2 = {
+      sourceId: "whatsapp",
+      receivedAtIso: "2026-12-08T12:05:00.000Z",
+      event: {
+        sourceEventId: "chunk-evt-1",
+        targetSourceEventId: "chunk-evt-1",
+        kind: "message.edited" as const,
+        occurredAt: "2026-12-08T12:05:00.000Z",
+        editedAt: "2026-12-08T12:05:00.000Z",
+        mode: "live" as const,
+        revision: 2,
+        conversation: {
+          externalId: "conv-chunk-1",
+          type: "direct" as const,
+        },
+        message: {
+          transport: "whatsapp" as const,
+          contentType: "text" as const,
+          text: "Edited rev 2",
+        },
+      },
+    };
+    await instance.ingest("whatsapp", [editedRev2, editedRev2]);
+    expect(brainBundle.storage.getEvidenceCount()).toBe(206);
+    expect(instance.getSourceStats("whatsapp")!.deduplicatedCount).toBe(1);
+  });
+
+  it("isolates a malformed IngestEvent without dropping valid sibling events in the same batch", async () => {
+    const brainBundle = createInMemoryBrainPortsBundle();
+    const errors: unknown[] = [];
+    const ctxHandle = createTestPluginContext<LocalBrainOutgoingConfig>({
+      connectorId: "local-brain",
+      config: {
+        batchSize: 50,
+        sendVaultCaptureRequest: async (_ch, req) =>
+          await brainBundle.vaultCapture.handleCapture(req),
+      },
+    });
+    ctxHandle.context.onError = (err) => {
+      errors.push(err);
+    };
+    cleanups.push(() => ctxHandle.cleanup());
+
+    const instance = await LocalBrainOutgoingInstance.create(ctxHandle.context);
+    cleanups.push(() => instance.stop());
+    await instance.registerSource({
+      id: "whatsapp",
+      displayName: "WhatsApp",
+      kind: "whatsapp",
+    });
+    await instance.start();
+
+    const valid1 = createSyntheticNormalizedIncomingEvent("whatsapp", {
+      sourceEventId: "mixed-valid-1",
+    });
+    const malformed = createSyntheticNormalizedIncomingEvent("whatsapp", {
+      sourceEventId: "",
+    });
+    const valid2 = createSyntheticNormalizedIncomingEvent("whatsapp", {
+      sourceEventId: "mixed-valid-2",
+    });
+
+    await instance.ingest("whatsapp", [valid1, malformed, valid2]);
+
+    expect(errors.length).toBeGreaterThan(0);
+    expect(brainBundle.storage.getEvidenceCount()).toBe(2);
+    const stats = instance.getSourceStats("whatsapp")!;
+    expect(stats.committedCount).toBe(2);
+    expect(stats.pendingCount).toBe(0);
+    expect(stats.cursorCheckpoint).toContain("mixed-valid-2");
+  });
 });

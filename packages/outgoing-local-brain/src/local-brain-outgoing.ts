@@ -8,6 +8,7 @@ import {
   type VaultCaptureRequest,
   type VaultCaptureResponse,
 } from "@mnevie/brain-ports/ipc";
+import { IngestEventSchema } from "@mnevie/ingestion-protocol";
 import type {
   ConnectorActionResult,
   ConnectorPluginContext,
@@ -308,9 +309,41 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
       Boolean(this.captureTransport) &&
       entry.pendingQueue.length > 0
     ) {
-      const batch = entry.pendingQueue.slice(0, this.batchSize);
-      const lastItem = batch[batch.length - 1]!;
-      const nextSeq = entry.seqCounter + batch.length;
+      const rawBatch = entry.pendingQueue.slice(0, this.batchSize);
+      const validBatch: NormalizedIncomingEvent[] = [];
+      const invalidErrors: unknown[] = [];
+
+      for (const item of rawBatch) {
+        const parsedEvent = IngestEventSchema.safeParse(item.event);
+        if (parsedEvent.success) {
+          validBatch.push(item);
+        } else {
+          invalidErrors.push(parsedEvent.error);
+        }
+      }
+
+      if (invalidErrors.length > 0) {
+        // Drop only malformed event(s) from the front slice while preserving valid siblings.
+        entry.pendingQueue.splice(0, rawBatch.length, ...validBatch);
+        this.failedBatchesCount += invalidErrors.length;
+        this.lastError = sanitizeErrorCode(invalidErrors[0]);
+        entry.lastError = this.lastError;
+        this.ctx.logger.warn("local_brain_invalid_event_dropped", {
+          sourceId: entry.source.id,
+          droppedCount: invalidErrors.length,
+          preservedValidCount: validBatch.length,
+        });
+        for (const err of invalidErrors) {
+          this.ctx.onError(err);
+        }
+        this.emitStateChanged();
+        if (validBatch.length === 0) {
+          continue;
+        }
+      }
+
+      const lastItem = validBatch[validBatch.length - 1]!;
+      const nextSeq = entry.seqCounter + validBatch.length;
       const candidateCursor = `seq:${nextSeq}:${lastItem.event.sourceEventId}:${lastItem.event.occurredAt}`;
 
       let request: VaultCaptureRequest;
@@ -320,15 +353,15 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
           connectorId: this.ctx.connectorId || "local-brain",
           sourceAccountId: this.sourceAccountId,
           channelId: entry.source.id,
-          events: batch.map((item) => item.event),
+          events: validBatch.map((item) => item.event),
           cursorCheckpoint: candidateCursor,
           ...(this.observedLeaseGeneration !== undefined
             ? { observedLeaseGeneration: this.observedLeaseGeneration }
             : {}),
         });
       } catch (err) {
-        // Malformed event batch cannot be committed; drop and isolate error without advancing cursor.
-        entry.pendingQueue.splice(0, batch.length);
+        // Malformed request envelope; drop this slice and isolate error without advancing cursor.
+        entry.pendingQueue.splice(0, validBatch.length);
         this.failedBatchesCount += 1;
         this.lastError = sanitizeErrorCode(err);
         entry.lastError = this.lastError;
@@ -391,7 +424,7 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
       }
 
       // Committed atomically by Brain Vault -> advance cursor and pop committed batch.
-      entry.pendingQueue.splice(0, batch.length);
+      entry.pendingQueue.splice(0, validBatch.length);
       entry.seqCounter = nextSeq;
       entry.cursorCheckpoint = response.cursorCheckpoint;
       entry.committedCount += response.committedEvidenceIds.length;
