@@ -693,7 +693,7 @@ packages:
     engines: {node: '>= 10.0.0'}
 
   '@mnevie/brain-actions@file:vendor/mnevie-brain-actions-0.1.0.tgz':
-    resolution: {integrity: sha512-neJ2k3qgBJzq6I6SviQ/qv/rRYRTML6BP6jl6NBTR9AC3BGXc2HyJIFjm+lT1r/oot/B0vFBtI4oBe9KmA1Giw==, tarball: file:vendor/mnevie-brain-actions-0.1.0.tgz}
+    resolution: {integrity: sha512-1Pa2HxA6rB16sj/iUUDerDKq/g3MRD3yT57RwPSOM2/j7jqc01z5arDR+ZsJB9oj/zecWCOqVf8urbYTmRtX0g==, tarball: file:vendor/mnevie-brain-actions-0.1.0.tgz}
     version: 0.1.0
 
   '@mnevie/brain-agent-core@file:vendor/mnevie-brain-agent-core-0.1.0.tgz':
@@ -713,7 +713,7 @@ packages:
     version: 0.1.0
 
   '@mnevie/brain-ports@file:vendor/mnevie-brain-ports-0.1.0.tgz':
-    resolution: {integrity: sha512-y+tIW3HUCMHrO4yYj5qF6bi4ml9AhdIBgWqiiHuHYrXUMt4lfR7GKY1MCfneBHrSo7yHzPzt+aHwkIOUaCrAgA==, tarball: file:vendor/mnevie-brain-ports-0.1.0.tgz}
+    resolution: {integrity: sha512-/Ye+W3ne+4vLqBRMS6C1611pFxNPN5o8cp3uWxfLGUUsNJlwM7XO+K8bEL21ZfUiNPnWnsTqG6Q4pPRUuiRzYw==, tarball: file:vendor/mnevie-brain-ports-0.1.0.tgz}
     version: 0.1.0
 
   '@mnevie/brain-storage-sqlite@file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz':
