@@ -673,11 +673,11 @@ packages:
     engines: {node: '>= 10.0.0'}
 
   '@mnevie/brain-ports@file:vendor/mnevie-brain-ports-0.1.0.tgz':
-    resolution: {integrity: sha512-WBF6T3a8fJeXtebnav1q+xRE0M+CDG2HGDN/NWjWUrGptLqEKw9+ts9gZ0uS7Fqg2PNgIakN4q/dtFDR9x8erQ==, tarball: file:vendor/mnevie-brain-ports-0.1.0.tgz}
+    resolution: {integrity: sha512-yR1Qy8d9TEltRS0PcUT7/izggUVFY6n4AKLoCPCzrfFwyDCY+VXsVrAzFWUYw9EuzWiOy382b/u/W0Hs7B37UQ==, tarball: file:vendor/mnevie-brain-ports-0.1.0.tgz}
     version: 0.1.0
 
   '@mnevie/brain-storage-sqlite@file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz':
-    resolution: {integrity: sha512-dNDdti1jGzs15uIxXe8nv5i4Oa4gtHEpPt/Ukzmh3AYdCglUDm2Qr3/K6DZWTTZB8V/3oRFX7+5ODKpmxDCKLg==, tarball: file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz}
+    resolution: {integrity: sha512-I2N0kdkV5desbmEQ0cN12UAnJUhWmUy1u8ZI3ZmpdY0X6IGLVnXGVVw2v6NMu8zFK4JOBPF/yL1MtvuYh4qrog==, tarball: file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz}
     version: 0.1.0
 
   '@mnevie/connector-kit@file:vendor/mnevie-connector-kit-0.1.0.tgz':
