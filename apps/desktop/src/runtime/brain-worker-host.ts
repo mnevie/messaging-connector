@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { VaultCaptureLeaseStatus } from "@mnevie/brain-ports/ipc";
+import type { BrainPauseMode, EmailDailyQuotaStatus } from "../ui/ipc-types.js";
+import type { SystemResourceSample } from "./system-resource-monitor.js";
 import {
   createElectronUtilityProcessTransport,
   isBrainToMainMessage,
@@ -33,6 +35,7 @@ export function createElectronBrainWorkerTransport(
 
 export interface BrainWorkerHostHandlers {
   onTunnelVaultCaptureResponse?: (message: VaultCapturePortResponseMessage) => void;
+  onBrainStatusChanged?: (stats: BrainVaultStatsSnapshot) => void;
   onError?: (errorCode: string, message?: string) => void;
   onExit?: (code: number) => void;
 }
@@ -68,6 +71,8 @@ export class BrainWorkerHost {
   private exited = false;
   private disposed = false;
   private workerPid: number | undefined;
+  private latestStats: BrainVaultStatsSnapshot | null = null;
+  private readonly statusListeners = new Set<(stats: BrainVaultStatsSnapshot) => void>();
   private readonly exitListeners = new Set<(code: number) => void>();
   private readonly unsubMessage: () => void;
   private readonly unsubExit: () => void;
@@ -105,6 +110,17 @@ export class BrainWorkerHost {
 
   isAlive(): boolean {
     return !this.exited && !this.disposed;
+  }
+
+  onStatusChanged(listener: (stats: BrainVaultStatsSnapshot) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  getLatestStats(): BrainVaultStatsSnapshot | null {
+    return this.latestStats;
   }
 
   onExit(listener: (code: number) => void): () => void {
@@ -195,6 +211,14 @@ export class BrainWorkerHost {
         );
         return;
       }
+      case "brain_status_changed": {
+        this.latestStats = raw.stats;
+        this.handlers.onBrainStatusChanged?.(raw.stats);
+        for (const listener of Array.from(this.statusListeners)) {
+          listener(raw.stats);
+        }
+        return;
+      }
       case "tunnel_vault_capture_response": {
         this.handlers.onTunnelVaultCaptureResponse?.(raw.message);
         return;
@@ -229,7 +253,7 @@ export class BrainWorkerHost {
   }
 
   async init(config: BrainInitConfig = {}): Promise<BrainVaultStatsSnapshot> {
-    return await this.callRpc<BrainVaultStatsSnapshot>(
+    const stats = await this.callRpc<BrainVaultStatsSnapshot>(
       (requestId) => ({
         type: "init",
         requestId,
@@ -238,6 +262,8 @@ export class BrainWorkerHost {
       undefined,
       this.initTimeoutMs,
     );
+    this.latestStats = stats;
+    return stats;
   }
 
   async attachVaultCapturePort(port1: RawMessagePortLike): Promise<void> {
@@ -248,30 +274,101 @@ export class BrainWorkerHost {
   }
 
   async getVaultStats(): Promise<BrainVaultStatsSnapshot> {
-    return await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
+    const stats = await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
       type: "get_vault_stats",
       requestId,
     }));
+    this.latestStats = stats;
+    return stats;
   }
 
   async setVaultLocked(locked: boolean): Promise<BrainVaultStatsSnapshot> {
-    return await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
+    const stats = await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
       type: "set_vault_locked",
       requestId,
       locked,
     }));
+    this.latestStats = stats;
+    return stats;
   }
 
   async setLeaseMode(
     mode: VaultCaptureLeaseStatus,
     writerGeneration?: number,
   ): Promise<BrainVaultStatsSnapshot> {
-    return await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
+    const stats = await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
       type: "set_lease_mode",
       requestId,
       mode,
       ...(writerGeneration !== undefined ? { writerGeneration } : {}),
     }));
+    this.latestStats = stats;
+    return stats;
+  }
+
+  async setPauseMode(pauseMode: BrainPauseMode): Promise<BrainVaultStatsSnapshot> {
+    const stats = await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
+      type: "set_pause_mode",
+      requestId,
+      pauseMode,
+    }));
+    this.latestStats = stats;
+    return stats;
+  }
+
+  async updateSystemResources(
+    sample: Partial<SystemResourceSample> | null,
+  ): Promise<BrainVaultStatsSnapshot> {
+    const stats = await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
+      type: "update_system_resources",
+      requestId,
+      sample,
+    }));
+    this.latestStats = stats;
+    return stats;
+  }
+
+  async configureBrokerSession(input: {
+    signedInUserId?: string | null;
+    brokerBaseUrl?: string | null;
+    authToken?: string | null;
+    connect?: boolean;
+    takeover?: boolean;
+    releaseLease?: boolean;
+  }): Promise<BrainVaultStatsSnapshot> {
+    const stats = await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
+      type: "configure_broker_session",
+      requestId,
+      ...input,
+    }));
+    this.latestStats = stats;
+    return stats;
+  }
+
+  async setEmailQuotaStatus(
+    quota: EmailDailyQuotaStatus | null,
+  ): Promise<BrainVaultStatsSnapshot> {
+    const stats = await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
+      type: "set_email_quota_status",
+      requestId,
+      quota,
+    }));
+    this.latestStats = stats;
+    return stats;
+  }
+
+  async recordProcessedEvent(input: {
+    processedAtIso?: string;
+    liveQueued?: number;
+    backfillQueued?: number;
+  } = {}): Promise<BrainVaultStatsSnapshot> {
+    const stats = await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
+      type: "record_processed_event",
+      requestId,
+      ...input,
+    }));
+    this.latestStats = stats;
+    return stats;
   }
 
   forwardTunnelCaptureRequest(message: VaultCapturePortRequestMessage): void {

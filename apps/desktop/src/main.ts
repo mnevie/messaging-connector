@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { app, BrowserWindow } from "electron";
+import { app, BrowserWindow, powerMonitor } from "electron";
 import {
   VAULT_CAPTURE_IPC_CHANNEL,
   type VaultCaptureRequest,
@@ -26,6 +26,7 @@ import {
   ElectronSafeStorageSecretStore,
   SecretStoreUnavailableError,
   createDirectoryAppPaths,
+  createElectronAppPaths,
   createInMemorySecretStore,
   getPlatformKind,
 } from "@mnevie/connector-kit/platform";
@@ -33,6 +34,7 @@ import { EncryptedConnectorStore } from "@mnevie/connector-kit/storage";
 import {
   createElectronMessageChannelPair,
   isVaultCapturePortResponse,
+  toBrainRuntimeUiStatus,
   wrapRawMessagePort,
   type VaultCapturePortRequestMessage,
 } from "./runtime/brain-ipc-protocol.js";
@@ -446,6 +448,8 @@ async function startInteractiveDesktopConnector(): Promise<void> {
   let closeCapturePort: (() => void) | null = null;
   let windowController: ReturnType<typeof createControlWindowController> | null = null;
   let shuttingDown = false;
+  let onBatteryListener: (() => void) | null = null;
+  let onAcListener: (() => void) | null = null;
 
   const crashReporter = createContentFreeCrashReporter({
     appId: DESKTOP_CONNECTOR_APP_ID,
@@ -505,6 +509,14 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     windowController?.closeForQuit();
     void (async () => {
       try {
+        if (onBatteryListener) {
+          powerMonitor.off("on-battery", onBatteryListener);
+          onBatteryListener = null;
+        }
+        if (onAcListener) {
+          powerMonitor.off("on-ac", onAcListener);
+          onAcListener = null;
+        }
         await serviceHandle?.stop();
         closeCapturePort?.();
         await brainHost?.stop();
@@ -515,12 +527,29 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     })();
   });
 
+  const initialOnBattery =
+    typeof powerMonitor.isOnBatteryPower === "function"
+      ? powerMonitor.isOnBatteryPower()
+      : false;
+  const vaultDir = createElectronAppPaths(undefined, "messaging-connector").baseDir;
+
   // Launch isolated Brain utilityProcess #1 as the sole holder of Vault DEK & Vault writes.
   brainHost = new BrainWorkerHost({
     transport: createElectronBrainWorkerTransport(),
+    handlers: {
+      onBrainStatusChanged: (stats) => {
+        if (serviceHandle) {
+          void serviceHandle.brain.applyStatus(toBrainRuntimeUiStatus(stats)).catch(() => {});
+        }
+      },
+    },
   });
   await brainHost.waitUntilReady();
-  await brainHost.init({});
+  const initialStats = await brainHost.init({
+    vaultDir,
+    brainVersion: DESKTOP_CONNECTOR_VERSION,
+    initialOnBattery,
+  });
   const { rawPort1, rawPort2 } = createElectronMessageChannelPair();
   await brainHost.attachVaultCapturePort(rawPort1);
   const clientPort = wrapRawMessagePort(rawPort2);
@@ -586,6 +615,11 @@ async function startInteractiveDesktopConnector(): Promise<void> {
         sendVaultCaptureRequest,
       },
     },
+    onPauseModeRequested: async (pauseMode) => {
+      if (brainHost?.isAlive()) {
+        await brainHost.setPauseMode(pauseMode);
+      }
+    },
     onError: (err) => {
       void crashReporter.captureException(err).catch(() => {});
     },
@@ -597,6 +631,19 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     app.exit(0);
     return;
   }
+
+  await serviceHandle.brain.applyStatus(
+    toBrainRuntimeUiStatus(brainHost.getLatestStats() ?? initialStats),
+  );
+
+  onBatteryListener = () => {
+    void brainHost?.updateSystemResources({ onBattery: true }).catch(() => {});
+  };
+  onAcListener = () => {
+    void brainHost?.updateSystemResources({ onBattery: false }).catch(() => {});
+  };
+  powerMonitor.on("on-battery", onBatteryListener);
+  powerMonitor.on("on-ac", onAcListener);
 
   windowController = createControlWindowController(serviceHandle);
   serviceHandle.setWindowOpener(async (view) => {

@@ -9,6 +9,52 @@ import type {
 } from "@mnevie/connector-core/ui";
 import type { SanitizedDiagnosticsSnapshot } from "@mnevie/connector-kit/diagnostics";
 import type { UpdaterStatusEvent } from "@mnevie/connector-kit/platform";
+export type BrainPauseMode = "active" | "paused_processing" | "paused_all";
+
+export type BrokerConnectionStatus =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "offline"
+  | "forced_update_required";
+
+export type LeaseMachineState =
+  | "accountless_local"
+  | "online_lease_held"
+  | "offline_lease_unverified"
+  | "confirmed_another_holder"
+  | "paused_by_user"
+  | "forced_update_required";
+
+export interface EmailDailyQuotaStatus {
+  used: number;
+  limit: number;
+  warning: boolean;
+  exceeded: boolean;
+}
+
+export interface BrainRuntimeUiStatus {
+  connectionStatus: BrokerConnectionStatus;
+  reconnectAttempt: number;
+  leaseState: LeaseMachineState;
+  holderDeviceLabel: string | null;
+  pauseMode: BrainPauseMode;
+  lowDiskSpace: boolean;
+  freeDiskBytes: number | null;
+  schedulerThrottled: boolean;
+  onBattery: boolean;
+  systemWarningMessage: string | null;
+  forcedUpdate: {
+    minSupportedVersion: string;
+    reason: string;
+    upgradeUrl?: string;
+  } | null;
+  lastProcessedAtIso: string | null;
+  liveQueued: number;
+  backfillQueued: number;
+  emailQuota: EmailDailyQuotaStatus | null;
+}
 
 export type DesktopNavView =
   | { kind: "overview" }
@@ -62,6 +108,7 @@ export interface AppUiState {
   outgoing: readonly ConnectorSlotState[];
   routes: readonly RouteStatusView[];
   lastError: string | null;
+  brainStatus?: BrainRuntimeUiStatus;
 }
 
 export interface ExportDesktopDiagnosticsResult {
@@ -111,6 +158,10 @@ export interface MessagingConnectorBridge {
   destinations?: {
     listCatalog(): Promise<readonly DestinationCatalogItem[]>;
     addDestination(input: AddDestinationInput): Promise<AddDestinationResult>;
+  };
+
+  brain?: {
+    setPauseMode(mode: BrainPauseMode): Promise<AppUiState>;
   };
 
   checkForUpdates(): Promise<AppUiState>;

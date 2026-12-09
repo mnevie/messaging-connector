@@ -7,6 +7,7 @@ import type {
   AddDestinationInput,
   AddDestinationResult,
   AppUiState,
+  BrainPauseMode,
   DesktopDiagnosticsScope,
   DesktopNavView,
   DestinationCatalogItem,
@@ -79,6 +80,11 @@ const bridge: MessagingConnectorBridge = {
       >,
     addDestination: (input: AddDestinationInput) =>
       ipcRenderer.invoke("mc:destinations:add", input) as Promise<AddDestinationResult>,
+  },
+
+  brain: {
+    setPauseMode: (mode: BrainPauseMode) =>
+      ipcRenderer.invoke("mc:brain:set-pause-mode", mode) as Promise<AppUiState>,
   },
 
   checkForUpdates: () =>
