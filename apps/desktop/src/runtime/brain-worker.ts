@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import {
   VAULT_CAPTURE_IPC_CHANNEL,
@@ -15,6 +16,12 @@ import {
   BrainConnectionManager,
   type BrokerStreamConnector,
 } from "./brain-connection-manager.js";
+import {
+  createInMemorySecretStore,
+  isElectronRuntime,
+  type SecretStore,
+} from "@mnevie/connector-kit/platform";
+import type { VaultLifecycleUiState } from "../ui/ipc-types.js";
 import {
   isMainToBrainMessage,
   isVaultCapturePortRequest,
@@ -38,6 +45,17 @@ import {
   type SystemResourceProbe,
   type SystemResourceScheduleDecision,
 } from "./system-resource-monitor.js";
+import { DeviceSwitchController } from "./device-switch-controller.js";
+import { SignOutLifecycleController } from "./sign-out-lifecycle.js";
+import {
+  VaultBackupManager,
+  type BrainStorageSqliteModule,
+} from "./vault-backup-manager.js";
+import { VaultBindingManager } from "./vault-binding-manager.js";
+
+const VAULT_DEK_SECRET_KEY = "vault_dek_v1";
+const VAULT_INBOX_KEYS_SECRET_KEY = "vault_inbox_keys_v1";
+const VAULT_ARCHIVED_DEK_PREFIX = "vault_dek_archived_";
 
 export interface BrainWorkerControllerDeps {
   bundleFactory?: (config: BrainInitConfig) => InMemoryBrainPortsBundle;
@@ -46,6 +64,17 @@ export interface BrainWorkerControllerDeps {
   resourceProbe?: SystemResourceProbe;
   brainVersion?: string;
   now?: () => number;
+  secretStore?: SecretStore;
+  sqliteLoader?: () => Promise<BrainStorageSqliteModule>;
+  clearOAuthTokens?: () => Promise<void> | void;
+  disconnectSessionBroker?: () => Promise<void> | void;
+  releaseWriterLease?: () => Promise<void> | void;
+  deleteCloudAccount?: (params?: { confirmationPhrase?: string }) => Promise<void> | void;
+  acquireCloudAuthorityAndLease?: (params: {
+    vaultId: string;
+    expectedMinGeneration: number;
+  }) => Promise<{ writerGeneration: number }>;
+  replayPendingInbox?: (afterSeq: number) => Promise<void> | void;
 }
 
 export interface BrainWorkerController {
@@ -85,33 +114,175 @@ function computeEffectiveQueueMode(
   return "active";
 }
 
+function generateInboxKeyPair(): { privateKeyPem: string; publicKeyPem: string } {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  return {
+    privateKeyPem: privateKey,
+    publicKeyPem: publicKey,
+  };
+}
+
+/**
+ * File-backed SecretStore used ONLY in non-Electron Node/Vitest environments when
+ * `vaultDir` is specified and no host `ElectronSafeStorageSecretStore` is attached.
+ */
+function createNodeTestFileSecretStore(filePath: string): SecretStore {
+  const readMap = (): Record<string, string> => {
+    if (!fs.existsSync(filePath)) {
+      return {};
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === "string") {
+            out[k] = v;
+          }
+        }
+        return out;
+      }
+    } catch {
+      // Corrupt keystore; fall back to empty map.
+    }
+    return {};
+  };
+
+  const writeMap = (data: Record<string, string>): void => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+    try {
+      fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      fs.renameSync(tmp, filePath);
+    } catch (err) {
+      fs.rmSync(tmp, { force: true });
+      throw err;
+    }
+  };
+
+  return {
+    async getSecret(key: string): Promise<string | null> {
+      const map = readMap();
+      return Object.prototype.hasOwnProperty.call(map, key) ? map[key]! : null;
+    },
+    async setSecret(key: string, value: string): Promise<void> {
+      const map = readMap();
+      map[key] = value;
+      writeMap(map);
+    },
+    async deleteSecret(key: string): Promise<void> {
+      const map = readMap();
+      if (Object.prototype.hasOwnProperty.call(map, key)) {
+        delete map[key];
+        writeMap(map);
+      }
+    },
+    async hasSecret(key: string): Promise<boolean> {
+      const map = readMap();
+      return Object.prototype.hasOwnProperty.call(map, key);
+    },
+    async clearAll(): Promise<void> {
+      if (fs.existsSync(filePath)) {
+        fs.rmSync(filePath, { force: true });
+      }
+    },
+  };
+}
+
 export function createBrainWorkerController(
   port: ParentPortLike,
   deps: BrainWorkerControllerDeps = {},
 ): BrainWorkerController {
   const nowFn = deps.now ?? (() => Date.now());
   const defaultBrainVersion = deps.brainVersion ?? "0.1.1";
-
   let disposed = false;
   let initialized = false;
   let deviceId = "desktop-device-1";
-  let vaultId = `vault-${crypto.randomUUID()}`;
-  // Vault DEK is generated and retained strictly inside Brain utilityProcess memory; never serialized over IPC.
+  let vaultDir: string | null = null;
+  let useSqliteVault = false;
+
+  // Vault DEK & inbox private key are retained strictly inside Brain utilityProcess memory + SecretStore; never serialized over IPC stats/UI.
   let vaultDek: Buffer | null = crypto.randomBytes(32);
+  let inboxKeyPair: { privateKeyPem: string; publicKeyPem: string } | null = null;
   let vaultLocked = false;
+  let signedOutLocked = false;
   let leaseMode: VaultCaptureLeaseStatus = "unleased";
   let liveQueued = 0;
   let backfillQueued = 0;
   let emailQuota: EmailDailyQuotaStatus | null = null;
+  let brokerConfigured = false;
+  let lastBackupAtIso: string | null = null;
+  let lastBackupPath: string | null = null;
 
-  let bundle: InMemoryBrainPortsBundle = (
-    deps.bundleFactory ??
-    ((cfg) =>
-      createInMemoryBrainPortsBundle({
-        deviceId: cfg.deviceId ?? deviceId,
-        now: deps.now,
-      }))
-  )({ deviceId });
+  const pendingSecretStoreRpcs = new Map<
+    string,
+    {
+      resolve: (value: string | null) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  const pendingCloudDeleteRpcs = new Map<
+    string,
+    {
+      resolve: () => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+
+  let resolvedSecretStore: SecretStore | null = deps.secretStore ?? null;
+
+  const createFreshBundle = (cfg: BrainInitConfig): InMemoryBrainPortsBundle =>
+    (
+      deps.bundleFactory ??
+      ((bundleCfg) =>
+        createInMemoryBrainPortsBundle({
+          deviceId: bundleCfg.deviceId ?? deviceId,
+          now: deps.now,
+        }))
+    )({ ...cfg, deviceId });
+
+  const archiveVaultFilesForDir = (targetVaultDir: string | null) =>
+    async ({ vaultId: prevId, archiveId }: { vaultId: string; archiveId: string }) => {
+      if (!targetVaultDir) {
+        return `archived-vaults/${prevId}/${archiveId}`;
+      }
+      const archiveDir = path.join(targetVaultDir, "archived-vaults", `${prevId}-${archiveId}`);
+      fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+      const sqliteFile = path.join(targetVaultDir, "vault.sqlite");
+      if (fs.existsSync(sqliteFile)) {
+        fs.renameSync(sqliteFile, path.join(archiveDir, "vault.sqlite"));
+      }
+      for (const suffix of ["-wal", "-shm"]) {
+        const sidecar = `${sqliteFile}${suffix}`;
+        if (fs.existsSync(sidecar)) {
+          fs.rmSync(sidecar, { force: true });
+        }
+      }
+      return archiveDir;
+    };
+
+  let bindingManager = new VaultBindingManager({
+    now: nowFn,
+    archiveLocalVaultFiles: archiveVaultFilesForDir(null),
+  });
+
+  let vaultId = bindingManager.getRecord().vaultId;
+
+  const backupManager = new VaultBackupManager({
+    sqliteLoader: deps.sqliteLoader,
+    now: nowFn,
+  });
+
+  let bundle: InMemoryBrainPortsBundle = createFreshBundle({ deviceId });
 
   const trackedCursors = new Map<string, string>();
   const seenEvidenceIds = new Set<string>();
@@ -145,7 +316,6 @@ export function createBrainWorkerController(
   let unsubLease: (() => void) | null = null;
   let unsubSys: (() => void) | null = null;
   let unsubConn: (() => void) | null = null;
-
   function post(message: BrainToMainMessage): void {
     if (!disposed) {
       port.postMessage(message);
@@ -166,12 +336,43 @@ export function createBrainWorkerController(
     return effectiveMode;
   }
 
+  function buildLifecycleState(): VaultLifecycleUiState {
+    const rec = bindingManager.getRecord();
+    const activeLease = bundle.organizer.getActiveLeaseSnapshot();
+    const leaseSnap = leaseStateMachine.getSnapshot();
+    const writerGeneration = Math.max(
+      rec.writerGeneration,
+      leaseSnap.writerGeneration,
+      activeLease?.writerGeneration ?? bundle.organizer.getCurrentWriterGeneration(),
+    );
+    return {
+      vaultId: rec.vaultId,
+      boundUserId: rec.boundUserId,
+      boundUserLabel: rec.boundUserLabel,
+      hasVaultDek: Boolean(vaultDek && vaultDek.byteLength === 32),
+      hasInboxKeypair: Boolean(inboxKeyPair?.privateKeyPem && inboxKeyPair?.publicKeyPem),
+      vaultLocked,
+      leaseMode,
+      writerGeneration,
+      lastOrganizerEventSeq: rec.lastOrganizerEventSeq,
+      committedEvidenceCount: seenEvidenceIds.size,
+      archivedProfilesCount: rec.archivedProfiles.length,
+      pendingMergeUpload: rec.pendingMergeUpload,
+      signedOutLocked,
+      pendingCollision: bindingManager.getPendingCollision(),
+      deviceSwitch: deviceSwitchController.getState(),
+      lastBackupAtIso,
+      lastBackupPath,
+    };
+  }
+
   async function buildStats(): Promise<BrainVaultStatsSnapshot> {
     const effectiveQueueMode = await syncRuntimeModes();
     const leaseSnap = leaseStateMachine.getSnapshot();
     const sysDecision = systemResourceMonitor.getDecision();
     const connSnap = connectionManager.getStatus();
     const activeLease = bundle.organizer.getActiveLeaseSnapshot();
+    const lifecycle = buildLifecycleState();
 
     const cursors: Record<string, string> = {};
     for (const [k, v] of trackedCursors.entries()) {
@@ -180,11 +381,12 @@ export function createBrainWorkerController(
 
     return {
       initialized,
-      vaultId,
+      vaultId: lifecycle.vaultId,
       hasVaultDek: Boolean(vaultDek && vaultDek.byteLength === 32),
       vaultLocked,
       leaseMode,
       writerGeneration: Math.max(
+        lifecycle.writerGeneration,
         leaseSnap.writerGeneration,
         activeLease?.writerGeneration ?? bundle.organizer.getCurrentWriterGeneration(),
       ),
@@ -216,6 +418,7 @@ export function createBrainWorkerController(
       liveQueued,
       backfillQueued,
       emailQuota: emailQuota ? { ...emailQuota } : null,
+      lifecycle,
     };
   }
 
@@ -299,6 +502,267 @@ export function createBrainWorkerController(
       systemResourceMonitor.start();
     }
   }
+  function callHostSecretStore(
+    op: "get" | "set" | "delete",
+    key: string,
+    value?: string,
+  ): Promise<string | null> {
+    if (disposed) {
+      return Promise.reject(new Error("Brain worker disposed"));
+    }
+    const requestId = crypto.randomUUID();
+    return new Promise<string | null>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingSecretStoreRpcs.delete(requestId);
+        reject(new Error("secret_store_rpc_timeout"));
+      }, 10_000);
+      pendingSecretStoreRpcs.set(requestId, { resolve, reject, timer });
+      post({
+        type: "secret_store_request",
+        requestId,
+        op,
+        key,
+        ...(value !== undefined ? { value } : {}),
+      });
+    });
+  }
+
+  function callHostDeleteCloudAccount(confirmationPhrase: string): Promise<void> {
+    if (disposed) {
+      return Promise.reject(new Error("Brain worker disposed"));
+    }
+    const requestId = crypto.randomUUID();
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingCloudDeleteRpcs.delete(requestId);
+        reject(
+          Object.assign(new Error("cloud_account_deletion_timeout"), {
+            code: "cloud_account_deletion_timeout",
+          }),
+        );
+      }, 30_000);
+      pendingCloudDeleteRpcs.set(requestId, { resolve, reject, timer });
+      post({
+        type: "delete_cloud_account_request",
+        requestId,
+        confirmationPhrase,
+      });
+    });
+  }
+
+  async function resolveSecretStore(): Promise<SecretStore> {
+    if (resolvedSecretStore) {
+      return resolvedSecretStore;
+    }
+    // Probe whether BrainWorkerHost has a SecretStore (e.g. ElectronSafeStorageSecretStore in main.ts)
+    try {
+      await callHostSecretStore("get", VAULT_DEK_SECRET_KEY);
+      resolvedSecretStore = {
+        getSecret: (k) => callHostSecretStore("get", k),
+        setSecret: async (k, v) => {
+          await callHostSecretStore("set", k, v);
+        },
+        deleteSecret: async (k) => {
+          await callHostSecretStore("delete", k);
+        },
+        hasSecret: async (k) => (await callHostSecretStore("get", k)) !== null,
+        clearAll: async () => {
+          await callHostSecretStore("delete", VAULT_DEK_SECRET_KEY);
+          await callHostSecretStore("delete", VAULT_INBOX_KEYS_SECRET_KEY);
+        },
+      };
+      return resolvedSecretStore;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== "secret_store_unconfigured" && msg !== "secret_store_rpc_timeout") {
+        throw err;
+      }
+    }
+
+    if (vaultDir && !isElectronRuntime()) {
+      resolvedSecretStore = createNodeTestFileSecretStore(
+        path.join(vaultDir, "secrets", "vault-keystore.json"),
+      );
+      return resolvedSecretStore;
+    }
+
+    resolvedSecretStore = createInMemorySecretStore();
+    return resolvedSecretStore;
+  }
+
+  async function loadOrProvisionVaultSecrets(): Promise<void> {
+    const store = await resolveSecretStore();
+    const existingDekHex = await store.getSecret(VAULT_DEK_SECRET_KEY);
+    if (existingDekHex && /^[0-9a-f]{64}$/i.test(existingDekHex.trim())) {
+      vaultDek = Buffer.from(existingDekHex.trim(), "hex");
+    } else {
+      vaultDek = crypto.randomBytes(32);
+      await store.setSecret(VAULT_DEK_SECRET_KEY, vaultDek.toString("hex"));
+    }
+
+    const existingInboxJson = await store.getSecret(VAULT_INBOX_KEYS_SECRET_KEY);
+    if (existingInboxJson) {
+      try {
+        const parsed = JSON.parse(existingInboxJson) as {
+          privateKeyPem?: unknown;
+          publicKeyPem?: unknown;
+        };
+        if (
+          typeof parsed.privateKeyPem === "string" &&
+          typeof parsed.publicKeyPem === "string"
+        ) {
+          inboxKeyPair = {
+            privateKeyPem: parsed.privateKeyPem,
+            publicKeyPem: parsed.publicKeyPem,
+          };
+          return;
+        }
+      } catch {
+        // Fall through to regenerate
+      }
+    }
+    inboxKeyPair = generateInboxKeyPair();
+    await store.setSecret(VAULT_INBOX_KEYS_SECRET_KEY, JSON.stringify(inboxKeyPair));
+  }
+
+  async function rotateVaultSecrets(archivePreviousVaultId?: string): Promise<void> {
+    const store = await resolveSecretStore();
+    if (archivePreviousVaultId && vaultDek) {
+      await store.setSecret(
+        `${VAULT_ARCHIVED_DEK_PREFIX}${archivePreviousVaultId}`,
+        vaultDek.toString("hex"),
+      );
+    }
+    if (vaultDek) {
+      vaultDek.fill(0);
+    }
+    vaultDek = crypto.randomBytes(32);
+    inboxKeyPair = generateInboxKeyPair();
+    await store.setSecret(VAULT_DEK_SECRET_KEY, vaultDek.toString("hex"));
+    await store.setSecret(VAULT_INBOX_KEYS_SECRET_KEY, JSON.stringify(inboxKeyPair));
+  }
+
+  async function wipePersistedVaultSecretsAndFiles(clearArchives: boolean): Promise<void> {
+    const store = await resolveSecretStore();
+    if (clearArchives) {
+      for (const arch of bindingManager.getRecord().archivedProfiles) {
+        await store.deleteSecret(`${VAULT_ARCHIVED_DEK_PREFIX}${arch.vaultId}`);
+      }
+    }
+    await store.deleteSecret(VAULT_DEK_SECRET_KEY);
+    await store.deleteSecret(VAULT_INBOX_KEYS_SECRET_KEY);
+
+    if (vaultDek) {
+      vaultDek.fill(0);
+      vaultDek = null;
+    }
+    inboxKeyPair = null;
+    seenEvidenceIds.clear();
+    trackedCursors.clear();
+    bundle = createFreshBundle({ deviceId });
+
+    if (vaultDir) {
+      const targets = [
+        "vault.sqlite",
+        "vault.sqlite-wal",
+        "vault.sqlite-shm",
+        "snapshots",
+        ...(clearArchives ? ["archived-vaults"] : []),
+      ];
+      for (const rel of targets) {
+        const target = path.join(vaultDir, rel);
+        if (fs.existsSync(target)) {
+          fs.rmSync(target, { recursive: true, force: true });
+        }
+      }
+    }
+  }
+
+  const deviceSwitchController = new DeviceSwitchController({
+    acquireCloudAuthorityAndLease:
+      deps.acquireCloudAuthorityAndLease ??
+      (async ({ expectedMinGeneration }) => {
+        if (brokerConfigured) {
+          const brokerSnap = await connectionManager.acquireLease({ takeover: true });
+          if (!brokerSnap) {
+            throw new Error("Failed to acquire cloud writer lease during device switch.");
+          }
+          const nextGen = Math.max(expectedMinGeneration, brokerSnap.writerGeneration);
+          return { writerGeneration: nextGen };
+        }
+        const snap = await bundle.organizer.acquireLease({
+          brainDeviceId: deviceId,
+          takeover: true,
+        });
+        const nextGen = Math.max(expectedMinGeneration, snap.writerGeneration);
+        leaseStateMachine.onTakeoverConfirmed({
+          leaseId: snap.leaseId,
+          writerGeneration: nextGen,
+          expiresAtIso: snap.expiresAt,
+        });
+        return { writerGeneration: nextGen };
+      }),
+  });
+
+  let pendingDeleteConfirmationPhrase = "DELETE";
+  let pendingWipeClearArchives = false;
+
+  const signOutController = new SignOutLifecycleController({
+    now: nowFn,
+    clearOAuthTokens: deps.clearOAuthTokens ?? (() => {}),
+    disconnectSessionBroker: async () => {
+      await deps.disconnectSessionBroker?.();
+      brokerConfigured = false;
+      await connectionManager.disconnect({ releaseLease: false }).catch(() => {});
+      leaseStateMachine.onSignedOut();
+    },
+    releaseWriterLease:
+      deps.releaseWriterLease ??
+      (async () => {
+        if (brokerConfigured) {
+          await connectionManager.releaseLease().catch(() => false);
+        }
+        const active = bundle.organizer.getActiveLeaseSnapshot();
+        if (active && active.status === "active") {
+          await bundle.organizer.releaseLease({
+            leaseId: active.leaseId,
+            brainDeviceId: active.brainDeviceId,
+            writerGeneration: active.writerGeneration,
+          });
+        }
+        leaseStateMachine.onLeaseReleased();
+        leaseMode = "unleased";
+      }),
+    pauseBrain: async () => {
+      leaseStateMachine.setPauseMode("paused_all");
+      bundle.vaultCapture.setVaultLocked(true);
+      await syncRuntimeModes();
+    },
+    lockVault: async () => {
+      vaultLocked = true;
+      signedOutLocked = true;
+      bundle.vaultCapture.setVaultLocked(true);
+      bindingManager.setLockState({ vaultLocked: true, signedOutLocked: true });
+    },
+    wipeLocalVaultAndDek: async () => {
+      vaultLocked = true;
+      signedOutLocked = true;
+      await wipePersistedVaultSecretsAndFiles(pendingWipeClearArchives);
+      bundle.vaultCapture.setVaultLocked(true);
+      const nextRec = bindingManager.resetForLocalWipe({
+        lockAfterWipe: true,
+        clearArchives: pendingWipeClearArchives,
+      });
+      vaultId = nextRec.vaultId;
+    },
+    deleteCloudAccount: async () => {
+      if (deps.deleteCloudAccount) {
+        await deps.deleteCloudAccount({ confirmationPhrase: pendingDeleteConfirmationPhrase });
+        return;
+      }
+      await callHostDeleteCloudAccount(pendingDeleteConfirmationPhrase);
+    },
+  });
 
   function detachCapturePort(): void {
     unsubCapturePortMsg?.();
@@ -311,6 +775,48 @@ export function createBrainWorkerController(
       // Best-effort port close
     }
     capturePort = null;
+  }
+
+  function getVaultSqlitePath(): string {
+    if (!vaultDir) {
+      throw new Error("SQLite Vault path is unavailable because vaultDir is not configured.");
+    }
+    return path.join(vaultDir, "vault.sqlite");
+  }
+
+  async function ensureSqliteVaultSeededIfNeeded(): Promise<string> {
+    const dbPath = getVaultSqlitePath();
+    if (!vaultDek) {
+      await loadOrProvisionVaultSecrets();
+    }
+    if (!vaultDek) {
+      throw new Error("Vault DEK is unavailable.");
+    }
+    const mod = await (deps.sqliteLoader
+      ? deps.sqliteLoader()
+      : import("@mnevie/brain-storage-sqlite"));
+    const storage = mod.SqliteBrainStorage.open({
+      dbPath,
+      encryptionKeyHexOrBuffer: vaultDek,
+      vaultId,
+      now: nowFn,
+    });
+    try {
+      const existingKeys = await storage.getInboxKeyPair();
+      if (!existingKeys.privateKeyPem && inboxKeyPair) {
+        await storage.setInboxKeyPair(inboxKeyPair);
+      } else if (existingKeys.privateKeyPem && existingKeys.publicKeyPem) {
+        inboxKeyPair = {
+          privateKeyPem: existingKeys.privateKeyPem,
+          publicKeyPem: existingKeys.publicKeyPem,
+        };
+        const store = await resolveSecretStore();
+        await store.setSecret(VAULT_INBOX_KEYS_SECRET_KEY, JSON.stringify(inboxKeyPair));
+      }
+    } finally {
+      storage.close();
+    }
+    return dbPath;
   }
 
   async function processCaptureRequestMessage(
@@ -338,7 +844,27 @@ export function createBrainWorkerController(
     const leaseSnap = leaseStateMachine.getSnapshot();
     const sysDecision = systemResourceMonitor.getDecision();
 
-    if (vaultLocked) {
+    if (
+      deviceSwitchController.getState().readOnlyMode ||
+      leaseSnap.lastKnownLeaseState === "confirmed_another_holder"
+    ) {
+      return {
+        channel: VAULT_CAPTURE_IPC_CHANNEL,
+        type: "vault_capture_response",
+        requestId: reqMsg.requestId,
+        response: {
+          ok: false,
+          requestId: parsed.data.requestId,
+          committedEvidenceIds: [],
+          deduplicatedCount: 0,
+          cursorCheckpoint: parsed.data.cursorCheckpoint,
+          leaseStatus: "superseded_other",
+          errorCode: "lease_superseded",
+        },
+      };
+    }
+
+    if (vaultLocked || signedOutLocked || bindingManager.getPendingCollision()) {
       return {
         channel: VAULT_CAPTURE_IPC_CHANNEL,
         type: "vault_capture_response",
@@ -368,23 +894,6 @@ export function createBrainWorkerController(
           cursorCheckpoint: parsed.data.cursorCheckpoint,
           leaseStatus: leaseSnap.vaultCaptureLeaseStatus,
           errorCode: "disk_low",
-        },
-      };
-    }
-
-    if (leaseSnap.lastKnownLeaseState === "confirmed_another_holder") {
-      return {
-        channel: VAULT_CAPTURE_IPC_CHANNEL,
-        type: "vault_capture_response",
-        requestId: reqMsg.requestId,
-        response: {
-          ok: false,
-          requestId: parsed.data.requestId,
-          committedEvidenceIds: [],
-          deduplicatedCount: 0,
-          cursorCheckpoint: parsed.data.cursorCheckpoint,
-          leaseStatus: "superseded_other",
-          errorCode: "lease_superseded",
         },
       };
     }
@@ -503,26 +1012,86 @@ export function createBrainWorkerController(
         return;
       }
 
+      case "secret_store_response": {
+        const pending = pendingSecretStoreRpcs.get(msg.requestId);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        pendingSecretStoreRpcs.delete(msg.requestId);
+        if (msg.error) {
+          pending.reject(new Error(msg.error));
+        } else {
+          pending.resolve(msg.value ?? null);
+        }
+        return;
+      }
+
+      case "delete_cloud_account_response": {
+        const pending = pendingCloudDeleteRpcs.get(msg.requestId);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        pendingCloudDeleteRpcs.delete(msg.requestId);
+        if (msg.ok) {
+          pending.resolve();
+        } else {
+          const errCode = msg.error ?? "cloud_account_deletion_unavailable";
+          pending.reject(Object.assign(new Error(errCode), { code: errCode }));
+        }
+        return;
+      }
+
       case "init": {
         deviceId = msg.config.deviceId?.trim() || deviceId;
-        if (msg.config.vaultId?.trim()) {
-          vaultId = msg.config.vaultId.trim();
+        vaultDir = msg.config.vaultDir?.trim() || null;
+        useSqliteVault = Boolean(msg.config.useSqliteVault && vaultDir);
+        resolvedSecretStore = deps.secretStore ?? null;
+
+        if (vaultDir) {
+          fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
+          bindingManager = new VaultBindingManager({
+            bindingFilePath: path.join(vaultDir, "vault-binding.json"),
+            initialVaultId: msg.config.vaultId,
+            now: nowFn,
+            archiveLocalVaultFiles: archiveVaultFilesForDir(vaultDir),
+          });
+        } else if (msg.config.vaultId?.trim()) {
+          bindingManager = new VaultBindingManager({
+            initialVaultId: msg.config.vaultId.trim(),
+            now: nowFn,
+            archiveLocalVaultFiles: archiveVaultFilesForDir(null),
+          });
         }
-        if (!vaultDek) {
-          vaultDek = crypto.randomBytes(32);
+
+        const loadedRec = bindingManager.getRecord();
+        vaultId = loadedRec.vaultId;
+        vaultLocked = loadedRec.vaultLocked;
+        signedOutLocked = loadedRec.signedOutLocked;
+
+        await loadOrProvisionVaultSecrets();
+
+        if (useSqliteVault && vaultDir && vaultDek) {
+          const mod = await (deps.sqliteLoader
+            ? deps.sqliteLoader()
+            : import("@mnevie/brain-storage-sqlite"));
+          const dbPath = path.join(vaultDir, "vault.sqlite");
+          const preMig = await backupManager.openWithPreMigrationSnapshot({
+            dbPath,
+            encryptionKeyHexOrBuffer: vaultDek,
+            vaultId,
+            snapshotDir: path.join(vaultDir, "snapshots"),
+            targetSchemaVersion: mod.SCHEMA_VERSION,
+          });
+          if (!preMig.ok) {
+            throw new Error(preMig.errorMessage ?? "Failed to open encrypted SQLite vault.");
+          }
+          await ensureSqliteVaultSeededIfNeeded();
         }
-        bundle = (
-          deps.bundleFactory ??
-          ((cfg) =>
-            createInMemoryBrainPortsBundle({
-              deviceId: cfg.deviceId ?? deviceId,
-              now: deps.now,
-            }))
-        )({ ...msg.config, deviceId });
+
+        bundle = createFreshBundle(msg.config);
         bundle.vaultCapture.setVaultLocked(vaultLocked);
         bindManagers(msg.config);
+        brokerConfigured = Boolean(msg.config.brokerBaseUrl && msg.config.authToken);
 
-        if (msg.config.brokerBaseUrl && msg.config.authToken) {
+        if (brokerConfigured) {
           void connectionManager.start().catch(() => {});
         }
 
@@ -554,8 +1123,14 @@ export function createBrainWorkerController(
         return;
       }
 
+      case "get_vault_lifecycle_state": {
+        post({ type: "rpc_result", requestId: msg.requestId, data: buildLifecycleState() });
+        return;
+      }
+
       case "set_vault_locked": {
         vaultLocked = msg.locked;
+        bindingManager.setLockState({ vaultLocked: msg.locked });
         bundle.vaultCapture.setVaultLocked(msg.locked);
         const stats = await buildStats();
         post({ type: "rpc_result", requestId: msg.requestId, data: stats });
@@ -619,6 +1194,7 @@ export function createBrainWorkerController(
 
       case "configure_broker_session": {
         if (msg.signedInUserId === null) {
+          brokerConfigured = false;
           await connectionManager.disconnect({ releaseLease: Boolean(msg.releaseLease) });
           leaseStateMachine.onSignedOut();
         } else {
@@ -629,7 +1205,11 @@ export function createBrainWorkerController(
             brokerBaseUrl: msg.brokerBaseUrl,
             authToken: msg.authToken,
           });
+          if (msg.brokerBaseUrl !== undefined && msg.authToken !== undefined) {
+            brokerConfigured = Boolean(msg.brokerBaseUrl && msg.authToken);
+          }
           if (msg.connect) {
+            brokerConfigured = true;
             await connectionManager.start({ takeover: Boolean(msg.takeover) });
           } else if (msg.connect === false) {
             await connectionManager.disconnect({ releaseLease: Boolean(msg.releaseLease) });
@@ -663,6 +1243,239 @@ export function createBrainWorkerController(
         return;
       }
 
+      case "evaluate_sign_in_binding": {
+        const evaluation = bindingManager.evaluateSignIn(msg.input);
+        vaultId = evaluation.record.vaultId;
+        vaultLocked = evaluation.record.vaultLocked;
+        signedOutLocked = evaluation.record.signedOutLocked;
+        bundle.vaultCapture.setVaultLocked(vaultLocked);
+        if (evaluation.status === "bound") {
+          leaseStateMachine.onSignedIn({ userId: msg.input.userId });
+          if (!vaultDek) {
+            await loadOrProvisionVaultSecrets();
+          }
+        }
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { evaluation, lifecycle: buildLifecycleState() },
+        });
+        publishStatusChanged();
+        return;
+      }
+
+      case "resolve_vault_collision": {
+        const prevVaultId = bindingManager.getRecord().vaultId;
+        const result = await bindingManager.resolveCollision(msg.choice);
+        vaultId = result.record.vaultId;
+        vaultLocked = result.record.vaultLocked;
+        signedOutLocked = result.record.signedOutLocked;
+        bundle.vaultCapture.setVaultLocked(vaultLocked);
+
+        if (result.resolved && result.record.boundUserId) {
+          leaseStateMachine.onSignedIn({ userId: result.record.boundUserId });
+        }
+
+        if (result.resolved && result.record.vaultId !== prevVaultId) {
+          await rotateVaultSecrets(prevVaultId);
+          seenEvidenceIds.clear();
+          trackedCursors.clear();
+          bundle = createFreshBundle({ deviceId });
+          bundle.vaultCapture.setVaultLocked(vaultLocked);
+          if (useSqliteVault && vaultDir) {
+            await ensureSqliteVaultSeededIfNeeded();
+          }
+        }
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { result, lifecycle: buildLifecycleState() },
+        });
+        publishStatusChanged();
+        return;
+      }
+
+      case "execute_sign_out": {
+        pendingWipeClearArchives = false;
+        const result = await signOutController.executeSignOut(msg.input);
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { result, lifecycle: buildLifecycleState() },
+        });
+        publishStatusChanged();
+        return;
+      }
+
+      case "execute_account_deletion": {
+        pendingDeleteConfirmationPhrase = msg.input.confirmationPhrase;
+        pendingWipeClearArchives = true;
+        try {
+          const result = await signOutController.executeAccountDeletion(msg.input);
+          post({
+            type: "rpc_result",
+            requestId: msg.requestId,
+            data: { result, lifecycle: buildLifecycleState() },
+          });
+          publishStatusChanged();
+        } finally {
+          pendingWipeClearArchives = false;
+        }
+        return;
+      }
+
+      case "evaluate_device_switch": {
+        const rec = bindingManager.getRecord();
+        deviceSwitchController.evaluate({
+          leaseStatus: msg.input.leaseStatus,
+          localVaultId: rec.vaultId,
+          localWriterGeneration: rec.writerGeneration,
+          cloudActiveVaultId: msg.input.cloudActiveVaultId,
+          cloudWriterGeneration: msg.input.cloudWriterGeneration,
+          currentHolderDeviceLabel: msg.input.currentHolderDeviceLabel,
+          currentHolderLastActiveAtIso: msg.input.currentHolderLastActiveAtIso,
+          strandedOfflineEvidenceCount: msg.input.strandedOfflineEvidenceCount,
+        });
+        if (deviceSwitchController.getState().readOnlyMode) {
+          leaseStateMachine.onAnotherHolderConfirmed({
+            holderDeviceLabel: msg.input.currentHolderDeviceLabel ?? undefined,
+            writerGeneration: msg.input.cloudWriterGeneration,
+          });
+          await syncRuntimeModes();
+          bundle.vaultCapture.setVaultLocked(true);
+        }
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { lifecycle: buildLifecycleState() },
+        });
+        publishStatusChanged();
+        return;
+      }
+
+      case "confirm_device_switch": {
+        const rec = bindingManager.getRecord();
+        const result = await deviceSwitchController.confirmSwitchToThisDevice({
+          localVaultId: rec.vaultId,
+          confirmStrandedEvidenceWarning: msg.confirmStrandedEvidenceWarning,
+        });
+        const nextGen =
+          typeof msg.newWriterGeneration === "number"
+            ? Math.max(msg.newWriterGeneration, result.newWriterGeneration)
+            : result.newWriterGeneration;
+        bindingManager.setWriterGeneration(nextGen);
+        if (leaseStateMachine.getSnapshot().writerGeneration < nextGen) {
+          leaseStateMachine.onTakeoverConfirmed({
+            leaseId: bundle.organizer.getActiveLeaseSnapshot()?.leaseId ?? "device-switch-lease",
+            writerGeneration: nextGen,
+            expiresAtIso: new Date(nowFn() + 60_000).toISOString(),
+          });
+        }
+        vaultLocked = false;
+        bindingManager.setLockState({ vaultLocked: false });
+        bundle.vaultCapture.setVaultLocked(false);
+        await syncRuntimeModes();
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { result, lifecycle: buildLifecycleState() },
+        });
+        publishStatusChanged();
+        return;
+      }
+
+      case "acknowledge_read_only_mode": {
+        deviceSwitchController.acknowledgeReadOnlyMode();
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { lifecycle: buildLifecycleState() },
+        });
+        return;
+      }
+
+      case "export_vault_backup": {
+        const dbPath = await ensureSqliteVaultSeededIfNeeded();
+        if (!vaultDek) {
+          throw new Error("Vault DEK is unavailable for backup export.");
+        }
+        const result = await backupManager.exportBackup({
+          dbPath,
+          encryptionKeyHexOrBuffer: vaultDek,
+          destPath: msg.input.destPath,
+          password: msg.input.password,
+          vaultId,
+          snapshotDir: vaultDir ? path.join(vaultDir, "snapshots") : undefined,
+        });
+        lastBackupAtIso = result.descriptor.createdAt;
+        lastBackupPath = result.filePath;
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { result, lifecycle: buildLifecycleState() },
+        });
+        return;
+      }
+
+      case "inspect_vault_backup": {
+        const inspection = await backupManager.inspectBackup({
+          archivePath: msg.input.archivePath,
+          password: msg.input.password,
+        });
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: inspection,
+        });
+        return;
+      }
+
+      case "restore_vault_backup": {
+        const dbPath = getVaultSqlitePath();
+        if (!vaultDek) {
+          await loadOrProvisionVaultSecrets();
+        }
+        if (!vaultDek) {
+          throw new Error("Vault DEK is unavailable for restore.");
+        }
+        const rec = bindingManager.getRecord();
+        const isSignedIn = rec.boundUserId !== null && !signedOutLocked;
+        const result = await backupManager.restoreBackup({
+          archivePath: msg.input.archivePath,
+          password: msg.input.password,
+          dbPath,
+          encryptionKeyHexOrBuffer: vaultDek,
+          snapshotDir: vaultDir ? path.join(vaultDir, "snapshots") : undefined,
+          confirmPointInTimeOverwrite: msg.input.confirmPointInTimeOverwrite,
+          signedIn: isSignedIn,
+          onReplayPendingInbox:
+            deps.replayPendingInbox ??
+            (brokerConfigured
+              ? async () => {
+                  await connectionManager.start({ takeover: true });
+                }
+              : undefined),
+          onBumpWriterGeneration: async () => {
+            const nextGen = rec.writerGeneration + 1;
+            bindingManager.setWriterGeneration(nextGen);
+            return nextGen;
+          },
+        });
+        bindingManager.adoptRestoredVault({
+          vaultId: result.descriptor.vaultId,
+          lastOrganizerEventSeq: result.lastOrganizerEventSeq,
+          writerGeneration: result.bumpedWriterGeneration ?? undefined,
+        });
+        vaultId = result.descriptor.vaultId;
+        await ensureSqliteVaultSeededIfNeeded();
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { result, lifecycle: buildLifecycleState() },
+        });
+        return;
+      }
+
       case "tunnel_vault_capture_request": {
         const reply = await processCaptureRequestMessage(msg.message);
         post({ type: "tunnel_vault_capture_response", message: reply });
@@ -677,10 +1490,21 @@ export function createBrainWorkerController(
         await connectionManager.disconnect({ releaseLease: false }).catch(() => {});
         connectionManager.dispose();
         systemResourceMonitor.stop();
+        for (const [id, p] of pendingSecretStoreRpcs) {
+          clearTimeout(p.timer);
+          p.reject(new Error("Brain worker stopped"));
+          pendingSecretStoreRpcs.delete(id);
+        }
+        for (const [id, p] of pendingCloudDeleteRpcs) {
+          clearTimeout(p.timer);
+          p.reject(new Error("Brain worker stopped"));
+          pendingCloudDeleteRpcs.delete(id);
+        }
         if (vaultDek) {
           vaultDek.fill(0);
           vaultDek = null;
         }
+        inboxKeyPair = null;
         post({ type: "rpc_result", requestId: msg.requestId, data: { stopped: true } });
         return;
       }
@@ -726,10 +1550,21 @@ export function createBrainWorkerController(
       unsubConn?.();
       connectionManager.dispose();
       systemResourceMonitor.stop();
+      for (const [id, p] of pendingSecretStoreRpcs) {
+        clearTimeout(p.timer);
+        p.reject(new Error("Brain worker disposed"));
+        pendingSecretStoreRpcs.delete(id);
+      }
+      for (const [id, p] of pendingCloudDeleteRpcs) {
+        clearTimeout(p.timer);
+        p.reject(new Error("Brain worker disposed"));
+        pendingCloudDeleteRpcs.delete(id);
+      }
       if (vaultDek) {
         vaultDek.fill(0);
         vaultDek = null;
       }
+      inboxKeyPair = null;
     },
   };
 }

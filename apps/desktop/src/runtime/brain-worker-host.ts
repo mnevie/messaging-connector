@@ -1,8 +1,29 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { VaultCaptureLeaseStatus } from "@mnevie/brain-ports/ipc";
-import type { BrainPauseMode, EmailDailyQuotaStatus } from "../ui/ipc-types.js";
+import type { SecretStore } from "@mnevie/connector-kit/platform";
+import type {
+  BrainPauseMode,
+  EmailDailyQuotaStatus,
+  VaultAccountDeletionInput,
+  VaultBackupExportInput,
+  VaultBackupInspectInput,
+  VaultBackupInspectionView,
+  VaultBackupRestoreInput,
+  VaultCollisionChoice,
+  VaultDeviceSwitchEvaluateInput,
+  VaultLifecycleUiState,
+  VaultSignInEvaluateInput,
+  VaultSignOutInput,
+} from "../ui/ipc-types.js";
+import type { ConfirmDeviceSwitchResult } from "./device-switch-controller.js";
+import type { AccountDeletionResult, SignOutResult } from "./sign-out-lifecycle.js";
 import type { SystemResourceSample } from "./system-resource-monitor.js";
+import type { VaultBackupExportResult, VaultBackupRestoreResult } from "./vault-backup-manager.js";
+import type {
+  ResolveVaultCollisionResult,
+  VaultBindingEvaluationResult,
+} from "./vault-binding-manager.js";
 import {
   createElectronUtilityProcessTransport,
   isBrainToMainMessage,
@@ -43,6 +64,8 @@ export interface BrainWorkerHostHandlers {
 export interface BrainWorkerHostOptions {
   transport: WorkerProcessTransport;
   handlers?: BrainWorkerHostHandlers;
+  secretStore?: SecretStore;
+  deleteCloudAccount?: (params: { confirmationPhrase: string }) => Promise<void>;
   rpcTimeoutMs?: number;
   initTimeoutMs?: number;
 }
@@ -53,6 +76,10 @@ const DEFAULT_BRAIN_INIT_TIMEOUT_MS = 90_000;
 export class BrainWorkerHost {
   private readonly transport: WorkerProcessTransport;
   private readonly handlers: BrainWorkerHostHandlers;
+  private readonly secretStore?: SecretStore;
+  private readonly deleteCloudAccountHandler?: (params: {
+    confirmationPhrase: string;
+  }) => Promise<void>;
   private readonly rpcTimeoutMs: number;
   private readonly initTimeoutMs: number;
   private readonly pendingRpcs = new Map<
@@ -80,6 +107,8 @@ export class BrainWorkerHost {
   constructor(options: BrainWorkerHostOptions) {
     this.transport = options.transport;
     this.handlers = options.handlers ?? {};
+    this.secretStore = options.secretStore;
+    this.deleteCloudAccountHandler = options.deleteCloudAccount;
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_BRAIN_RPC_TIMEOUT_MS;
     this.initTimeoutMs =
       options.initTimeoutMs ?? options.rpcTimeoutMs ?? DEFAULT_BRAIN_INIT_TIMEOUT_MS;
@@ -221,6 +250,82 @@ export class BrainWorkerHost {
       }
       case "tunnel_vault_capture_response": {
         this.handlers.onTunnelVaultCaptureResponse?.(raw.message);
+        return;
+      }
+      case "secret_store_request": {
+        void (async () => {
+          try {
+            if (!this.secretStore) {
+              this.transport.postMessage({
+                type: "secret_store_response",
+                requestId: raw.requestId,
+                error: "secret_store_unconfigured",
+              } satisfies MainToBrainMessage);
+              return;
+            }
+            if (raw.op === "get") {
+              const value = await this.secretStore.getSecret(raw.key);
+              this.transport.postMessage({
+                type: "secret_store_response",
+                requestId: raw.requestId,
+                value,
+              } satisfies MainToBrainMessage);
+            } else if (raw.op === "set") {
+              await this.secretStore.setSecret(raw.key, raw.value ?? "");
+              this.transport.postMessage({
+                type: "secret_store_response",
+                requestId: raw.requestId,
+                value: null,
+              } satisfies MainToBrainMessage);
+            } else {
+              await this.secretStore.deleteSecret(raw.key);
+              this.transport.postMessage({
+                type: "secret_store_response",
+                requestId: raw.requestId,
+                value: null,
+              } satisfies MainToBrainMessage);
+            }
+          } catch (err) {
+            if (!this.disposed && !this.exited) {
+              this.transport.postMessage({
+                type: "secret_store_response",
+                requestId: raw.requestId,
+                error: err instanceof Error ? err.message : String(err),
+              } satisfies MainToBrainMessage);
+            }
+          }
+        })();
+        return;
+      }
+      case "delete_cloud_account_request": {
+        void (async () => {
+          try {
+            if (!this.deleteCloudAccountHandler) {
+              this.transport.postMessage({
+                type: "delete_cloud_account_response",
+                requestId: raw.requestId,
+                ok: false,
+                error: "cloud_account_deletion_unavailable",
+              } satisfies MainToBrainMessage);
+              return;
+            }
+            await this.deleteCloudAccountHandler({ confirmationPhrase: raw.confirmationPhrase });
+            this.transport.postMessage({
+              type: "delete_cloud_account_response",
+              requestId: raw.requestId,
+              ok: true,
+            } satisfies MainToBrainMessage);
+          } catch (err) {
+            if (!this.disposed && !this.exited) {
+              this.transport.postMessage({
+                type: "delete_cloud_account_response",
+                requestId: raw.requestId,
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              } satisfies MainToBrainMessage);
+            }
+          }
+        })();
         return;
       }
       case "error": {
@@ -369,6 +474,112 @@ export class BrainWorkerHost {
     }));
     this.latestStats = stats;
     return stats;
+  }
+
+  async getVaultLifecycleState(): Promise<VaultLifecycleUiState> {
+    return await this.callRpc<VaultLifecycleUiState>((requestId) => ({
+      type: "get_vault_lifecycle_state",
+      requestId,
+    }));
+  }
+
+  async evaluateSignInBinding(
+    input: VaultSignInEvaluateInput,
+  ): Promise<{ evaluation: VaultBindingEvaluationResult; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc((requestId) => ({
+      type: "evaluate_sign_in_binding",
+      requestId,
+      input,
+    }));
+  }
+
+  async resolveVaultCollision(
+    choice: VaultCollisionChoice,
+  ): Promise<{ result: ResolveVaultCollisionResult; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc((requestId) => ({
+      type: "resolve_vault_collision",
+      requestId,
+      choice,
+    }));
+  }
+
+  async executeSignOut(
+    input: VaultSignOutInput,
+  ): Promise<{ result: SignOutResult; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc((requestId) => ({
+      type: "execute_sign_out",
+      requestId,
+      input,
+    }));
+  }
+
+  async executeAccountDeletion(
+    input: VaultAccountDeletionInput,
+  ): Promise<{ result: AccountDeletionResult; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc((requestId) => ({
+      type: "execute_account_deletion",
+      requestId,
+      input,
+    }));
+  }
+
+  async evaluateDeviceSwitch(
+    input: VaultDeviceSwitchEvaluateInput,
+  ): Promise<{ lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc((requestId) => ({
+      type: "evaluate_device_switch",
+      requestId,
+      input,
+    }));
+  }
+
+  async confirmDeviceSwitch(
+    confirmStrandedEvidenceWarning: boolean,
+    newWriterGeneration?: number,
+  ): Promise<{ result: ConfirmDeviceSwitchResult; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc((requestId) => ({
+      type: "confirm_device_switch",
+      requestId,
+      confirmStrandedEvidenceWarning,
+      ...(newWriterGeneration !== undefined ? { newWriterGeneration } : {}),
+    }));
+  }
+
+  async acknowledgeReadOnlyMode(): Promise<{ lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc((requestId) => ({
+      type: "acknowledge_read_only_mode",
+      requestId,
+    }));
+  }
+
+  async exportVaultBackup(
+    input: VaultBackupExportInput,
+  ): Promise<{ result: VaultBackupExportResult; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc((requestId) => ({
+      type: "export_vault_backup",
+      requestId,
+      input,
+    }));
+  }
+
+  async inspectVaultBackup(
+    input: VaultBackupInspectInput,
+  ): Promise<VaultBackupInspectionView> {
+    return await this.callRpc((requestId) => ({
+      type: "inspect_vault_backup",
+      requestId,
+      input,
+    }));
+  }
+
+  async restoreVaultBackup(
+    input: VaultBackupRestoreInput,
+  ): Promise<{ result: VaultBackupRestoreResult; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc((requestId) => ({
+      type: "restore_vault_backup",
+      requestId,
+      input,
+    }));
   }
 
   forwardTunnelCaptureRequest(message: VaultCapturePortRequestMessage): void {

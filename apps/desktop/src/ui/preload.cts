@@ -13,6 +13,16 @@ import type {
   DestinationCatalogItem,
   ExportDesktopDiagnosticsResult,
   MessagingConnectorBridge,
+  VaultAccountDeletionInput,
+  VaultBackupExportInput,
+  VaultBackupInspectInput,
+  VaultBackupInspectionView,
+  VaultBackupRestoreInput,
+  VaultCollisionChoice,
+  VaultDeviceSwitchEvaluateInput,
+  VaultLifecycleActionResult,
+  VaultSignInEvaluateInput,
+  VaultSignOutInput,
 } from "./ipc-types.js";
 
 const bridge: MessagingConnectorBridge = {
@@ -85,6 +95,39 @@ const bridge: MessagingConnectorBridge = {
   brain: {
     setPauseMode: (mode: BrainPauseMode) =>
       ipcRenderer.invoke("mc:brain:set-pause-mode", mode) as Promise<AppUiState>,
+  },
+
+  vault: {
+    evaluateSignIn: (input: VaultSignInEvaluateInput) =>
+      ipcRenderer.invoke("mc:vault:evaluate-sign-in", input) as Promise<VaultLifecycleActionResult>,
+    resolveCollision: (choice: VaultCollisionChoice) =>
+      ipcRenderer.invoke("mc:vault:resolve-collision", choice) as Promise<VaultLifecycleActionResult>,
+    signOut: (input: VaultSignOutInput) =>
+      ipcRenderer.invoke("mc:vault:sign-out", input) as Promise<VaultLifecycleActionResult>,
+    deleteAccount: (input: VaultAccountDeletionInput) =>
+      ipcRenderer.invoke("mc:vault:delete-account", input) as Promise<VaultLifecycleActionResult>,
+    evaluateDeviceSwitch: (input: VaultDeviceSwitchEvaluateInput) =>
+      ipcRenderer.invoke("mc:vault:evaluate-device-switch", input) as Promise<VaultLifecycleActionResult>,
+    confirmDeviceSwitch: (confirmStrandedEvidenceWarning: boolean) =>
+      ipcRenderer.invoke(
+        "mc:vault:confirm-device-switch",
+        confirmStrandedEvidenceWarning,
+      ) as Promise<VaultLifecycleActionResult>,
+    acknowledgeReadOnlyMode: () =>
+      ipcRenderer.invoke("mc:vault:acknowledge-read-only") as Promise<VaultLifecycleActionResult>,
+    exportBackup: (input: VaultBackupExportInput) =>
+      ipcRenderer.invoke("mc:vault:export-backup", input) as Promise<VaultLifecycleActionResult>,
+    inspectBackup: (input: VaultBackupInspectInput) =>
+      ipcRenderer.invoke(
+        "mc:vault:inspect-backup",
+        input,
+      ) as Promise<VaultLifecycleActionResult<VaultBackupInspectionView>>,
+    restoreBackup: (input: VaultBackupRestoreInput) =>
+      ipcRenderer.invoke("mc:vault:restore-backup", input) as Promise<VaultLifecycleActionResult>,
+    pickBackupSavePath: () =>
+      ipcRenderer.invoke("mc:vault:pick-backup-save-path") as Promise<string | null>,
+    pickBackupOpenPath: () =>
+      ipcRenderer.invoke("mc:vault:pick-backup-open-path") as Promise<string | null>,
   },
 
   checkForUpdates: () =>

@@ -16,6 +16,8 @@ import type {
   DesktopNavView,
   DestinationCatalogItem,
   MessagingConnectorBridge,
+  VaultBackupInspectionView,
+  VaultCollisionChoice,
 } from "./ipc-types.js";
 
 declare global {
@@ -57,6 +59,18 @@ let destinationCatalogError: string | null = null;
 let selectedCatalogDestinationId: string | null = null;
 let addDestinationSubmitting = false;
 let addDestinationError: string | null = null;
+let vaultActionFeedback: { tone: "ok" | "error"; message: string } | null = null;
+let vaultBackupInspectResult: VaultBackupInspectionView | null = null;
+let vaultExportPathDraft = "";
+let vaultExportPasswordDraft = "";
+let vaultRestorePathDraft = "";
+let vaultRestorePasswordDraft = "";
+let vaultRestoreConfirmOverwrite = false;
+let vaultSwitchConfirmStranded = false;
+let vaultSignOutDisposition: "lock_and_keep" | "wipe_local_copy" = "lock_and_keep";
+let vaultSignOutConfirmWipe = false;
+let vaultDeletePhraseDraft = "";
+let vaultDeleteConfirmChecked = false;
 
 function reportAsyncUiError(err: unknown): void {
   uiTransientError = err instanceof Error ? err.message : String(err);
@@ -197,6 +211,9 @@ function isSameNavView(a: DesktopNavView, b: DesktopNavView): boolean {
     return true;
   }
   if (a.kind === "diagnostics" && b.kind === "diagnostics") {
+    return true;
+  }
+  if (a.kind === "vault" && b.kind === "vault") {
     return true;
   }
   if (a.kind === "add-destination" && b.kind === "add-destination") {
@@ -522,6 +539,17 @@ function renderSidebar(state: AppUiState): void {
   appLabel.className = "nav-section-label";
   appLabel.textContent = "App";
   fragment.appendChild(appLabel);
+
+  const vaultBtn = document.createElement("button");
+  vaultBtn.type = "button";
+  vaultBtn.className = "nav-item";
+  vaultBtn.dataset["focusKey"] = "nav:vault";
+  if (isSameNavView(activeView, { kind: "vault" })) {
+    vaultBtn.classList.add("active");
+  }
+  vaultBtn.textContent = "Vault & Account";
+  vaultBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+  fragment.appendChild(vaultBtn);
 
   const diagBtn = document.createElement("button");
   diagBtn.type = "button";
@@ -1142,6 +1170,52 @@ function renderOverviewView(state: AppUiState): DocumentFragment {
     frag.appendChild(renderBrainRuntimeCard(state.brainStatus));
   }
 
+  const vl = state.vaultLifecycle;
+  if (vl?.pendingCollision) {
+    const colBanner = document.createElement("div");
+    colBanner.className = "banner warn";
+    const colTitle = document.createElement("div");
+    colTitle.className = "banner-title";
+    colTitle.textContent = "Vault & Account Binding Conflict Requires Your Choice";
+    const colBody = document.createElement("div");
+    colBody.className = "banner-body";
+    colBody.textContent = vl.pendingCollision.message;
+    const colActions = document.createElement("div");
+    colActions.className = "banner-actions";
+    const resolveBtn = document.createElement("button");
+    resolveBtn.type = "button";
+    resolveBtn.className = "btn primary";
+    resolveBtn.textContent = "Resolve Vault Conflict…";
+    resolveBtn.dataset["focusKey"] = "ov:resolve-vault-collision";
+    resolveBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    colActions.appendChild(resolveBtn);
+    colBanner.append(colTitle, colBody, colActions);
+    frag.appendChild(colBanner);
+  }
+  if (vl?.deviceSwitch.required) {
+    const swBanner = document.createElement("div");
+    swBanner.className = "banner error";
+    const swTitle = document.createElement("div");
+    swTitle.className = "banner-title";
+    swTitle.textContent = "Another Device Holds Active Writer Lease (Read-Only Mode)";
+    const swBody = document.createElement("div");
+    swBody.className = "banner-body";
+    swBody.textContent =
+      vl.deviceSwitch.warningMessage ??
+      "Confirm switching active writer authority to this Mac or export a backup in read-only mode.";
+    const swActions = document.createElement("div");
+    swActions.className = "banner-actions";
+    const swBtn = document.createElement("button");
+    swBtn.type = "button";
+    swBtn.className = "btn primary";
+    swBtn.textContent = "Review Device Switch…";
+    swBtn.dataset["focusKey"] = "ov:device-switch";
+    swBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    swActions.appendChild(swBtn);
+    swBanner.append(swTitle, swBody, swActions);
+    frag.appendChild(swBanner);
+  }
+
   const inHeading = document.createElement("div");
   inHeading.className = "section-heading";
   inHeading.textContent = "Incoming";
@@ -1589,6 +1663,52 @@ function renderConnectorDetailView(
   }
   frag.appendChild(header);
 
+  const vl = state.vaultLifecycle;
+  if (vl?.pendingCollision) {
+    const colBanner = document.createElement("div");
+    colBanner.className = "banner warn";
+    const colTitle = document.createElement("div");
+    colTitle.className = "banner-title";
+    colTitle.textContent = "Vault & Account Binding Conflict Requires Your Choice";
+    const colBody = document.createElement("div");
+    colBody.className = "banner-body";
+    colBody.textContent = vl.pendingCollision.message;
+    const colActions = document.createElement("div");
+    colActions.className = "banner-actions";
+    const resolveBtn = document.createElement("button");
+    resolveBtn.type = "button";
+    resolveBtn.className = "btn primary";
+    resolveBtn.textContent = "Resolve Vault Conflict…";
+    resolveBtn.dataset["focusKey"] = "ov:resolve-vault-collision";
+    resolveBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    colActions.appendChild(resolveBtn);
+    colBanner.append(colTitle, colBody, colActions);
+    frag.appendChild(colBanner);
+  }
+  if (vl?.deviceSwitch.required) {
+    const swBanner = document.createElement("div");
+    swBanner.className = "banner error";
+    const swTitle = document.createElement("div");
+    swTitle.className = "banner-title";
+    swTitle.textContent = "Another Device Holds Active Writer Lease (Read-Only Mode)";
+    const swBody = document.createElement("div");
+    swBody.className = "banner-body";
+    swBody.textContent =
+      vl.deviceSwitch.warningMessage ??
+      "Confirm switching active writer authority to this Mac or export a backup in read-only mode.";
+    const swActions = document.createElement("div");
+    swActions.className = "banner-actions";
+    const swBtn = document.createElement("button");
+    swBtn.type = "button";
+    swBtn.className = "btn primary";
+    swBtn.textContent = "Review Device Switch…";
+    swBtn.dataset["focusKey"] = "ov:device-switch";
+    swBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    swActions.appendChild(swBtn);
+    swBanner.append(swTitle, swBody, swActions);
+    frag.appendChild(swBanner);
+  }
+
   const feedback = actionFeedbackByConnector.get(`${direction}:${connectorId}`);
   if (feedback) {
     const fb = document.createElement("div");
@@ -1796,6 +1916,52 @@ function renderFiltersView(state: AppUiState, connectorId: string): DocumentFrag
   header.append(left, headerActions);
   frag.appendChild(header);
 
+  const vl = state.vaultLifecycle;
+  if (vl?.pendingCollision) {
+    const colBanner = document.createElement("div");
+    colBanner.className = "banner warn";
+    const colTitle = document.createElement("div");
+    colTitle.className = "banner-title";
+    colTitle.textContent = "Vault & Account Binding Conflict Requires Your Choice";
+    const colBody = document.createElement("div");
+    colBody.className = "banner-body";
+    colBody.textContent = vl.pendingCollision.message;
+    const colActions = document.createElement("div");
+    colActions.className = "banner-actions";
+    const resolveBtn = document.createElement("button");
+    resolveBtn.type = "button";
+    resolveBtn.className = "btn primary";
+    resolveBtn.textContent = "Resolve Vault Conflict…";
+    resolveBtn.dataset["focusKey"] = "ov:resolve-vault-collision";
+    resolveBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    colActions.appendChild(resolveBtn);
+    colBanner.append(colTitle, colBody, colActions);
+    frag.appendChild(colBanner);
+  }
+  if (vl?.deviceSwitch.required) {
+    const swBanner = document.createElement("div");
+    swBanner.className = "banner error";
+    const swTitle = document.createElement("div");
+    swTitle.className = "banner-title";
+    swTitle.textContent = "Another Device Holds Active Writer Lease (Read-Only Mode)";
+    const swBody = document.createElement("div");
+    swBody.className = "banner-body";
+    swBody.textContent =
+      vl.deviceSwitch.warningMessage ??
+      "Confirm switching active writer authority to this Mac or export a backup in read-only mode.";
+    const swActions = document.createElement("div");
+    swActions.className = "banner-actions";
+    const swBtn = document.createElement("button");
+    swBtn.type = "button";
+    swBtn.className = "btn primary";
+    swBtn.textContent = "Review Device Switch…";
+    swBtn.dataset["focusKey"] = "ov:device-switch";
+    swBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    swActions.appendChild(swBtn);
+    swBanner.append(swTitle, swBody, swActions);
+    frag.appendChild(swBanner);
+  }
+
   const card = document.createElement("div");
   card.className = "card";
 
@@ -1871,6 +2037,52 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
   left.append(h1, sub);
   header.appendChild(left);
   frag.appendChild(header);
+
+  const vl = state.vaultLifecycle;
+  if (vl?.pendingCollision) {
+    const colBanner = document.createElement("div");
+    colBanner.className = "banner warn";
+    const colTitle = document.createElement("div");
+    colTitle.className = "banner-title";
+    colTitle.textContent = "Vault & Account Binding Conflict Requires Your Choice";
+    const colBody = document.createElement("div");
+    colBody.className = "banner-body";
+    colBody.textContent = vl.pendingCollision.message;
+    const colActions = document.createElement("div");
+    colActions.className = "banner-actions";
+    const resolveBtn = document.createElement("button");
+    resolveBtn.type = "button";
+    resolveBtn.className = "btn primary";
+    resolveBtn.textContent = "Resolve Vault Conflict…";
+    resolveBtn.dataset["focusKey"] = "ov:resolve-vault-collision";
+    resolveBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    colActions.appendChild(resolveBtn);
+    colBanner.append(colTitle, colBody, colActions);
+    frag.appendChild(colBanner);
+  }
+  if (vl?.deviceSwitch.required) {
+    const swBanner = document.createElement("div");
+    swBanner.className = "banner error";
+    const swTitle = document.createElement("div");
+    swTitle.className = "banner-title";
+    swTitle.textContent = "Another Device Holds Active Writer Lease (Read-Only Mode)";
+    const swBody = document.createElement("div");
+    swBody.className = "banner-body";
+    swBody.textContent =
+      vl.deviceSwitch.warningMessage ??
+      "Confirm switching active writer authority to this Mac or export a backup in read-only mode.";
+    const swActions = document.createElement("div");
+    swActions.className = "banner-actions";
+    const swBtn = document.createElement("button");
+    swBtn.type = "button";
+    swBtn.className = "btn primary";
+    swBtn.textContent = "Review Device Switch…";
+    swBtn.dataset["focusKey"] = "ov:device-switch";
+    swBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    swActions.appendChild(swBtn);
+    swBanner.append(swTitle, swBody, swActions);
+    frag.appendChild(swBanner);
+  }
 
   const updateCard = document.createElement("div");
   updateCard.className = "card";
@@ -2473,6 +2685,621 @@ function renderAddDestinationView(_state: AppUiState): DocumentFragment {
   return frag;
 }
 
+function renderVaultView(state: AppUiState): DocumentFragment {
+  const frag = document.createDocumentFragment();
+
+  const header = document.createElement("div");
+  header.className = "page-header";
+  const left = document.createElement("div");
+  const h1 = document.createElement("h1");
+  h1.textContent = "Vault & Account Safety";
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent =
+    "1:1 Vault-to-account binding, guided second-device switch, shared-Mac sign-out, and password-encrypted .mnevie-vault backups.";
+  left.append(h1, sub);
+  header.appendChild(left);
+  frag.appendChild(header);
+
+  if (vaultActionFeedback) {
+    const fb = document.createElement("div");
+    fb.className = `banner ${vaultActionFeedback.tone === "ok" ? "ok" : "error"}`;
+    fb.textContent = vaultActionFeedback.message;
+    frag.appendChild(fb);
+  }
+
+  const vl = state.vaultLifecycle;
+  const vaultApi = bridge.vault;
+
+  // 1. Vault Binding Summary
+  const summaryCard = document.createElement("div");
+  summaryCard.className = "card";
+  const sh2 = document.createElement("h2");
+  sh2.textContent = "Local Vault Status";
+  summaryCard.appendChild(sh2);
+
+  if (!vl) {
+    const missing = document.createElement("div");
+    missing.className = "sub";
+    missing.textContent = "Vault lifecycle status is initializing…";
+    summaryCard.appendChild(missing);
+    frag.appendChild(summaryCard);
+    return frag;
+  }
+
+  const grid = document.createElement("div");
+  grid.className = "grid";
+  const metrics: Array<{ label: string; value: string }> = [
+    { label: "Vault ID", value: vl.vaultId },
+    {
+      label: "Bound Account",
+      value: vl.boundUserId
+        ? `${vl.boundUserLabel ?? vl.boundUserId} (${vl.boundUserId})`
+        : "Local-only (unbound)",
+    },
+    { label: "Writer Lease", value: `${vl.leaseMode} (gen ${vl.writerGeneration})` },
+    {
+      label: "Vault Keys",
+      value: `${vl.hasVaultDek ? "DEK Isolated" : "No DEK"} · ${vl.hasInboxKeypair ? "Inbox Keypair" : "No Inbox Key"}`,
+    },
+    { label: "Organizer Seq", value: String(vl.lastOrganizerEventSeq) },
+    { label: "Archived Profiles", value: String(vl.archivedProfilesCount) },
+  ];
+  for (const m of metrics) {
+    const box = document.createElement("div");
+    box.className = "metric";
+    const lbl = document.createElement("div");
+    lbl.className = "label";
+    lbl.textContent = m.label;
+    const val = document.createElement("div");
+    val.className = "val";
+    val.textContent = m.value;
+    box.append(lbl, val);
+    grid.appendChild(box);
+  }
+  summaryCard.appendChild(grid);
+  frag.appendChild(summaryCard);
+
+  // 2. 1:1 Vault Binding Collision Resolution Card
+  if (vl.pendingCollision) {
+    const collision = vl.pendingCollision;
+    const colCard = document.createElement("div");
+    colCard.className = "card";
+    const banner = document.createElement("div");
+    banner.className = "banner warn";
+    const bTitle = document.createElement("div");
+    bTitle.className = "banner-title";
+    bTitle.textContent =
+      collision.collisionKind === "bound_to_different_account"
+        ? "Account Mismatch: Vault Bound to Different Mnevie Account"
+        : "Local Vault vs Existing Cloud Vault";
+    const bBody = document.createElement("div");
+    bBody.className = "banner-body";
+    bBody.textContent = collision.message;
+    banner.append(bTitle, bBody);
+    colCard.appendChild(banner);
+
+    const choiceLabels: Record<VaultCollisionChoice, { label: string; variant: string }> = {
+      archive_and_create_new: {
+        label: "Archive Existing Vault & Start Fresh Vault",
+        variant: "primary",
+      },
+      merge_into_account: {
+        label: "Merge Local Accountless Data into Account",
+        variant: "primary",
+      },
+      switch_to_cloud_device: {
+        label: "Archive Local & Switch to Existing Cloud Vault",
+        variant: "",
+      },
+      cancel: {
+        label: "Cancel Sign-In",
+        variant: "",
+      },
+    };
+
+    const row = document.createElement("div");
+    row.className = "row";
+    for (const choice of collision.allowedChoices) {
+      const def = choiceLabels[choice];
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = def.variant ? `btn ${def.variant}` : "btn";
+      btn.textContent = def.label;
+      btn.dataset["focusKey"] = `vault:collision:${choice}`;
+      btn.addEventListener("click", () => {
+        if (!vaultApi) return;
+        void vaultApi
+          .resolveCollision(choice)
+          .then((res) => {
+            vaultActionFeedback = res.ok
+              ? { tone: "ok", message: `Vault conflict resolved (${choice}).` }
+              : { tone: "error", message: res.errorMessage ?? "Failed to resolve conflict." };
+            render(res.state);
+          })
+          .catch(reportAsyncUiError);
+      });
+      row.appendChild(btn);
+    }
+    colCard.appendChild(row);
+    frag.appendChild(colCard);
+  }
+
+  // 3. Guided Second-Device Switch Card
+  if (vl.deviceSwitch.required || vl.deviceSwitch.readOnlyMode) {
+    const swCard = document.createElement("div");
+    swCard.className = "card";
+    const swTitle = document.createElement("h2");
+    swTitle.textContent = "Second-Device Writer Authority";
+    swCard.appendChild(swTitle);
+
+    const warnBanner = document.createElement("div");
+    warnBanner.className = "banner warn";
+    const wbTitle = document.createElement("div");
+    wbTitle.className = "banner-title";
+    wbTitle.textContent = `Active Writer: ${vl.deviceSwitch.currentHolderDeviceLabel ?? "Another Device"} (Gen ${vl.deviceSwitch.cloudWriterGeneration})`;
+    const wbBody = document.createElement("div");
+    wbBody.className = "banner-body";
+    wbBody.textContent =
+      vl.deviceSwitch.warningMessage ??
+      "This device is currently in read-only mode to prevent split-brain Vault writes.";
+    warnBanner.append(wbTitle, wbBody);
+    swCard.appendChild(warnBanner);
+
+    const checkWrap = document.createElement("div");
+    checkWrap.className = "ui-form-field inline";
+    checkWrap.style.marginBottom = "10px";
+    const swCheck = document.createElement("input");
+    swCheck.type = "checkbox";
+    swCheck.id = "vault-switch-confirm";
+    swCheck.checked = vaultSwitchConfirmStranded;
+    swCheck.dataset["focusKey"] = "vault:switch-confirm";
+    swCheck.addEventListener("change", () => {
+      vaultSwitchConfirmStranded = swCheck.checked;
+    });
+    const swLabel = document.createElement("label");
+    swLabel.htmlFor = "vault-switch-confirm";
+    swLabel.className = "ui-form-label";
+    swLabel.textContent =
+      "I understand un-synced offline evidence on the previous device remains read-only and will not delta-merge automatically.";
+    checkWrap.append(swCheck, swLabel);
+    swCard.appendChild(checkWrap);
+
+    const swActions = document.createElement("div");
+    swActions.className = "row";
+
+    const switchBtn = document.createElement("button");
+    switchBtn.type = "button";
+    switchBtn.className = "btn primary";
+    switchBtn.textContent = "Switch Active Writer to This Mac";
+    switchBtn.dataset["focusKey"] = "vault:confirm-device-switch";
+    switchBtn.addEventListener("click", () => {
+      if (!vaultApi) return;
+      void vaultApi
+        .confirmDeviceSwitch(vaultSwitchConfirmStranded)
+        .then((res) => {
+          vaultActionFeedback = res.ok
+            ? { tone: "ok", message: "This Mac is now the active Brain writer." }
+            : { tone: "error", message: res.errorMessage ?? "Device switch failed." };
+          render(res.state);
+        })
+        .catch(reportAsyncUiError);
+    });
+
+    const stayRoBtn = document.createElement("button");
+    stayRoBtn.type = "button";
+    stayRoBtn.className = "btn";
+    stayRoBtn.textContent = "Stay Read-Only (Export Backup Below)";
+    stayRoBtn.dataset["focusKey"] = "vault:stay-readonly";
+    stayRoBtn.addEventListener("click", () => {
+      if (!vaultApi) return;
+      void vaultApi
+        .acknowledgeReadOnlyMode()
+        .then((res) => {
+          vaultActionFeedback = {
+            tone: "ok",
+            message: "Read-only mode confirmed. You can still inspect or export a .mnevie-vault backup.",
+          };
+          render(res.state);
+        })
+        .catch(reportAsyncUiError);
+    });
+
+    swActions.append(switchBtn, stayRoBtn);
+    swCard.appendChild(swActions);
+    frag.appendChild(swCard);
+  }
+
+  // 4. Local Encrypted .mnevie-vault Backup & Restore
+  const backupCard = document.createElement("div");
+  backupCard.className = "card";
+  const bh2 = document.createElement("h2");
+  bh2.textContent = "Encrypted .mnevie-vault Backup & Restore";
+  const bSub = document.createElement("div");
+  bSub.className = "sub";
+  bSub.style.marginBottom = "10px";
+  bSub.textContent =
+    "Password-only cross-platform encrypted archive (works on a brand-new Mac without OS keychain or login) and preserves inbox_private_key_pem.";
+  backupCard.append(bh2, bSub);
+
+  // Export section
+  const expForm = document.createElement("div");
+  expForm.className = "ui-form";
+
+  const expPathRow = document.createElement("div");
+  expPathRow.className = "row";
+  const expPathInput = document.createElement("input");
+  expPathInput.type = "text";
+  expPathInput.placeholder = "/path/to/mnevie-vault-backup.mnevie-vault";
+  expPathInput.style.flex = "1";
+  expPathInput.value = vaultExportPathDraft;
+  expPathInput.dataset["focusKey"] = "vault:export-path";
+  expPathInput.addEventListener("input", () => {
+    vaultExportPathDraft = expPathInput.value;
+  });
+  const expBrowseBtn = document.createElement("button");
+  expBrowseBtn.type = "button";
+  expBrowseBtn.className = "btn";
+  expBrowseBtn.textContent = "Choose Destination…";
+  expBrowseBtn.dataset["focusKey"] = "vault:export-browse";
+  expBrowseBtn.addEventListener("click", () => {
+    if (!vaultApi) return;
+    void vaultApi
+      .pickBackupSavePath()
+      .then((picked) => {
+        if (picked) {
+          vaultExportPathDraft = picked;
+          if (currentState) render(currentState);
+        }
+      })
+      .catch(reportAsyncUiError);
+  });
+  expPathRow.append(expPathInput, expBrowseBtn);
+
+  const expPwInput = document.createElement("input");
+  expPwInput.type = "password";
+  expPwInput.placeholder = "Backup encryption password (required)";
+  expPwInput.value = vaultExportPasswordDraft;
+  expPwInput.dataset["focusKey"] = "vault:export-password";
+  expPwInput.addEventListener("input", () => {
+    vaultExportPasswordDraft = expPwInput.value;
+  });
+
+  const expBtn = document.createElement("button");
+  expBtn.type = "button";
+  expBtn.className = "btn primary";
+  expBtn.textContent = "Export Encrypted Backup (.mnevie-vault)";
+  expBtn.dataset["focusKey"] = "vault:export-submit";
+  expBtn.addEventListener("click", () => {
+    if (!vaultApi) return;
+    void vaultApi
+      .exportBackup({ destPath: vaultExportPathDraft, password: vaultExportPasswordDraft })
+      .then((res) => {
+        if (res.ok) {
+          vaultExportPasswordDraft = "";
+          vaultActionFeedback = {
+            tone: "ok",
+            message: `Encrypted backup exported to ${res.state.vaultLifecycle?.lastBackupPath ?? vaultExportPathDraft}.`,
+          };
+        } else {
+          vaultActionFeedback = {
+            tone: "error",
+            message: res.errorMessage ?? "Backup export failed.",
+          };
+        }
+        render(res.state);
+      })
+      .catch(reportAsyncUiError);
+  });
+
+  expForm.append(expPathRow, expPwInput, expBtn);
+  backupCard.appendChild(expForm);
+
+  // Restore section
+  const resHeading = document.createElement("div");
+  resHeading.className = "section-heading";
+  resHeading.textContent = "Restore From .mnevie-vault Archive";
+  backupCard.appendChild(resHeading);
+
+  const resForm = document.createElement("div");
+  resForm.className = "ui-form";
+
+  const resPathRow = document.createElement("div");
+  resPathRow.className = "row";
+  const resPathInput = document.createElement("input");
+  resPathInput.type = "text";
+  resPathInput.placeholder = "/path/to/backup.mnevie-vault";
+  resPathInput.style.flex = "1";
+  resPathInput.value = vaultRestorePathDraft;
+  resPathInput.dataset["focusKey"] = "vault:restore-path";
+  resPathInput.addEventListener("input", () => {
+    vaultRestorePathDraft = resPathInput.value;
+  });
+  const resBrowseBtn = document.createElement("button");
+  resBrowseBtn.type = "button";
+  resBrowseBtn.className = "btn";
+  resBrowseBtn.textContent = "Select Archive…";
+  resBrowseBtn.dataset["focusKey"] = "vault:restore-browse";
+  resBrowseBtn.addEventListener("click", () => {
+    if (!vaultApi) return;
+    void vaultApi
+      .pickBackupOpenPath()
+      .then((picked) => {
+        if (picked) {
+          vaultRestorePathDraft = picked;
+          vaultBackupInspectResult = null;
+          if (currentState) render(currentState);
+        }
+      })
+      .catch(reportAsyncUiError);
+  });
+  resPathRow.append(resPathInput, resBrowseBtn);
+
+  const resPwInput = document.createElement("input");
+  resPwInput.type = "password";
+  resPwInput.placeholder = "Backup password";
+  resPwInput.value = vaultRestorePasswordDraft;
+  resPwInput.dataset["focusKey"] = "vault:restore-password";
+  resPwInput.addEventListener("input", () => {
+    vaultRestorePasswordDraft = resPwInput.value;
+  });
+
+  const inspectBtn = document.createElement("button");
+  inspectBtn.type = "button";
+  inspectBtn.className = "btn";
+  inspectBtn.textContent = "Inspect Backup Before Restoring";
+  inspectBtn.dataset["focusKey"] = "vault:restore-inspect";
+  inspectBtn.addEventListener("click", () => {
+    if (!vaultApi) return;
+    void vaultApi
+      .inspectBackup({
+        archivePath: vaultRestorePathDraft,
+        password: vaultRestorePasswordDraft,
+      })
+      .then((res) => {
+        if (res.ok && res.data) {
+          vaultBackupInspectResult = res.data;
+          vaultActionFeedback = null;
+        } else {
+          vaultBackupInspectResult = null;
+          vaultActionFeedback = {
+            tone: "error",
+            message: res.errorMessage ?? "Failed to decrypt or inspect backup archive.",
+          };
+        }
+        render(res.state);
+      })
+      .catch(reportAsyncUiError);
+  });
+
+  resForm.append(resPathRow, resPwInput, inspectBtn);
+
+  const pitBanner = document.createElement("div");
+  pitBanner.className = "banner warn";
+  const pitTitle = document.createElement("div");
+  pitTitle.className = "banner-title";
+  pitTitle.textContent = "Point-in-Time Restore Warning";
+  const pitBody = document.createElement("div");
+  pitBody.className = "banner-body";
+  pitBody.textContent =
+    vaultBackupInspectResult?.pointInTimeWarning ??
+    "Restoring replaces your current local Vault with the archive snapshot. Messages captured after the backup date outside the 30-day Pending Inbox window may require connector re-ingestion.";
+  pitBanner.append(pitTitle, pitBody);
+  resForm.appendChild(pitBanner);
+
+  const confirmWrap = document.createElement("div");
+  confirmWrap.className = "ui-form-field inline";
+  const resConfirm = document.createElement("input");
+  resConfirm.type = "checkbox";
+  resConfirm.id = "vault-restore-confirm";
+  resConfirm.checked = vaultRestoreConfirmOverwrite;
+  resConfirm.dataset["focusKey"] = "vault:restore-confirm";
+  resConfirm.addEventListener("change", () => {
+    vaultRestoreConfirmOverwrite = resConfirm.checked;
+  });
+  const resConfirmLbl = document.createElement("label");
+  resConfirmLbl.htmlFor = "vault-restore-confirm";
+  resConfirmLbl.className = "ui-form-label";
+  resConfirmLbl.textContent =
+    "I understand this is a point-in-time restore that replaces my current local Vault.";
+  confirmWrap.append(resConfirm, resConfirmLbl);
+  resForm.appendChild(confirmWrap);
+
+  const restoreBtn = document.createElement("button");
+  restoreBtn.type = "button";
+  restoreBtn.className = "btn danger";
+  restoreBtn.textContent = "Restore Vault From Backup";
+  restoreBtn.dataset["focusKey"] = "vault:restore-submit";
+  restoreBtn.addEventListener("click", () => {
+    if (!vaultApi) return;
+    void vaultApi
+      .restoreBackup({
+        archivePath: vaultRestorePathDraft,
+        password: vaultRestorePasswordDraft,
+        confirmPointInTimeOverwrite: vaultRestoreConfirmOverwrite,
+      })
+      .then((res) => {
+        if (res.ok) {
+          vaultRestorePasswordDraft = "";
+          vaultRestoreConfirmOverwrite = false;
+          vaultBackupInspectResult = null;
+          vaultActionFeedback = {
+            tone: "ok",
+            message: "Vault restored cleanly (inbox private key restored & replay triggered if signed in).",
+          };
+        } else {
+          vaultActionFeedback = {
+            tone: "error",
+            message: res.errorMessage ?? "Vault restore failed.",
+          };
+        }
+        render(res.state);
+      })
+      .catch(reportAsyncUiError);
+  });
+  resForm.appendChild(restoreBtn);
+  backupCard.appendChild(resForm);
+  frag.appendChild(backupCard);
+
+  // 5. Shared-Mac Sign-Out vs Explicit Account Deletion
+  const signOutCard = document.createElement("div");
+  signOutCard.className = "card";
+  const soh2 = document.createElement("h2");
+  soh2.textContent = "Shared-Mac Sign-Out";
+  const soSub = document.createElement("div");
+  soSub.className = "sub";
+  soSub.style.marginBottom = "10px";
+  soSub.textContent =
+    "Signing out clears local OAuth/Bearer tokens and pauses Brain without deleting your Mnevie Cloud account.";
+  signOutCard.append(soh2, soSub);
+
+  const dispSelect = document.createElement("select");
+  dispSelect.dataset["focusKey"] = "vault:signout-disposition";
+  const optKeep = document.createElement("option");
+  optKeep.value = "lock_and_keep";
+  optKeep.textContent = "Lock & keep encrypted local Vault on this Mac (Recommended)";
+  const optWipe = document.createElement("option");
+  optWipe.value = "wipe_local_copy";
+  optWipe.textContent = "Wipe local Vault copy on this Mac (Cloud account stays intact)";
+  dispSelect.append(optKeep, optWipe);
+  dispSelect.value = vaultSignOutDisposition;
+  dispSelect.addEventListener("change", () => {
+    vaultSignOutDisposition =
+      dispSelect.value === "wipe_local_copy" ? "wipe_local_copy" : "lock_and_keep";
+    if (currentState) render(currentState);
+  });
+  signOutCard.appendChild(dispSelect);
+
+  if (vaultSignOutDisposition === "wipe_local_copy") {
+    const wipeConfirmWrap = document.createElement("div");
+    wipeConfirmWrap.className = "ui-form-field inline";
+    wipeConfirmWrap.style.marginTop = "8px";
+    const wipeChk = document.createElement("input");
+    wipeChk.type = "checkbox";
+    wipeChk.id = "vault-signout-wipe-confirm";
+    wipeChk.checked = vaultSignOutConfirmWipe;
+    wipeChk.dataset["focusKey"] = "vault:signout-wipe-confirm";
+    wipeChk.addEventListener("change", () => {
+      vaultSignOutConfirmWipe = wipeChk.checked;
+    });
+    const wipeLbl = document.createElement("label");
+    wipeLbl.htmlFor = "vault-signout-wipe-confirm";
+    wipeLbl.className = "ui-form-label";
+    wipeLbl.textContent =
+      "Confirm wiping local encrypted Vault & DEK from this Mac (cloud account is NOT deleted).";
+    wipeConfirmWrap.append(wipeChk, wipeLbl);
+    signOutCard.appendChild(wipeConfirmWrap);
+  }
+
+  const soActions = document.createElement("div");
+  soActions.className = "row";
+  soActions.style.marginTop = "10px";
+  const signOutBtn = document.createElement("button");
+  signOutBtn.type = "button";
+  signOutBtn.className = "btn primary";
+  signOutBtn.textContent = "Sign Out Safely";
+  signOutBtn.dataset["focusKey"] = "vault:signout-submit";
+  signOutBtn.addEventListener("click", () => {
+    if (!vaultApi) return;
+    void vaultApi
+      .signOut({
+        localVaultDisposition: vaultSignOutDisposition,
+        confirmWipeLocalCopy: vaultSignOutConfirmWipe,
+      })
+      .then((res) => {
+        vaultActionFeedback = res.ok
+          ? {
+              tone: "ok",
+              message:
+                vaultSignOutDisposition === "wipe_local_copy"
+                  ? "Signed out and wiped local Vault copy (Mnevie Cloud account preserved)."
+                  : "Signed out and locked encrypted local Vault.",
+            }
+          : { tone: "error", message: res.errorMessage ?? "Sign-out failed." };
+        render(res.state);
+      })
+      .catch(reportAsyncUiError);
+  });
+  soActions.appendChild(signOutBtn);
+  signOutCard.appendChild(soActions);
+  frag.appendChild(signOutCard);
+
+  // Explicit Account Deletion (Danger Zone)
+  const delCard = document.createElement("div");
+  delCard.className = "card";
+  const dh2 = document.createElement("h2");
+  dh2.textContent = "Delete Mnevie Account & Local Vault";
+  const dBanner = document.createElement("div");
+  dBanner.className = "banner error";
+  dBanner.textContent =
+    "Permanent action: deletes your Mnevie cloud account and wipes local SQLite Vault files, snapshots, and encryption keys.";
+  delCard.append(dh2, dBanner);
+
+  const delForm = document.createElement("div");
+  delForm.className = "ui-form";
+  const phraseInput = document.createElement("input");
+  phraseInput.type = "text";
+  phraseInput.placeholder = 'Type "DELETE" to confirm account deletion';
+  phraseInput.value = vaultDeletePhraseDraft;
+  phraseInput.dataset["focusKey"] = "vault:delete-phrase";
+  phraseInput.addEventListener("input", () => {
+    vaultDeletePhraseDraft = phraseInput.value;
+  });
+
+  const delCheckWrap = document.createElement("div");
+  delCheckWrap.className = "ui-form-field inline";
+  const delChk = document.createElement("input");
+  delChk.type = "checkbox";
+  delChk.id = "vault-delete-confirm";
+  delChk.checked = vaultDeleteConfirmChecked;
+  delChk.dataset["focusKey"] = "vault:delete-confirm";
+  delChk.addEventListener("change", () => {
+    vaultDeleteConfirmChecked = delChk.checked;
+  });
+  const delLbl = document.createElement("label");
+  delLbl.htmlFor = "vault-delete-confirm";
+  delLbl.className = "ui-form-label";
+  delLbl.textContent = "Permanently delete cloud account and local Vault.";
+  delCheckWrap.append(delChk, delLbl);
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "btn danger";
+  delBtn.textContent = "Delete Account & Wipe Local Vault";
+  delBtn.dataset["focusKey"] = "vault:delete-submit";
+  delBtn.addEventListener("click", () => {
+    if (!vaultApi) return;
+    void vaultApi
+      .deleteAccount({
+        confirmAccountDeletion: vaultDeleteConfirmChecked,
+        confirmationPhrase: vaultDeletePhraseDraft,
+      })
+      .then((res) => {
+        if (res.ok) {
+          vaultDeletePhraseDraft = "";
+          vaultDeleteConfirmChecked = false;
+          vaultActionFeedback = {
+            tone: "ok",
+            message: "Account deleted and local Vault/keys wiped.",
+          };
+        } else {
+          vaultActionFeedback = {
+            tone: "error",
+            message: res.errorMessage ?? "Account deletion failed.",
+          };
+        }
+        render(res.state);
+      })
+      .catch(reportAsyncUiError);
+  });
+
+  delForm.append(phraseInput, delCheckWrap, delBtn);
+  delCard.appendChild(delForm);
+  frag.appendChild(delCard);
+
+  return frag;
+}
+
 function render(state: AppUiState): void {
   const focusSnapshot = captureFocusSnapshot();
   currentState = state;
@@ -2510,6 +3337,9 @@ function render(state: AppUiState): void {
         break;
       case "add-destination":
         fragment = renderAddDestinationView(state);
+        break;
+      case "vault":
+        fragment = renderVaultView(state);
         break;
       case "diagnostics":
         fragment = renderDiagnosticsView(state);

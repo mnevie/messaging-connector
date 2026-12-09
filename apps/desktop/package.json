@@ -21,6 +21,7 @@
   },
   "dependencies": {
     "@mnevie/brain-ports": "0.1.0",
+    "@mnevie/brain-storage-sqlite": "0.1.0",
     "@mnevie/connector-core": "workspace:*",
     "@mnevie/connector-kit": "0.1.0",
     "@mnevie/incoming-apple-messages": "workspace:*",

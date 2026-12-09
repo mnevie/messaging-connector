@@ -61,7 +61,124 @@ export type DesktopNavView =
   | { kind: "connector"; direction: ConnectorDirection; id: string }
   | { kind: "filters"; id: string }
   | { kind: "add-destination" }
+  | { kind: "vault" }
   | { kind: "diagnostics" };
+
+export type VaultCollisionChoice =
+  | "archive_and_create_new"
+  | "merge_into_account"
+  | "switch_to_cloud_device"
+  | "cancel";
+
+export interface VaultCollisionUiInfo {
+  collisionKind: "accountless_with_existing_cloud_vault" | "bound_to_different_account";
+  localVaultId: string;
+  localBoundUserId: string | null;
+  localBoundUserLabel: string | null;
+  cloudActiveVaultId: string | null;
+  signingInUserId: string;
+  signingInUserLabel: string | null;
+  allowedChoices: readonly VaultCollisionChoice[];
+  message: string;
+}
+
+export interface DeviceSwitchUiInfo {
+  required: boolean;
+  reason: "none" | "confirmed_another_holder" | "cloud_authority_mismatch";
+  readOnlyMode: boolean;
+  currentHolderDeviceLabel: string | null;
+  currentHolderVaultId: string | null;
+  currentHolderLastActiveAtIso: string | null;
+  cloudWriterGeneration: number;
+  localWriterGeneration: number;
+  strandedOfflineEvidenceCount: number;
+  readOnlyExportAvailable: boolean;
+  warningMessage: string | null;
+}
+
+export interface VaultLifecycleUiState {
+  vaultId: string;
+  boundUserId: string | null;
+  boundUserLabel: string | null;
+  hasVaultDek: boolean;
+  hasInboxKeypair: boolean;
+  vaultLocked: boolean;
+  leaseMode: "unleased" | "active_self" | "superseded_other";
+  writerGeneration: number;
+  lastOrganizerEventSeq: number;
+  committedEvidenceCount: number;
+  archivedProfilesCount: number;
+  pendingMergeUpload: boolean;
+  signedOutLocked: boolean;
+  pendingCollision: VaultCollisionUiInfo | null;
+  deviceSwitch: DeviceSwitchUiInfo;
+  lastBackupAtIso: string | null;
+  lastBackupPath: string | null;
+}
+
+export interface VaultSignInEvaluateInput {
+  userId: string;
+  userLabel?: string;
+  cloudActiveVaultId: string | null;
+  cloudWriterGeneration?: number;
+}
+
+export interface VaultSignOutInput {
+  localVaultDisposition: "lock_and_keep" | "wipe_local_copy";
+  confirmWipeLocalCopy?: boolean;
+}
+
+export interface VaultAccountDeletionInput {
+  confirmAccountDeletion: boolean;
+  confirmationPhrase: string;
+}
+
+export interface VaultDeviceSwitchEvaluateInput {
+  leaseStatus: "unleased" | "active_self" | "superseded_other";
+  cloudActiveVaultId: string | null;
+  cloudWriterGeneration: number;
+  currentHolderDeviceLabel?: string | null;
+  currentHolderLastActiveAtIso?: string | null;
+  strandedOfflineEvidenceCount: number;
+}
+
+export interface VaultBackupExportInput {
+  destPath: string;
+  password: string;
+}
+
+export interface VaultBackupInspectInput {
+  archivePath: string;
+  password: string;
+}
+
+export interface VaultBackupRestoreInput {
+  archivePath: string;
+  password: string;
+  confirmPointInTimeOverwrite: boolean;
+}
+
+export interface VaultBackupInspectionView {
+  archivePath: string;
+  vaultId: string;
+  schemaVersion: number;
+  archiveFormatVersion: number;
+  evidenceCount: number;
+  includesInboxPrivateKey: boolean;
+  hasInboxPrivateKeyPem: boolean;
+  hasInboxPublicKeyPem: boolean;
+  lastOrganizerEventSeq: number;
+  createdAt: string;
+  pointInTimeWarning: string;
+}
+
+export interface VaultLifecycleActionResult<T = unknown> {
+  ok: boolean;
+  state: AppUiState;
+  data?: T;
+  errorCode?: string;
+  errorMessage?: string;
+}
 
 export interface DestinationCatalogItem {
   id: string;
@@ -109,6 +226,7 @@ export interface AppUiState {
   routes: readonly RouteStatusView[];
   lastError: string | null;
   brainStatus?: BrainRuntimeUiStatus;
+  vaultLifecycle?: VaultLifecycleUiState;
 }
 
 export interface ExportDesktopDiagnosticsResult {
@@ -162,6 +280,21 @@ export interface MessagingConnectorBridge {
 
   brain?: {
     setPauseMode(mode: BrainPauseMode): Promise<AppUiState>;
+  };
+
+  vault?: {
+    evaluateSignIn(input: VaultSignInEvaluateInput): Promise<VaultLifecycleActionResult>;
+    resolveCollision(choice: VaultCollisionChoice): Promise<VaultLifecycleActionResult>;
+    signOut(input: VaultSignOutInput): Promise<VaultLifecycleActionResult>;
+    deleteAccount(input: VaultAccountDeletionInput): Promise<VaultLifecycleActionResult>;
+    evaluateDeviceSwitch(input: VaultDeviceSwitchEvaluateInput): Promise<VaultLifecycleActionResult>;
+    confirmDeviceSwitch(confirmStrandedEvidenceWarning: boolean): Promise<VaultLifecycleActionResult>;
+    acknowledgeReadOnlyMode(): Promise<VaultLifecycleActionResult>;
+    exportBackup(input: VaultBackupExportInput): Promise<VaultLifecycleActionResult>;
+    inspectBackup(input: VaultBackupInspectInput): Promise<VaultLifecycleActionResult<VaultBackupInspectionView>>;
+    restoreBackup(input: VaultBackupRestoreInput): Promise<VaultLifecycleActionResult>;
+    pickBackupSavePath(): Promise<string | null>;
+    pickBackupOpenPath(): Promise<string | null>;
   };
 
   checkForUpdates(): Promise<AppUiState>;

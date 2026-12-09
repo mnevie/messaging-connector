@@ -24,6 +24,15 @@ import type {
   BrokerConnectionStatus,
   EmailDailyQuotaStatus,
   LeaseMachineState,
+  VaultAccountDeletionInput,
+  VaultBackupExportInput,
+  VaultBackupInspectInput,
+  VaultBackupRestoreInput,
+  VaultCollisionChoice,
+  VaultDeviceSwitchEvaluateInput,
+  VaultLifecycleUiState,
+  VaultSignInEvaluateInput,
+  VaultSignOutInput,
 } from "../ui/ipc-types.js";
 import type { SystemResourceSample } from "./system-resource-monitor.js";
 
@@ -300,6 +309,7 @@ export interface BrainInitConfig {
   minCaptureDiskBytes?: number;
   initialOnBattery?: boolean;
   upgradeUrl?: string;
+  useSqliteVault?: boolean;
 }
 
 export interface BrainVaultStatsSnapshot {
@@ -331,6 +341,7 @@ export interface BrainVaultStatsSnapshot {
   liveQueued: number;
   backfillQueued: number;
   emailQuota: EmailDailyQuotaStatus | null;
+  lifecycle?: VaultLifecycleUiState;
 }
 
 export function toBrainRuntimeUiStatus(stats: BrainVaultStatsSnapshot): BrainRuntimeUiStatus {
@@ -358,6 +369,7 @@ export type MainToBrainMessage =
   | { type: "init"; requestId: string; config: BrainInitConfig }
   | { type: "attach_vault_capture_port"; requestId: string }
   | { type: "get_vault_stats"; requestId: string }
+  | { type: "get_vault_lifecycle_state"; requestId: string }
   | { type: "set_vault_locked"; requestId: string; locked: boolean }
   | {
       type: "set_lease_mode";
@@ -393,7 +405,24 @@ export type MainToBrainMessage =
       liveQueued?: number;
       backfillQueued?: number;
     }
+  | { type: "evaluate_sign_in_binding"; requestId: string; input: VaultSignInEvaluateInput }
+  | { type: "resolve_vault_collision"; requestId: string; choice: VaultCollisionChoice }
+  | { type: "execute_sign_out"; requestId: string; input: VaultSignOutInput }
+  | { type: "execute_account_deletion"; requestId: string; input: VaultAccountDeletionInput }
+  | { type: "evaluate_device_switch"; requestId: string; input: VaultDeviceSwitchEvaluateInput }
+  | {
+      type: "confirm_device_switch";
+      requestId: string;
+      confirmStrandedEvidenceWarning: boolean;
+      newWriterGeneration?: number;
+    }
+  | { type: "acknowledge_read_only_mode"; requestId: string }
+  | { type: "export_vault_backup"; requestId: string; input: VaultBackupExportInput }
+  | { type: "inspect_vault_backup"; requestId: string; input: VaultBackupInspectInput }
+  | { type: "restore_vault_backup"; requestId: string; input: VaultBackupRestoreInput }
   | { type: "tunnel_vault_capture_request"; requestId: string; message: VaultCapturePortRequestMessage }
+  | { type: "secret_store_response"; requestId: string; value?: string | null; error?: string }
+  | { type: "delete_cloud_account_response"; requestId: string; ok: boolean; error?: string }
   | { type: "stop"; requestId: string };
 
 export type BrainToMainMessage =
@@ -403,6 +432,14 @@ export type BrainToMainMessage =
   | { type: "rpc_error"; requestId: string; errorCode: string; message: string }
   | { type: "brain_status_changed"; stats: BrainVaultStatsSnapshot }
   | { type: "tunnel_vault_capture_response"; message: VaultCapturePortResponseMessage }
+  | {
+      type: "secret_store_request";
+      requestId: string;
+      op: "get" | "set" | "delete";
+      key: string;
+      value?: string;
+    }
+  | { type: "delete_cloud_account_request"; requestId: string; confirmationPhrase: string }
   | { type: "error"; errorCode: string; message?: string };
 
 export function isMainToBrainMessage(raw: unknown): raw is MainToBrainMessage {

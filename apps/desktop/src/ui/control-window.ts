@@ -4,7 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ConnectorDirection } from "@mnevie/connector-core/ui";
 import { BrowserWindow, ipcMain } from "electron";
 import type { DesktopHostServiceHandle } from "../runtime/desktop-host-service.js";
-import type { BrainPauseMode, DesktopNavView } from "./ipc-types.js";
+import type { BrainPauseMode, DesktopNavView, VaultCollisionChoice } from "./ipc-types.js";
 
 export const CONTROL_WINDOW_WEB_PREFERENCES = {
   contextIsolation: true,
@@ -208,6 +208,149 @@ export function registerControlWindowIpcHandlers(
     const validMode = assertBrainPauseMode(mode);
     return service.brain.setPauseMode(validMode);
   });
+
+  handle("mc:vault:evaluate-sign-in", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const userId = assertNonEmptyString(valid["userId"], "userId");
+    const userLabel =
+      typeof valid["userLabel"] === "string" && valid["userLabel"].trim().length > 0
+        ? valid["userLabel"]
+        : undefined;
+    const cloudActiveVaultId =
+      typeof valid["cloudActiveVaultId"] === "string" && valid["cloudActiveVaultId"].trim().length > 0
+        ? valid["cloudActiveVaultId"]
+        : null;
+    const cloudWriterGeneration =
+      typeof valid["cloudWriterGeneration"] === "number"
+        ? valid["cloudWriterGeneration"]
+        : undefined;
+    return service.vaultLifecycle.evaluateSignIn({
+      userId,
+      userLabel,
+      cloudActiveVaultId,
+      cloudWriterGeneration,
+    });
+  });
+
+  handle("mc:vault:resolve-collision", (choice) => {
+    const validChoice = assertNonEmptyString(choice, "choice") as VaultCollisionChoice;
+    if (
+      validChoice !== "archive_and_create_new" &&
+      validChoice !== "merge_into_account" &&
+      validChoice !== "switch_to_cloud_device" &&
+      validChoice !== "cancel"
+    ) {
+      throw new TypeError(`Invalid IPC argument "choice": unsupported collision resolution.`);
+    }
+    return service.vaultLifecycle.resolveCollision(validChoice);
+  });
+
+  handle("mc:vault:sign-out", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const disp = assertNonEmptyString(valid["localVaultDisposition"], "localVaultDisposition");
+    if (disp !== "lock_and_keep" && disp !== "wipe_local_copy") {
+      throw new TypeError(`Invalid IPC argument "localVaultDisposition".`);
+    }
+    const confirmWipeLocalCopy =
+      valid["confirmWipeLocalCopy"] === undefined
+        ? undefined
+        : assertBoolean(valid["confirmWipeLocalCopy"], "confirmWipeLocalCopy");
+    return service.vaultLifecycle.signOut({
+      localVaultDisposition: disp,
+      confirmWipeLocalCopy,
+    });
+  });
+
+  handle("mc:vault:delete-account", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const confirmAccountDeletion = assertBoolean(
+      valid["confirmAccountDeletion"],
+      "confirmAccountDeletion",
+    );
+    const confirmationPhrase = assertNonEmptyString(
+      valid["confirmationPhrase"],
+      "confirmationPhrase",
+    );
+    return service.vaultLifecycle.deleteAccount({
+      confirmAccountDeletion,
+      confirmationPhrase,
+    });
+  });
+
+  handle("mc:vault:evaluate-device-switch", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const leaseStatus = assertNonEmptyString(valid["leaseStatus"], "leaseStatus");
+    if (
+      leaseStatus !== "unleased" &&
+      leaseStatus !== "active_self" &&
+      leaseStatus !== "superseded_other"
+    ) {
+      throw new TypeError(`Invalid IPC argument "leaseStatus".`);
+    }
+    const cloudActiveVaultId =
+      typeof valid["cloudActiveVaultId"] === "string" && valid["cloudActiveVaultId"].trim().length > 0
+        ? valid["cloudActiveVaultId"]
+        : null;
+    const cloudWriterGeneration =
+      typeof valid["cloudWriterGeneration"] === "number" ? valid["cloudWriterGeneration"] : 1;
+    const strandedOfflineEvidenceCount =
+      typeof valid["strandedOfflineEvidenceCount"] === "number"
+        ? valid["strandedOfflineEvidenceCount"]
+        : 0;
+    return service.vaultLifecycle.evaluateDeviceSwitch({
+      leaseStatus,
+      cloudActiveVaultId,
+      cloudWriterGeneration,
+      currentHolderDeviceLabel:
+        typeof valid["currentHolderDeviceLabel"] === "string"
+          ? valid["currentHolderDeviceLabel"]
+          : null,
+      currentHolderLastActiveAtIso:
+        typeof valid["currentHolderLastActiveAtIso"] === "string"
+          ? valid["currentHolderLastActiveAtIso"]
+          : null,
+      strandedOfflineEvidenceCount,
+    });
+  });
+
+  handle("mc:vault:confirm-device-switch", (confirmStranded) => {
+    return service.vaultLifecycle.confirmDeviceSwitch(
+      assertBoolean(confirmStranded, "confirmStrandedEvidenceWarning"),
+    );
+  });
+
+  handle("mc:vault:acknowledge-read-only", () => service.vaultLifecycle.acknowledgeReadOnlyMode());
+
+  handle("mc:vault:export-backup", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    return service.vaultLifecycle.exportBackup({
+      destPath: assertNonEmptyString(valid["destPath"], "destPath"),
+      password: assertNonEmptyString(valid["password"], "password"),
+    });
+  });
+
+  handle("mc:vault:inspect-backup", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    return service.vaultLifecycle.inspectBackup({
+      archivePath: assertNonEmptyString(valid["archivePath"], "archivePath"),
+      password: assertNonEmptyString(valid["password"], "password"),
+    });
+  });
+
+  handle("mc:vault:restore-backup", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    return service.vaultLifecycle.restoreBackup({
+      archivePath: assertNonEmptyString(valid["archivePath"], "archivePath"),
+      password: assertNonEmptyString(valid["password"], "password"),
+      confirmPointInTimeOverwrite: assertBoolean(
+        valid["confirmPointInTimeOverwrite"],
+        "confirmPointInTimeOverwrite",
+      ),
+    });
+  });
+
+  handle("mc:vault:pick-backup-save-path", () => service.vaultLifecycle.pickBackupSavePath());
+  handle("mc:vault:pick-backup-open-path", () => service.vaultLifecycle.pickBackupOpenPath());
 
   return () => {
     for (const ch of registeredChannels) {
