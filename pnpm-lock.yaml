@@ -693,7 +693,7 @@ packages:
     engines: {node: '>= 10.0.0'}
 
   '@mnevie/brain-actions@file:vendor/mnevie-brain-actions-0.1.0.tgz':
-    resolution: {integrity: sha512-SwWNCXwCVlpgC/vXxDXsb6rbdwXsWxtystmzVyaRgp4yDZog16uDP6bXMes5vN0oO0e6XMfZ6S5gGhUpPi2eng==, tarball: file:vendor/mnevie-brain-actions-0.1.0.tgz}
+    resolution: {integrity: sha512-KdoWpMx8fRV9sE5mf2qL6E2avVfbH8mYB6m0mmV6TbGiZEkMKbA7N4waZmAZgLqPS270QjBT3Nklllx61a/kRw==, tarball: file:vendor/mnevie-brain-actions-0.1.0.tgz}
     version: 0.1.0
 
   '@mnevie/brain-agent-core@file:vendor/mnevie-brain-agent-core-0.1.0.tgz':
