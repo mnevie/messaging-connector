@@ -67,6 +67,7 @@ import {
   type ContactsChangeObservation,
   type ContactsSyncNativeAdapter,
 } from "./contacts-sync-manager.js";
+import { OrganizerProfileSyncManager } from "./organizer-profile-sync.js";
 
 const VAULT_DEK_SECRET_KEY = "vault_dek_v1";
 const VAULT_INBOX_KEYS_SECRET_KEY = "vault_inbox_keys_v1";
@@ -297,6 +298,8 @@ export function createBrainWorkerController(
   let brokerConfigured = false;
   let lastBackupAtIso: string | null = null;
   let lastBackupPath: string | null = null;
+  let organizerProfileSync: OrganizerProfileSyncManager | null = null;
+  let lastBrokerConnStatus: string | null = null;
 
   const pendingSecretStoreRpcs = new Map<
     string,
@@ -521,6 +524,9 @@ export function createBrainWorkerController(
     unsubSys?.();
     unsubConn?.();
     contactsSyncManager?.dispose();
+    organizerProfileSync?.dispose();
+    organizerProfileSync = null;
+    lastBrokerConnStatus = null;
     connectionManager.dispose();
     systemResourceMonitor.stop();
 
@@ -598,6 +604,23 @@ export function createBrainWorkerController(
       contactsSyncManager.start();
     }
 
+    organizerProfileSync = new OrganizerProfileSyncManager(
+      {
+        deviceId,
+        apiBaseUrl: cfg.dashboardBaseUrl?.trim() || undefined,
+      },
+      {
+        storage: bundle.storage,
+        searchIndex: bundle.searchIndex,
+        organizerPort: bundle.organizer,
+        fetchImpl: deps.fetchImpl,
+        getAuthToken: () => cfg.authToken,
+        getWriterGeneration: () => bindingManager.getRecord().writerGeneration,
+        getInboxPrivateKeyPem: () => inboxKeyPair?.privateKeyPem,
+        now: nowFn,
+      },
+    );
+
     unsubLease = leaseStateMachine.onChange(() => {
       publishStatusChanged();
     });
@@ -605,9 +628,14 @@ export function createBrainWorkerController(
       leaseStateMachine.setLowDiskSpace(decision.lowDiskSpace);
       publishStatusChanged();
     });
-    unsubConn = connectionManager.onStatusChanged((snap) => {
-      if (snap.status === "connected") {
+    unsubConn = connectionManager.onStatusChanged((statusSnap) => {
+      const prev = lastBrokerConnStatus;
+      lastBrokerConnStatus = statusSnap.status;
+      if (statusSnap.status === "connected") {
         void contactsSyncManager?.onReconnect().catch(() => {});
+        if (prev !== "connected" && cfg.dashboardBaseUrl?.trim()) {
+          void organizerProfileSync?.reconcileOnReconnect().catch(() => {});
+        }
       }
       publishStatusChanged();
     });
@@ -1337,6 +1365,7 @@ export function createBrainWorkerController(
           liveQueued += lv;
         } else {
           leaseStateMachine.recordProcessedAt(new Date(nowFn()).toISOString());
+          organizerProfileSync?.schedulePush();
         }
         publishStatusChanged();
       }
@@ -1917,6 +1946,7 @@ export function createBrainWorkerController(
         unsubSys?.();
         unsubConn?.();
         contactsSyncManager?.dispose();
+        organizerProfileSync?.dispose();
         await connectionManager.disconnect({ releaseLease: false }).catch(() => {});
         connectionManager.dispose();
         systemResourceMonitor.stop();
@@ -1984,6 +2014,7 @@ export function createBrainWorkerController(
       unsubSys?.();
       unsubConn?.();
       contactsSyncManager?.dispose();
+      organizerProfileSync?.dispose();
       connectionManager.dispose();
       systemResourceMonitor.stop();
       for (const [id, p] of pendingSecretStoreRpcs) {

@@ -10,6 +10,7 @@ export const ALLOWED_MNEVIE_PACKAGES = new Set([
   "@mnevie/connector-kit",
   "@mnevie/connector-core",
   "@mnevie/brain-ports",
+  "@mnevie/brain-memory",
   "@mnevie/brain-storage-sqlite",
   "@mnevie/brain-intake",
   "@mnevie/brain-context",

@@ -22,6 +22,7 @@
   "dependencies": {
     "@mnevie/brain-context": "0.1.0",
     "@mnevie/brain-intake": "0.1.0",
+    "@mnevie/brain-memory": "0.1.0",
     "@mnevie/brain-ports": "0.1.0",
     "@mnevie/brain-storage-sqlite": "0.1.0",
     "@mnevie/connector-core": "workspace:*",
