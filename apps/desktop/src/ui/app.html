@@ -472,6 +472,53 @@
       .catalog-card.unavailable {
         opacity: 0.68;
       }
+      .quota-bar-track {
+        width: 100%;
+        height: 10px;
+        border-radius: 999px;
+        background: #e5e7eb;
+        overflow: hidden;
+        margin: 8px 0;
+      }
+      .quota-bar-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: var(--primary);
+        transition: width 150ms ease;
+      }
+      .quota-bar-fill.warn { background: var(--warn-dot); }
+      .quota-bar-fill.exceeded { background: var(--err-dot); }
+      .cap-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        gap: 8px;
+        margin: 10px 0;
+      }
+      .cap-toggle {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: #fafafa;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .scope-pill-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 6px;
+      }
+      .scope-pill {
+        font-size: 11px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #eef1f6;
+        border: 1px solid var(--border);
+        color: var(--text);
+      }
     </style>
   </head>
   <body>

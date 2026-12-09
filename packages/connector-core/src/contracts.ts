@@ -120,6 +120,11 @@ export interface OutgoingConnectorInstance {
     actionId: string,
     payload?: Record<string, unknown>,
   ): Promise<ConnectorActionResult>;
+  /**
+   * Optional main-process-only helper returning authenticated Cloud API context
+   * (never exposed to renderer IPC / invokeAction).
+   */
+  getCloudAuthContext?(): Promise<{ authBaseUrl: string; accessToken: string } | null>;
   exportDiagnostics?(): Promise<SanitizedDiagnosticsSnapshot>;
 }
 

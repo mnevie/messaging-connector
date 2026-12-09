@@ -6,11 +6,17 @@ import type {
 import type {
   AddDestinationInput,
   AddDestinationResult,
+  AiPermissionsActionResult,
+  AiPermissionsGrantLocalInput,
+  AiPermissionsToggleLocalInput,
   AppUiState,
   BrainPauseMode,
   DesktopDiagnosticsScope,
   DesktopNavView,
   DestinationCatalogItem,
+  EmailForwardingActionResult,
+  EmailForwardingEnableInput,
+  EmailForwardingUpdateInput,
   ExportDesktopDiagnosticsResult,
   MessagingConnectorBridge,
   VaultAccountDeletionInput,
@@ -128,6 +134,48 @@ const bridge: MessagingConnectorBridge = {
       ipcRenderer.invoke("mc:vault:pick-backup-save-path") as Promise<string | null>,
     pickBackupOpenPath: () =>
       ipcRenderer.invoke("mc:vault:pick-backup-open-path") as Promise<string | null>,
+  },
+
+  emailForwarding: {
+    getState: () =>
+      ipcRenderer.invoke("mc:email-forwarding:get-state") as Promise<EmailForwardingActionResult>,
+    enable: (input: EmailForwardingEnableInput) =>
+      ipcRenderer.invoke(
+        "mc:email-forwarding:enable",
+        input,
+      ) as Promise<EmailForwardingActionResult>,
+    rotate: () =>
+      ipcRenderer.invoke("mc:email-forwarding:rotate") as Promise<EmailForwardingActionResult>,
+    update: (input: EmailForwardingUpdateInput) =>
+      ipcRenderer.invoke(
+        "mc:email-forwarding:update",
+        input,
+      ) as Promise<EmailForwardingActionResult>,
+  },
+
+  aiPermissions: {
+    getState: () =>
+      ipcRenderer.invoke("mc:ai-permissions:get-state") as Promise<AiPermissionsActionResult>,
+    grantLocalApp: (input: AiPermissionsGrantLocalInput) =>
+      ipcRenderer.invoke(
+        "mc:ai-permissions:grant-local",
+        input,
+      ) as Promise<AiPermissionsActionResult>,
+    toggleLocalCapability: (input: AiPermissionsToggleLocalInput) =>
+      ipcRenderer.invoke(
+        "mc:ai-permissions:toggle-local",
+        input,
+      ) as Promise<AiPermissionsActionResult>,
+    revokeLocalApp: (clientId: string) =>
+      ipcRenderer.invoke(
+        "mc:ai-permissions:revoke-local",
+        clientId,
+      ) as Promise<AiPermissionsActionResult>,
+    revokeCloudApp: (clientId: string) =>
+      ipcRenderer.invoke(
+        "mc:ai-permissions:revoke-cloud",
+        clientId,
+      ) as Promise<AiPermissionsActionResult>,
   },
 
   checkForUpdates: () =>

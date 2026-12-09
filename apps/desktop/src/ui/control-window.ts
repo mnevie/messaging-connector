@@ -4,7 +4,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ConnectorDirection } from "@mnevie/connector-core/ui";
 import { BrowserWindow, ipcMain } from "electron";
 import type { DesktopHostServiceHandle } from "../runtime/desktop-host-service.js";
-import type { BrainPauseMode, DesktopNavView, VaultCollisionChoice } from "./ipc-types.js";
+import {
+  DESKTOP_APP_CAPABILITIES,
+  type BrainPauseMode,
+  type DesktopAppCapability,
+  type DesktopNavView,
+  type VaultCollisionChoice,
+} from "./ipc-types.js";
 
 export const CONTROL_WINDOW_WEB_PREFERENCES = {
   contextIsolation: true,
@@ -351,6 +357,89 @@ export function registerControlWindowIpcHandlers(
 
   handle("mc:vault:pick-backup-save-path", () => service.vaultLifecycle.pickBackupSavePath());
   handle("mc:vault:pick-backup-open-path", () => service.vaultLifecycle.pickBackupOpenPath());
+
+  handle("mc:email-forwarding:get-state", () => service.emailForwarding.getState());
+  handle("mc:email-forwarding:enable", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    return service.emailForwarding.enable({
+      resendRetentionAccepted: assertBoolean(
+        valid["resendRetentionAccepted"],
+        "resendRetentionAccepted",
+      ),
+    });
+  });
+  handle("mc:email-forwarding:rotate", () => service.emailForwarding.rotate());
+  handle("mc:email-forwarding:update", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const statusRaw = valid["status"];
+    let status: "active" | "paused" | "disabled" | undefined;
+    if (statusRaw !== undefined) {
+      if (statusRaw !== "active" && statusRaw !== "paused" && statusRaw !== "disabled") {
+        throw new TypeError(`Invalid IPC argument "status".`);
+      }
+      status = statusRaw;
+    }
+    const excludedRaw = valid["excludedSenders"];
+    let excludedSenders: string[] | undefined;
+    if (excludedRaw !== undefined) {
+      if (!Array.isArray(excludedRaw) || excludedRaw.some((s) => typeof s !== "string")) {
+        throw new TypeError(`Invalid IPC argument "excludedSenders": expected string array.`);
+      }
+      excludedSenders = excludedRaw as string[];
+    }
+    return service.emailForwarding.update({
+      ...(status !== undefined ? { status } : {}),
+      ...(excludedSenders !== undefined ? { excludedSenders } : {}),
+    });
+  });
+
+  const assertCapability = (value: unknown): DesktopAppCapability => {
+    if (
+      typeof value !== "string" ||
+      !(DESKTOP_APP_CAPABILITIES as readonly string[]).includes(value)
+    ) {
+      throw new TypeError(`Invalid IPC argument "capability".`);
+    }
+    return value as DesktopAppCapability;
+  };
+
+  handle("mc:ai-permissions:get-state", () => service.aiPermissions.getState());
+  handle("mc:ai-permissions:grant-local", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const clientId = assertNonEmptyString(valid["clientId"], "clientId");
+    const appName = assertNonEmptyString(valid["appName"], "appName");
+    if (!Array.isArray(valid["capabilities"])) {
+      throw new TypeError(`Invalid IPC argument "capabilities": expected array.`);
+    }
+    const capabilities = valid["capabilities"].map(assertCapability);
+    return service.aiPermissions.grantLocalApp({
+      clientId,
+      appName,
+      capabilities,
+    });
+  });
+  handle("mc:ai-permissions:toggle-local", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const clientId = assertNonEmptyString(valid["clientId"], "clientId");
+    const appName =
+      typeof valid["appName"] === "string" && valid["appName"].trim().length > 0
+        ? valid["appName"]
+        : undefined;
+    const capability = assertCapability(valid["capability"]);
+    const enabled = assertBoolean(valid["enabled"], "enabled");
+    return service.aiPermissions.toggleLocalCapability({
+      clientId,
+      ...(appName !== undefined ? { appName } : {}),
+      capability,
+      enabled,
+    });
+  });
+  handle("mc:ai-permissions:revoke-local", (clientId) => {
+    return service.aiPermissions.revokeLocalApp(assertNonEmptyString(clientId, "clientId"));
+  });
+  handle("mc:ai-permissions:revoke-cloud", (clientId) => {
+    return service.aiPermissions.revokeCloudApp(assertNonEmptyString(clientId, "clientId"));
+  });
 
   return () => {
     for (const ch of registeredChannels) {

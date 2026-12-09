@@ -61,8 +61,128 @@ export type DesktopNavView =
   | { kind: "connector"; direction: ConnectorDirection; id: string }
   | { kind: "filters"; id: string }
   | { kind: "add-destination" }
+  | { kind: "email-forwarding" }
   | { kind: "vault" }
+  | { kind: "settings" }
   | { kind: "diagnostics" };
+
+export interface EmailForwardingQuotaMeter {
+  used: number;
+  limit: number;
+  remaining: number;
+  warning: boolean;
+  exceeded: boolean;
+}
+
+export interface EmailForwardingQuarantineSummary {
+  id: string;
+  senderEmail: string;
+  reason: string;
+  subjectPreview: string | null;
+  dismissedAt: string | null;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface EmailForwardingAddressView {
+  id: string;
+  forwardingAddress: string;
+  status: "active" | "paused" | "disabled";
+  excludedSenders: string[];
+  dailyCap: number;
+  processedCountToday: number;
+  processedCountDate: string | null;
+  resendRetentionAcceptedAt: string | null;
+  lastEmailReceivedAt: string | null;
+  rotatedAt: string | null;
+}
+
+export interface EmailForwardingUiState {
+  signedIn: boolean;
+  offline: boolean;
+  enabled: boolean;
+  paused: boolean;
+  resendRetentionAcceptedAt: string | null;
+  forwardingAddress: EmailForwardingAddressView | null;
+  verifiedAccountEmail: string | null;
+  excludedSenders: string[];
+  dailyCap: number;
+  quotaMeter: EmailForwardingQuotaMeter;
+  quarantineCount: number;
+  quarantineRecords: EmailForwardingQuarantineSummary[];
+  error?: string | null;
+}
+
+export interface EmailForwardingEnableInput {
+  resendRetentionAccepted: boolean;
+}
+
+export interface EmailForwardingUpdateInput {
+  status?: "active" | "paused" | "disabled";
+  excludedSenders?: string[];
+}
+
+export interface EmailForwardingActionResult {
+  ok: boolean;
+  data?: EmailForwardingUiState;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export const DESKTOP_APP_CAPABILITIES = [
+  "read_memories",
+  "read_original_evidence",
+  "contribute_memory",
+  "read_organizer",
+  "manage_organizer",
+  "access_shared_spaces",
+] as const;
+
+export type DesktopAppCapability = (typeof DESKTOP_APP_CAPABILITIES)[number];
+
+export interface LocalAiAppGrantView {
+  clientId: string;
+  appName: string;
+  capabilities: DesktopAppCapability[];
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CloudAiAppView {
+  id: string;
+  name: string | null;
+  scopes: string[];
+}
+
+export interface AiPermissionsUiState {
+  localApps: LocalAiAppGrantView[];
+  cloudApps: CloudAiAppView[];
+  cloudOffline: boolean;
+  signedIn: boolean;
+  cloudUpdatedAtIso: string | null;
+  cloudError?: string | null;
+}
+
+export interface AiPermissionsGrantLocalInput {
+  clientId: string;
+  appName: string;
+  capabilities: DesktopAppCapability[];
+}
+
+export interface AiPermissionsToggleLocalInput {
+  clientId: string;
+  appName?: string;
+  capability: DesktopAppCapability;
+  enabled: boolean;
+}
+
+export interface AiPermissionsActionResult {
+  ok: boolean;
+  data: AiPermissionsUiState;
+  errorCode?: string;
+  errorMessage?: string;
+}
 
 export type VaultCollisionChoice =
   | "archive_and_create_new"
@@ -295,6 +415,21 @@ export interface MessagingConnectorBridge {
     restoreBackup(input: VaultBackupRestoreInput): Promise<VaultLifecycleActionResult>;
     pickBackupSavePath(): Promise<string | null>;
     pickBackupOpenPath(): Promise<string | null>;
+  };
+
+  emailForwarding?: {
+    getState(): Promise<EmailForwardingActionResult>;
+    enable(input: EmailForwardingEnableInput): Promise<EmailForwardingActionResult>;
+    rotate(): Promise<EmailForwardingActionResult>;
+    update(input: EmailForwardingUpdateInput): Promise<EmailForwardingActionResult>;
+  };
+
+  aiPermissions?: {
+    getState(): Promise<AiPermissionsActionResult>;
+    grantLocalApp(input: AiPermissionsGrantLocalInput): Promise<AiPermissionsActionResult>;
+    toggleLocalCapability(input: AiPermissionsToggleLocalInput): Promise<AiPermissionsActionResult>;
+    revokeLocalApp(clientId: string): Promise<AiPermissionsActionResult>;
+    revokeCloudApp(clientId: string): Promise<AiPermissionsActionResult>;
   };
 
   checkForUpdates(): Promise<AppUiState>;

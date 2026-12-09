@@ -6,7 +6,16 @@ import {
   VaultCaptureRequestSchema,
   type VaultCaptureLeaseStatus,
 } from "@mnevie/brain-ports/ipc";
-import type { JobQueueMode } from "@mnevie/brain-ports";
+import {
+  AppleVisionOcrAdapter,
+  StubOcrPort,
+  VaultCaptureService,
+  type OcrPort,
+  type OcrResult,
+  type VaultCaptureDetailedResult,
+  type VaultCaptureWithAttachmentsInput,
+} from "@mnevie/brain-intake";
+import type { BrainStoragePort, JobQueueMode, JobQueuePort, SearchIndexPort } from "@mnevie/brain-ports";
 import {
   createInMemoryBrainPortsBundle,
   type InMemoryBrainPortsBundle,
@@ -18,6 +27,7 @@ import {
 } from "./brain-connection-manager.js";
 import {
   createInMemorySecretStore,
+  getPlatformKind,
   isElectronRuntime,
   type SecretStore,
 } from "@mnevie/connector-kit/platform";
@@ -57,6 +67,19 @@ const VAULT_DEK_SECRET_KEY = "vault_dek_v1";
 const VAULT_INBOX_KEYS_SECRET_KEY = "vault_inbox_keys_v1";
 const VAULT_ARCHIVED_DEK_PREFIX = "vault_dek_archived_";
 
+export interface AttachmentRetentionRecord {
+  attachmentId: string;
+  evidenceId: string;
+  mimeType: string;
+  fileName: string | null;
+  localOnly: boolean;
+  shouldUploadRawToCloud: boolean;
+  ocrStatus: OcrResult["status"];
+  extractedText: string;
+  confidence?: number;
+  metadata?: OcrResult["metadata"];
+}
+
 export interface BrainWorkerControllerDeps {
   bundleFactory?: (config: BrainInitConfig) => InMemoryBrainPortsBundle;
   fetchImpl?: typeof fetch;
@@ -66,6 +89,8 @@ export interface BrainWorkerControllerDeps {
   now?: () => number;
   secretStore?: SecretStore;
   sqliteLoader?: () => Promise<BrainStorageSqliteModule>;
+  ocrPort?: OcrPort;
+  minOcrConfidence?: number;
   clearOAuthTokens?: () => Promise<void> | void;
   disconnectSessionBroker?: () => Promise<void> | void;
   releaseWriterLease?: () => Promise<void> | void;
@@ -77,8 +102,17 @@ export interface BrainWorkerControllerDeps {
   replayPendingInbox?: (afterSeq: number) => Promise<void> | void;
 }
 
+export interface BrainWorkerCaptureWithAttachmentsResult extends VaultCaptureDetailedResult {
+  retentions: AttachmentRetentionRecord[];
+}
+
 export interface BrainWorkerController {
   getStats(): Promise<BrainVaultStatsSnapshot>;
+  captureWithAttachments(
+    input: VaultCaptureWithAttachmentsInput,
+  ): Promise<BrainWorkerCaptureWithAttachmentsResult>;
+  getAttachmentRetention(attachmentId: string): AttachmentRetentionRecord | null;
+  getActiveStoragePort(): BrainStoragePort;
   dispose(): void;
 }
 
@@ -202,11 +236,24 @@ export function createBrainWorkerController(
 ): BrainWorkerController {
   const nowFn = deps.now ?? (() => Date.now());
   const defaultBrainVersion = deps.brainVersion ?? "0.1.1";
+  const ocrPort: OcrPort =
+    deps.ocrPort ??
+    (getPlatformKind() === "macos" ? new AppleVisionOcrAdapter() : new StubOcrPort());
+  const minOcrConfidence =
+    typeof deps.minOcrConfidence === "number" && Number.isFinite(deps.minOcrConfidence)
+      ? Math.max(0, Math.min(1, deps.minOcrConfidence))
+      : 0.3;
   let disposed = false;
   let initialized = false;
   let deviceId = "desktop-device-1";
   let vaultDir: string | null = null;
   let useSqliteVault = false;
+  let activeSqliteStorage: InstanceType<BrainStorageSqliteModule["SqliteBrainStorage"]> | null =
+    null;
+  let activeSqliteSearchIndex: InstanceType<BrainStorageSqliteModule["SqliteSearchIndex"]> | null =
+    null;
+  let activeSqliteJobQueue: InstanceType<BrainStorageSqliteModule["SqliteJobQueue"]> | null = null;
+  const attachmentRetentions = new Map<string, AttachmentRetentionRecord>();
 
   // Vault DEK & inbox private key are retained strictly inside Brain utilityProcess memory + SecretStore; never serialized over IPC stats/UI.
   let vaultDek: Buffer | null = crypto.randomBytes(32);
@@ -333,6 +380,9 @@ export function createBrainWorkerController(
     bundle.vaultCapture.setDiskLow(sysDecision.lowDiskSpace);
     const effectiveMode = computeEffectiveQueueMode(updatedLeaseSnap, sysDecision);
     await bundle.jobQueue.setMode(effectiveMode);
+    if (activeSqliteJobQueue) {
+      await activeSqliteJobQueue.setMode(effectiveMode);
+    }
     return effectiveMode;
   }
 
@@ -643,6 +693,7 @@ export function createBrainWorkerController(
   }
 
   async function wipePersistedVaultSecretsAndFiles(clearArchives: boolean): Promise<void> {
+    closeActiveSqliteStorage();
     const store = await resolveSecretStore();
     if (clearArchives) {
       for (const arch of bindingManager.getRecord().archivedProfiles) {
@@ -659,6 +710,7 @@ export function createBrainWorkerController(
     inboxKeyPair = null;
     seenEvidenceIds.clear();
     trackedCursors.clear();
+    attachmentRetentions.clear();
     bundle = createFreshBundle({ deviceId });
 
     if (vaultDir) {
@@ -784,6 +836,273 @@ export function createBrainWorkerController(
     return path.join(vaultDir, "vault.sqlite");
   }
 
+  function closeActiveSqliteStorage(): void {
+    if (activeSqliteStorage) {
+      try {
+        activeSqliteStorage.close();
+      } catch {
+        // Best-effort SQLite close
+      }
+      activeSqliteStorage = null;
+      activeSqliteSearchIndex = null;
+      activeSqliteJobQueue = null;
+    }
+  }
+
+  async function openActiveSqliteStorageIfNeeded(): Promise<void> {
+    if (!useSqliteVault || !vaultDir || !vaultDek) {
+      return;
+    }
+    if (activeSqliteStorage) {
+      return;
+    }
+    const dbPath = getVaultSqlitePath();
+    const mod = await (deps.sqliteLoader
+      ? deps.sqliteLoader()
+      : import("@mnevie/brain-storage-sqlite"));
+    const storage = mod.SqliteBrainStorage.open({
+      dbPath,
+      encryptionKeyHexOrBuffer: vaultDek,
+      vaultId,
+      now: nowFn,
+    });
+    activeSqliteStorage = storage;
+    activeSqliteSearchIndex = new mod.SqliteSearchIndex({ db: storage.db, now: nowFn });
+    activeSqliteJobQueue = new mod.SqliteJobQueue({ db: storage.db, now: nowFn });
+  }
+
+  function getActiveStoragePort(): BrainStoragePort {
+    return activeSqliteStorage ?? bundle.storage;
+  }
+
+  function getActiveSearchIndexPort(): SearchIndexPort {
+    return activeSqliteSearchIndex ?? bundle.searchIndex;
+  }
+
+  function getActiveJobQueuePort(): JobQueuePort {
+    return activeSqliteJobQueue ?? bundle.jobQueue;
+  }
+
+  function createLeaseResolver() {
+    return {
+      getLeaseStatus: (observedLeaseGeneration?: number): VaultCaptureLeaseStatus => {
+        const active = bundle.organizer.getActiveLeaseSnapshot();
+        const snap = leaseStateMachine.getSnapshot();
+        if (
+          deviceSwitchController.getState().readOnlyMode ||
+          snap.lastKnownLeaseState === "confirmed_another_holder"
+        ) {
+          return "superseded_other";
+        }
+        if (!active || active.status !== "active") {
+          if (
+            observedLeaseGeneration !== undefined &&
+            observedLeaseGeneration < bundle.organizer.getCurrentWriterGeneration()
+          ) {
+            return "superseded_other";
+          }
+          return snap.vaultCaptureLeaseStatus;
+        }
+        if (active.brainDeviceId !== deviceId) {
+          return "superseded_other";
+        }
+        if (
+          observedLeaseGeneration !== undefined &&
+          observedLeaseGeneration < active.writerGeneration
+        ) {
+          return "superseded_other";
+        }
+        return "active_self";
+      },
+    };
+  }
+
+  async function captureWithAttachments(
+    input: VaultCaptureWithAttachmentsInput,
+  ): Promise<BrainWorkerCaptureWithAttachmentsResult> {
+    const effectiveMode = await syncRuntimeModes();
+    const leaseSnap = leaseStateMachine.getSnapshot();
+    const sysDecision = systemResourceMonitor.getDecision();
+
+    if (
+      deviceSwitchController.getState().readOnlyMode ||
+      leaseSnap.lastKnownLeaseState === "confirmed_another_holder"
+    ) {
+      return {
+        response: {
+          ok: false,
+          requestId: input.requestId,
+          committedEvidenceIds: [],
+          deduplicatedCount: 0,
+          cursorCheckpoint: input.cursorCheckpoint,
+          leaseStatus: "superseded_other",
+          errorCode: "lease_superseded",
+        },
+        ocrResults: [],
+        bufferResults: [],
+        deletionResults: [],
+        scheduledResults: [],
+        tombstoneBlockedCount: 0,
+        beyondHorizonCount: 0,
+        retentions: [],
+      };
+    }
+
+    if (vaultLocked || signedOutLocked || bindingManager.getPendingCollision()) {
+      return {
+        response: {
+          ok: false,
+          requestId: input.requestId,
+          committedEvidenceIds: [],
+          deduplicatedCount: 0,
+          cursorCheckpoint: input.cursorCheckpoint,
+          leaseStatus: leaseSnap.vaultCaptureLeaseStatus,
+          errorCode: "vault_locked",
+        },
+        ocrResults: [],
+        bufferResults: [],
+        deletionResults: [],
+        scheduledResults: [],
+        tombstoneBlockedCount: 0,
+        beyondHorizonCount: 0,
+        retentions: [],
+      };
+    }
+
+    if (sysDecision.lowDiskSpace) {
+      return {
+        response: {
+          ok: false,
+          requestId: input.requestId,
+          committedEvidenceIds: [],
+          deduplicatedCount: 0,
+          cursorCheckpoint: input.cursorCheckpoint,
+          leaseStatus: leaseSnap.vaultCaptureLeaseStatus,
+          errorCode: "disk_low",
+        },
+        ocrResults: [],
+        bufferResults: [],
+        deletionResults: [],
+        scheduledResults: [],
+        tombstoneBlockedCount: 0,
+        beyondHorizonCount: 0,
+        retentions: [],
+      };
+    }
+
+    if (effectiveMode === "paused_all") {
+      return {
+        response: {
+          ok: false,
+          requestId: input.requestId,
+          committedEvidenceIds: [],
+          deduplicatedCount: 0,
+          cursorCheckpoint: input.cursorCheckpoint,
+          leaseStatus: leaseSnap.vaultCaptureLeaseStatus,
+          errorCode: "paused_all",
+        },
+        ocrResults: [],
+        bufferResults: [],
+        deletionResults: [],
+        scheduledResults: [],
+        tombstoneBlockedCount: 0,
+        beyondHorizonCount: 0,
+        retentions: [],
+      };
+    }
+
+    if (useSqliteVault && !activeSqliteStorage) {
+      await openActiveSqliteStorageIfNeeded();
+    }
+
+    const storage = getActiveStoragePort();
+    const searchIndex = getActiveSearchIndexPort();
+    const jobQueue = getActiveJobQueuePort();
+
+    const captureService = new VaultCaptureService({
+      storage,
+      jobQueue,
+      ocrPort,
+      leaseResolver: createLeaseResolver(),
+      now: nowFn,
+    });
+    captureService.setVaultLocked(vaultLocked);
+    captureService.setDiskLow(sysDecision.lowDiskSpace);
+
+    const detailed = await captureService.captureWithAttachments(input);
+    const retentions: AttachmentRetentionRecord[] = [];
+
+    if (detailed.response.ok) {
+      for (const id of detailed.response.committedEvidenceIds) {
+        seenEvidenceIds.add(id);
+      }
+      trackedCursors.set(
+        `${input.sourceAccountId}:${input.channelId}`,
+        detailed.response.cursorCheckpoint,
+      );
+
+      for (const ocr of detailed.ocrResults) {
+        const attachment = await storage.getEvidenceAttachment(ocr.attachmentId);
+        const evidenceId =
+          attachment?.evidenceId ?? detailed.response.committedEvidenceIds[0] ?? ocr.attachmentId;
+        const mimeType = attachment?.mimeType ?? "application/octet-stream";
+        const fileName = attachment?.fileName ?? null;
+        const ocrSucceeded =
+          ocr.status === "ok" &&
+          ocr.text.trim().length > 0 &&
+          (ocr.confidence ?? 1) >= minOcrConfidence;
+
+        if (ocrSucceeded) {
+          const nowIso = new Date(nowFn()).toISOString();
+          await storage.facts.upsert({
+            id: `ocr_fact_${ocr.attachmentId}`,
+            subjectId: "attachment",
+            predicate: "ocr_extracted_text",
+            objectValue: ocr.text.trim(),
+            confidence: ocr.confidence ?? 0.9,
+            evidenceIds: [evidenceId],
+            status: "active",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          await searchIndex.upsertDocument({
+            docId: `ocr_${ocr.attachmentId}`,
+            kind: "evidence",
+            ...(fileName ? { title: fileName } : {}),
+            text: ocr.text.trim(),
+            entityIds: [],
+            provenanceIds: [evidenceId],
+            occurredAt: input.events[0]?.occurredAt ?? nowIso,
+          });
+        }
+
+        const record: AttachmentRetentionRecord = {
+          attachmentId: ocr.attachmentId,
+          evidenceId,
+          mimeType,
+          fileName,
+          localOnly: ocrSucceeded,
+          shouldUploadRawToCloud: !ocrSucceeded,
+          ocrStatus: ocr.status,
+          extractedText: ocr.text,
+          ...(ocr.confidence !== undefined ? { confidence: ocr.confidence } : {}),
+          ...(ocr.metadata ? { metadata: ocr.metadata } : {}),
+        };
+        attachmentRetentions.set(ocr.attachmentId, record);
+        retentions.push(record);
+      }
+
+      if (detailed.response.committedEvidenceIds.length > 0) {
+        publishStatusChanged();
+      }
+    }
+
+    return {
+      ...detailed,
+      retentions,
+    };
+  }
+
   async function ensureSqliteVaultSeededIfNeeded(): Promise<string> {
     const dbPath = getVaultSqlitePath();
     if (!vaultDek) {
@@ -792,6 +1111,8 @@ export function createBrainWorkerController(
     if (!vaultDek) {
       throw new Error("Vault DEK is unavailable.");
     }
+    const wasOpen = Boolean(activeSqliteStorage);
+    closeActiveSqliteStorage();
     const mod = await (deps.sqliteLoader
       ? deps.sqliteLoader()
       : import("@mnevie/brain-storage-sqlite"));
@@ -815,6 +1136,9 @@ export function createBrainWorkerController(
       }
     } finally {
       storage.close();
+    }
+    if (wasOpen) {
+      await openActiveSqliteStorageIfNeeded();
     }
     return dbPath;
   }
@@ -915,7 +1239,10 @@ export function createBrainWorkerController(
       };
     }
 
-    const res = await bundle.vaultCapture.handleCapture(parsed.data);
+    const res =
+      useSqliteVault && activeSqliteStorage
+        ? (await captureWithAttachments(parsed.data)).response
+        : await bundle.vaultCapture.handleCapture(parsed.data);
     if (res.leaseStatus === "superseded_other" || res.errorCode === "lease_superseded") {
       leaseStateMachine.onAnotherHolderConfirmed({
         writerGeneration: parsed.data.observedLeaseGeneration,
@@ -1084,6 +1411,7 @@ export function createBrainWorkerController(
             throw new Error(preMig.errorMessage ?? "Failed to open encrypted SQLite vault.");
           }
           await ensureSqliteVaultSeededIfNeeded();
+          await openActiveSqliteStorageIfNeeded();
         }
 
         bundle = createFreshBundle(msg.config);
@@ -1284,6 +1612,7 @@ export function createBrainWorkerController(
           bundle.vaultCapture.setVaultLocked(vaultLocked);
           if (useSqliteVault && vaultDir) {
             await ensureSqliteVaultSeededIfNeeded();
+            await openActiveSqliteStorageIfNeeded();
           }
         }
         post({
@@ -1395,6 +1724,7 @@ export function createBrainWorkerController(
       }
 
       case "export_vault_backup": {
+        closeActiveSqliteStorage();
         const dbPath = await ensureSqliteVaultSeededIfNeeded();
         if (!vaultDek) {
           throw new Error("Vault DEK is unavailable for backup export.");
@@ -1407,6 +1737,7 @@ export function createBrainWorkerController(
           vaultId,
           snapshotDir: vaultDir ? path.join(vaultDir, "snapshots") : undefined,
         });
+        await openActiveSqliteStorageIfNeeded();
         lastBackupAtIso = result.descriptor.createdAt;
         lastBackupPath = result.filePath;
         post({
@@ -1431,6 +1762,7 @@ export function createBrainWorkerController(
       }
 
       case "restore_vault_backup": {
+        closeActiveSqliteStorage();
         const dbPath = getVaultSqlitePath();
         if (!vaultDek) {
           await loadOrProvisionVaultSecrets();
@@ -1468,6 +1800,7 @@ export function createBrainWorkerController(
         });
         vaultId = result.descriptor.vaultId;
         await ensureSqliteVaultSeededIfNeeded();
+        await openActiveSqliteStorageIfNeeded();
         post({
           type: "rpc_result",
           requestId: msg.requestId,
@@ -1483,6 +1816,7 @@ export function createBrainWorkerController(
       }
 
       case "stop": {
+        closeActiveSqliteStorage();
         detachCapturePort();
         unsubLease?.();
         unsubSys?.();
@@ -1539,9 +1873,14 @@ export function createBrainWorkerController(
 
   return {
     getStats: buildStats,
+    captureWithAttachments,
+    getAttachmentRetention: (attachmentId: string) =>
+      attachmentRetentions.get(attachmentId) ?? null,
+    getActiveStoragePort,
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      closeActiveSqliteStorage();
       port.off?.("message", onMessage);
       port.removeListener?.("message", onMessage);
       detachCapturePort();
