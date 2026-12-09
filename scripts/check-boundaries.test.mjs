@@ -304,3 +304,75 @@ test("checkBoundaries allows @mnevie/incoming-google-messages and enforces isola
     assert.throws(() => checkBoundaries(dir), /Apple Messages chat\.db reference/);
   });
 });
+
+test("checkBoundaries allows @mnevie/brain-ports and @mnevie/outgoing-local-brain while forbidding Vault SQLite in incoming/outgoing/connector-worker", () => {
+  withTempWorkspace((dir) => {
+    fs.mkdirSync(path.join(dir, "packages/outgoing-local-brain/src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "packages/incoming-whatsapp/src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "apps/desktop/src/runtime"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-local-brain/package.json"),
+      JSON.stringify({
+        name: "@mnevie/outgoing-local-brain",
+        dependencies: {
+          "@mnevie/brain-ports": "0.1.0",
+          "@mnevie/connector-core": "workspace:*",
+          "@mnevie/connector-kit": "0.1.0",
+          "@mnevie/ingestion-protocol": "0.2.0",
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-local-brain/src/index.ts"),
+      'import "@mnevie/brain-ports/ipc";\nimport "@mnevie/connector-core";\nexport const ok = true;\n',
+    );
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/runtime/brain-worker.ts"),
+      'import "@mnevie/brain-ports/stubs";\nexport const bw = true;\n',
+    );
+    assert.equal(checkBoundaries(dir).sourceFilesChecked, 2);
+
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-local-brain/src/bad-sqlite.ts"),
+      'import Database from "better-sqlite3-multiple-ciphers";\nexport { Database };\n',
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden direct Vault SQLite import/);
+    fs.rmSync(path.join(dir, "packages/outgoing-local-brain/src/bad-sqlite.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-local-brain/src/bad-vault-file.ts"),
+      `export const dbPath = "${["vault", "sqlite"].join(".")}";\n`,
+    );
+    assert.throws(() => checkBoundaries(dir), /direct Vault SQLite database filename reference/);
+    fs.rmSync(path.join(dir, "packages/outgoing-local-brain/src/bad-vault-file.ts"));
+
+    const brainStoragePkg = ["@mnevie", "brain-storage-sqlite"].join("/");
+    fs.writeFileSync(
+      path.join(dir, "packages/incoming-whatsapp/src/bad-vault.ts"),
+      `import "${brainStoragePkg}";\n`,
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden direct Vault SQLite import/);
+    fs.rmSync(path.join(dir, "packages/incoming-whatsapp/src/bad-vault.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/runtime/connector-worker.ts"),
+      'import "better-sqlite3-multiple-ciphers";\n',
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden direct Vault SQLite import/);
+    fs.rmSync(path.join(dir, "apps/desktop/src/runtime/connector-worker.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-local-brain/src/bad-node-sqlite.ts"),
+      'import { DatabaseSync } from "node:sqlite";\nexport { DatabaseSync };\n',
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden direct Vault SQLite import/);
+    fs.rmSync(path.join(dir, "packages/outgoing-local-brain/src/bad-node-sqlite.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/incoming-whatsapp/src/bad-sqlite3.ts"),
+      'import sqlite3 from "sqlite3";\nexport { sqlite3 };\n',
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden direct Vault SQLite import/);
+  });
+});

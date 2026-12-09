@@ -10,8 +10,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
-    "test:unit": "vitest run tests --testTimeout=30000",
-    "test:pure": "vitest run tests/vector-math.pure.test.ts tests/storage-migration.test.ts tests/renderer-scroll.test.ts --testTimeout=30000",
+    "test:unit": "vitest run tests src/runtime/process-isolation.test.ts src/runtime/process-isolation.pure.test.ts --testTimeout=30000",
+    "test:pure": "vitest run tests/vector-math.pure.test.ts tests/storage-migration.test.ts tests/renderer-scroll.test.ts src/runtime/process-isolation.pure.test.ts --testTimeout=30000",
     "bench:vector": "pnpm run build && node scripts/vector-benchmark.mjs",
     "package:smoke": "pnpm run build && electron-builder --config electron-builder.smoke.yml",
     "package:mac": "pnpm run build && electron-builder --mac --config electron-builder.release.yml --publish never",
@@ -20,6 +20,7 @@
     "smoke:electron": "node scripts/electron-smoke.mjs"
   },
   "dependencies": {
+    "@mnevie/brain-ports": "0.1.0",
     "@mnevie/connector-core": "workspace:*",
     "@mnevie/connector-kit": "0.1.0",
     "@mnevie/incoming-apple-messages": "workspace:*",
@@ -27,6 +28,7 @@
     "@mnevie/incoming-whatsapp": "workspace:*",
     "@mnevie/ingestion-client": "0.2.0",
     "@mnevie/ingestion-protocol": "0.2.0",
+    "@mnevie/outgoing-local-brain": "workspace:*",
     "@mnevie/outgoing-mnevie": "workspace:*",
     "better-sqlite3-multiple-ciphers": "^13.2.0",
     "electron-updater": "^6.8.11",

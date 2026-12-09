@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { app, BrowserWindow } from "electron";
+import {
+  VAULT_CAPTURE_IPC_CHANNEL,
+  type VaultCaptureRequest,
+  type VaultCaptureResponse,
+} from "@mnevie/brain-ports/ipc";
 import { INGESTION_SCHEMA_VERSION } from "@mnevie/ingestion-protocol";
 import {
   BaileysWorkerBridge,
@@ -24,6 +30,17 @@ import {
   getPlatformKind,
 } from "@mnevie/connector-kit/platform";
 import { EncryptedConnectorStore } from "@mnevie/connector-kit/storage";
+import {
+  createElectronMessageChannelPair,
+  isVaultCapturePortResponse,
+  wrapRawMessagePort,
+  type VaultCapturePortRequestMessage,
+} from "./runtime/brain-ipc-protocol.js";
+import {
+  BrainWorkerHost,
+  createElectronBrainWorkerTransport,
+} from "./runtime/brain-worker-host.js";
+import { startSplitDesktopRuntime } from "./runtime/connector-worker-host.js";
 import { runEncryptedSqliteVectorFts5Probe } from "./runtime/sqlite-vector-probe.js";
 import {
   DESKTOP_CONNECTOR_APP_ID,
@@ -57,6 +74,12 @@ async function runDesktopElectronSmoke(): Promise<{
   googleMessagesOk: boolean;
   uiSandboxOk: boolean;
   hostServiceOk: boolean;
+  brainWorkerOk: boolean;
+  connectorWorkerOk: boolean;
+  localBrainOk: boolean;
+  dualDestinationOk: boolean;
+  messageChannelOk: boolean;
+  vaultDekIsolatedOk: boolean;
   sqliteEncryptionOk: boolean;
   fts5Ok: boolean;
   vectorBackendOk: boolean;
@@ -238,13 +261,130 @@ async function runDesktopElectronSmoke(): Promise<{
       const appleSlot = uiState.incoming.find((slot) => slot.manifest.id === "apple-messages");
       const gmsgSlot = uiState.incoming.find((slot) => slot.manifest.id === "google-messages");
       const mnevieSlot = uiState.outgoing.find((slot) => slot.manifest.id === "mnevie");
+      const localBrainSlot = uiState.outgoing.find((slot) => slot.manifest.id === "local-brain");
       assert.equal(waSlot?.available, true);
       assert.equal(appleSlot?.available, getPlatformKind() === "macos");
       assert.equal(gmsgSlot?.available, true);
       assert.equal(gmsgSlot?.manifest.capabilities.chatFilters, true);
       assert.equal(mnevieSlot?.available, true);
+      assert.equal(localBrainSlot?.available, true);
     } finally {
       await hostService.stop();
+    }
+
+    // Verify split Brain utilityProcess #1 + Connector utilityProcess #2 + MessageChannelMain IPC + dual-destination routing.
+    logSmokeDebug("split brain+connector utilityProcess start");
+    const splitHostDir = path.join(tempDir, "split-host");
+    const splitRuntime = await startSplitDesktopRuntime({
+      brainInit: { deviceId: "smoke-desktop-1" },
+      connectorInit: {
+        userDataDir: splitHostDir,
+        platformKind: getPlatformKind(),
+        enableTestDispatch: true,
+        pluginConfigOverrides: {
+          "apple-messages": { autoStartSync: false, watchChatDb: false },
+          whatsapp: { autoStartWorker: false },
+          "google-messages": { autoStartWorker: false, autoConnect: false },
+        },
+      },
+    });
+    try {
+      assert.equal(await splitRuntime.brain.ping(), true);
+      assert.equal(await splitRuntime.connector.ping(), true);
+      const brainStatsBefore = await splitRuntime.brain.getVaultStats();
+      assert.equal(brainStatsBefore.hasVaultDek, true);
+      assert.equal("vaultDek" in brainStatsBefore, false);
+
+      const splitUiBefore = await splitRuntime.connector.getUiState();
+      const splitMnevieBefore = splitUiBefore.outgoing.find((s) => s.manifest.id === "mnevie");
+      const splitLocalBrainBefore = splitUiBefore.outgoing.find(
+        (s) => s.manifest.id === "local-brain",
+      );
+      assert.equal(splitMnevieBefore?.available, true);
+      assert.equal(splitLocalBrainBefore?.available, true);
+
+      const smokeNowIso = "2026-12-08T12:00:00.000Z";
+      await splitRuntime.connector.dispatchTestEvents("whatsapp", [
+        {
+          sourceId: "whatsapp",
+          receivedAtIso: smokeNowIso,
+          event: {
+            sourceEventId: "smoke-dual-evt-1",
+            kind: "message.created",
+            occurredAt: smokeNowIso,
+            mode: "live",
+            conversation: {
+              externalId: "smoke-conv-1",
+              type: "direct",
+              title: "Smoke Contact",
+            },
+            direction: "inbound",
+            sender: {
+              externalId: "+15550000999",
+              displayName: "Smoke Contact",
+              isSelf: false,
+              identifiers: [{ type: "phone_e164", value: "+15550000999" }],
+            },
+            message: {
+              transport: "whatsapp",
+              contentType: "text",
+              text: "Split utilityProcess dual-destination smoke event",
+            },
+          },
+        },
+      ]);
+
+      const deadline = Date.now() + 10_000;
+      let brainStatsAfter = await splitRuntime.brain.getVaultStats();
+      let splitUiAfter = await splitRuntime.connector.getUiState();
+      while (Date.now() < deadline) {
+        brainStatsAfter = await splitRuntime.brain.getVaultStats();
+        splitUiAfter = await splitRuntime.connector.getUiState();
+        const mnevieRoute = splitUiAfter.routes.find(
+          (r) => r.incomingId === "whatsapp" && r.outgoingId === "mnevie",
+        );
+        const localBrainRoute = splitUiAfter.routes.find(
+          (r) => r.incomingId === "whatsapp" && r.outgoingId === "local-brain",
+        );
+        const mnevieSlotNow = splitUiAfter.outgoing.find((s) => s.manifest.id === "mnevie");
+        if (
+          brainStatsAfter.committedEvidenceCount === 1 &&
+          mnevieSlotNow?.snapshot?.queuedEvents === 1 &&
+          mnevieRoute?.deliveredEvents === 1 &&
+          localBrainRoute?.deliveredEvents === 1
+        ) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+
+      assert.equal(brainStatsAfter.committedEvidenceCount, 1);
+      assert.equal(
+        splitUiAfter.outgoing.find((s) => s.manifest.id === "mnevie")?.snapshot?.queuedEvents,
+        1,
+      );
+      assert.equal(
+        splitUiAfter.routes.find((r) => r.incomingId === "whatsapp" && r.outgoingId === "mnevie")
+          ?.deliveredEvents,
+        1,
+      );
+      assert.equal(
+        splitUiAfter.routes.find(
+          (r) => r.incomingId === "whatsapp" && r.outgoingId === "local-brain",
+        )?.deliveredEvents,
+        1,
+      );
+      assert.equal(JSON.stringify(splitUiAfter).includes("vaultDek"), false);
+
+      // Verify Connector crash isolation in real Electron utilityProcesses: disposing Connector leaves Brain alive & intact.
+      splitRuntime.connector.dispose();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(splitRuntime.brain.isAlive(), true);
+      assert.equal(await splitRuntime.brain.ping(), true);
+      const statsAfterConnectorKill = await splitRuntime.brain.getVaultStats();
+      assert.equal(statsAfterConnectorKill.committedEvidenceCount, 1);
+    } finally {
+      await splitRuntime.stop();
     }
 
     logSmokeDebug("vectorProbe start");
@@ -265,6 +405,12 @@ async function runDesktopElectronSmoke(): Promise<{
       googleMessagesOk: true,
       uiSandboxOk: true,
       hostServiceOk: true,
+      brainWorkerOk: true,
+      connectorWorkerOk: true,
+      localBrainOk: true,
+      dualDestinationOk: true,
+      messageChannelOk: true,
+      vaultDekIsolatedOk: true,
       sqliteEncryptionOk: vectorProbe.sqliteEncryptionOk,
       fts5Ok: vectorProbe.fts5Ok,
       vectorBackendOk: vectorProbe.vectorBackendOk,
@@ -281,6 +427,8 @@ async function runDesktopElectronSmoke(): Promise<{
 
 async function startInteractiveDesktopConnector(): Promise<void> {
   let serviceHandle: DesktopHostServiceHandle | null = null;
+  let brainHost: BrainWorkerHost | null = null;
+  let closeCapturePort: (() => void) | null = null;
   let windowController: ReturnType<typeof createControlWindowController> | null = null;
   let shuttingDown = false;
 
@@ -343,6 +491,8 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     void (async () => {
       try {
         await serviceHandle?.stop();
+        closeCapturePort?.();
+        await brainHost?.stop();
         windowController?.dispose();
       } finally {
         app.exit(0);
@@ -350,13 +500,85 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     })();
   });
 
+  // Launch isolated Brain utilityProcess #1 as the sole holder of Vault DEK & Vault writes.
+  brainHost = new BrainWorkerHost({
+    transport: createElectronBrainWorkerTransport(),
+  });
+  await brainHost.waitUntilReady();
+  await brainHost.init({});
+  const { rawPort1, rawPort2 } = createElectronMessageChannelPair();
+  await brainHost.attachVaultCapturePort(rawPort1);
+  const clientPort = wrapRawMessagePort(rawPort2);
+  const pendingCaptures = new Map<
+    string,
+    {
+      resolve: (res: VaultCaptureResponse) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  clientPort.onMessage((raw) => {
+    if (!isVaultCapturePortResponse(raw)) return;
+    const pending = pendingCaptures.get(raw.requestId);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pendingCaptures.delete(raw.requestId);
+    if (raw.error) {
+      pending.reject(Object.assign(new Error(raw.error.message), { code: raw.error.code }));
+    } else if (raw.response) {
+      pending.resolve(raw.response);
+    } else {
+      pending.reject(new Error("vault_capture_empty_response"));
+    }
+  });
+  clientPort.onClose(() => {
+    for (const [id, pending] of pendingCaptures) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("vault_capture_port_unavailable"));
+      pendingCaptures.delete(id);
+    }
+  });
+  clientPort.start();
+  closeCapturePort = () => clientPort.close();
+
+  const sendVaultCaptureRequest = async (
+    channel: string,
+    request: VaultCaptureRequest,
+  ): Promise<VaultCaptureResponse> => {
+    if (channel !== VAULT_CAPTURE_IPC_CHANNEL) {
+      throw new Error(`Unsupported Vault Capture channel: ${channel}`);
+    }
+    const requestId = request.requestId || randomUUID();
+    const wireMsg: VaultCapturePortRequestMessage = {
+      channel: VAULT_CAPTURE_IPC_CHANNEL,
+      type: "vault_capture_request",
+      requestId,
+      payload: request,
+    };
+    return await new Promise<VaultCaptureResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingCaptures.delete(requestId);
+        reject(new Error("vault_capture_ipc_timeout"));
+      }, 15_000);
+      pendingCaptures.set(requestId, { resolve, reject, timer });
+      clientPort.postMessage(wireMsg);
+    });
+  };
+
   serviceHandle = await startDesktopHostService({
+    pluginConfigOverrides: {
+      "local-brain": {
+        sendVaultCaptureRequest,
+      },
+    },
     onError: (err) => {
       void crashReporter.captureException(err).catch(() => {});
     },
   });
 
   if (!serviceHandle.acquired) {
+    closeCapturePort?.();
+    await brainHost.stop();
     app.exit(0);
     return;
   }

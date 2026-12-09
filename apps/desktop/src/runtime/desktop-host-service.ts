@@ -19,6 +19,7 @@ import {
   type IncomingConnectorInstance,
   type LoadedIncomingPluginDescriptor,
   type LoadedOutgoingPluginDescriptor,
+  type NormalizedIncomingEvent,
   type OutgoingConnectorInstance,
   type RouteConfigEntry,
 } from "@mnevie/connector-core";
@@ -104,6 +105,7 @@ export interface DesktopHostServiceOptions {
   onOpenControlWindow?: (view?: DesktopNavView) => Promise<void> | void;
   onError?: (err: unknown) => void;
   shutdownTimeoutMs?: number;
+  enableTestDispatch?: boolean;
 }
 
 export interface DesktopHostServiceHandle {
@@ -144,6 +146,7 @@ export interface DesktopHostServiceHandle {
   downloadAndInstallUpdate(): Promise<AppUiState>;
   quitAndInstallUpdate(): void;
   exportDiagnostics(scope?: DesktopDiagnosticsScope): Promise<ExportDesktopDiagnosticsResult>;
+  dispatchTestEvents?: (incomingId: string, events: readonly NormalizedIncomingEvent[]) => void;
   stop(): Promise<void>;
 }
 
@@ -1536,6 +1539,15 @@ export async function startDesktopHostService(
         snapshot,
       };
     },
+    ...(options.enableTestDispatch
+      ? {
+          dispatchTestEvents: (incomingId: string, events: readonly NormalizedIncomingEvent[]) => {
+            if (!stopped) {
+              router.dispatch(incomingId, events);
+            }
+          },
+        }
+      : {}),
     stop: async () => {
       if (stopped) {
         return;

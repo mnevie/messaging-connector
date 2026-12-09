@@ -30,6 +30,14 @@
         "ingestBaseUrl": "https://ingest.mnevie.com",
         "authBaseUrl": "https://mnevie.com"
       }
+    },
+    {
+      "id": "local-brain",
+      "package": "@mnevie/outgoing-local-brain",
+      "enabled": true,
+      "config": {
+        "channel": "mnevie:brain:vault-capture:v1"
+      }
     }
   ],
   "routes": [
@@ -46,6 +54,21 @@
     {
       "incomingId": "google-messages",
       "outgoingId": "mnevie",
+      "enabled": true
+    },
+    {
+      "incomingId": "apple-messages",
+      "outgoingId": "local-brain",
+      "enabled": true
+    },
+    {
+      "incomingId": "whatsapp",
+      "outgoingId": "local-brain",
+      "enabled": true
+    },
+    {
+      "incomingId": "google-messages",
+      "outgoingId": "local-brain",
       "enabled": true
     }
   ]
