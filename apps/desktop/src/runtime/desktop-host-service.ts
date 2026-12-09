@@ -60,14 +60,26 @@ import {
 import type {
   AddDestinationInput,
   AddDestinationResult,
+  AiPermissionsActionResult,
+  AiPermissionsGrantLocalInput,
+  AiPermissionsToggleLocalInput,
+  AiPermissionsUiState,
   AppUiState,
   BrainPauseMode,
   BrainRuntimeUiStatus,
+  CloudAiAppView,
   ConnectorSlotState,
+  DesktopAppCapability,
   DesktopDiagnosticsScope,
   DesktopNavView,
   DestinationCatalogItem,
+  EmailForwardingActionResult,
+  EmailForwardingEnableInput,
+  EmailForwardingQuarantineSummary,
+  EmailForwardingUiState,
+  EmailForwardingUpdateInput,
   ExportDesktopDiagnosticsResult,
+  LocalAiAppGrantView,
   VaultAccountDeletionInput,
   VaultBackupExportInput,
   VaultBackupInspectInput,
@@ -80,6 +92,7 @@ import type {
   VaultSignInEvaluateInput,
   VaultSignOutInput,
 } from "../ui/ipc-types.js";
+import { AiPermissionsStore, createAiPermissionsStore } from "./ai-permissions-store.js";
 import { DeviceSwitchController } from "./device-switch-controller.js";
 import { SignOutLifecycleController } from "./sign-out-lifecycle.js";
 import { migrateLegacyChannelStorage } from "./storage-migration.js";
@@ -141,6 +154,10 @@ export interface DesktopHostServiceOptions {
   enableTestDispatch?: boolean;
   vaultLifecycleBridge?: VaultLifecycleBridge;
   deleteCloudAccount?: (params: { confirmationPhrase: string }) => Promise<void>;
+  fetchImpl?: typeof fetch;
+  cloudAuthResolver?: () => Promise<{ authBaseUrl: string; accessToken: string } | null>;
+  aiPermissionsStore?: AiPermissionsStore;
+  now?: () => number;
 }
 
 export interface DesktopHostServiceHandle {
@@ -199,6 +216,19 @@ export interface DesktopHostServiceHandle {
     restoreBackup(input: VaultBackupRestoreInput): Promise<VaultLifecycleActionResult>;
     pickBackupSavePath(): Promise<string | null>;
     pickBackupOpenPath(): Promise<string | null>;
+  };
+  emailForwarding: {
+    getState(): Promise<EmailForwardingActionResult>;
+    enable(input: EmailForwardingEnableInput): Promise<EmailForwardingActionResult>;
+    rotate(): Promise<EmailForwardingActionResult>;
+    update(input: EmailForwardingUpdateInput): Promise<EmailForwardingActionResult>;
+  };
+  aiPermissions: {
+    getState(): Promise<AiPermissionsActionResult>;
+    grantLocalApp(input: AiPermissionsGrantLocalInput): Promise<AiPermissionsActionResult>;
+    toggleLocalCapability(input: AiPermissionsToggleLocalInput): Promise<AiPermissionsActionResult>;
+    revokeLocalApp(clientId: string): Promise<AiPermissionsActionResult>;
+    revokeCloudApp(clientId: string): Promise<AiPermissionsActionResult>;
   };
   dispatchTestEvents?: (incomingId: string, events: readonly NormalizedIncomingEvent[]) => void;
   stop(): Promise<void>;
@@ -1018,6 +1048,90 @@ export async function startDesktopHostService(
         pickBackupSavePath: async () => null,
         pickBackupOpenPath: async () => null,
       },
+      emailForwarding: {
+        getState: async () => ({
+          ok: false,
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        enable: async () => ({
+          ok: false,
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        rotate: async () => ({
+          ok: false,
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        update: async () => ({
+          ok: false,
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+      },
+      aiPermissions: {
+        getState: async () => ({
+          ok: false,
+          data: {
+            localApps: [],
+            cloudApps: [],
+            cloudOffline: true,
+            signedIn: false,
+            cloudUpdatedAtIso: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        grantLocalApp: async () => ({
+          ok: false,
+          data: {
+            localApps: [],
+            cloudApps: [],
+            cloudOffline: true,
+            signedIn: false,
+            cloudUpdatedAtIso: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        toggleLocalCapability: async () => ({
+          ok: false,
+          data: {
+            localApps: [],
+            cloudApps: [],
+            cloudOffline: true,
+            signedIn: false,
+            cloudUpdatedAtIso: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        revokeLocalApp: async () => ({
+          ok: false,
+          data: {
+            localApps: [],
+            cloudApps: [],
+            cloudOffline: true,
+            signedIn: false,
+            cloudUpdatedAtIso: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        revokeCloudApp: async () => ({
+          ok: false,
+          data: {
+            localApps: [],
+            cloudApps: [],
+            cloudOffline: true,
+            signedIn: false,
+            cloudUpdatedAtIso: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+      },
       stop: async () => {
         shell?.dispose();
       },
@@ -1653,6 +1767,368 @@ export async function startDesktopHostService(
       }
     });
 
+  const nowFn = options.now ?? (() => Date.now());
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const aiPermissionsStore =
+    options.aiPermissionsStore ??
+    createAiPermissionsStore({
+      userDataDir: hostPaths.baseDir,
+      secretStore: adapters.secretStore,
+      now: nowFn,
+    });
+
+  const resolveCloudAuth = async (): Promise<{
+    authBaseUrl: string;
+    accessToken: string;
+  } | null> => {
+    if (options.cloudAuthResolver) {
+      return await options.cloudAuthResolver();
+    }
+    const mnevieOut = outgoingInstances.get("mnevie");
+    if (mnevieOut && typeof mnevieOut.getCloudAuthContext === "function") {
+      return await mnevieOut.getCloudAuthContext();
+    }
+    return null;
+  };
+
+  const buildEmptyEmailForwardingState = (opts: {
+    signedIn: boolean;
+    offline: boolean;
+    error?: string | null;
+  }): EmailForwardingUiState => ({
+    signedIn: opts.signedIn,
+    offline: opts.offline,
+    enabled: false,
+    paused: false,
+    resendRetentionAcceptedAt: null,
+    forwardingAddress: null,
+    verifiedAccountEmail: null,
+    excludedSenders: [],
+    dailyCap: 150,
+    quotaMeter: {
+      used: 0,
+      limit: 150,
+      remaining: 150,
+      warning: false,
+      exceeded: false,
+    },
+    quarantineCount: 0,
+    quarantineRecords: [],
+    ...(opts.error !== undefined ? { error: opts.error } : {}),
+  });
+
+  const normalizeEmailForwardingDto = (raw: unknown): EmailForwardingUiState => {
+    const dto = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const rawAddr =
+      dto["forwardingAddress"] && typeof dto["forwardingAddress"] === "object"
+        ? (dto["forwardingAddress"] as Record<string, unknown>)
+        : null;
+    const rawStats =
+      dto["todayStats"] && typeof dto["todayStats"] === "object"
+        ? (dto["todayStats"] as Record<string, unknown>)
+        : null;
+    const rawQuotaWarn =
+      dto["quotaWarning"] && typeof dto["quotaWarning"] === "object"
+        ? (dto["quotaWarning"] as Record<string, unknown>)
+        : null;
+
+    const dailyCap =
+      typeof dto["dailyCap"] === "number" && dto["dailyCap"] > 0
+        ? dto["dailyCap"]
+        : typeof rawStats?.["dailyCap"] === "number" && rawStats["dailyCap"] > 0
+          ? rawStats["dailyCap"]
+          : 150;
+    const used =
+      typeof rawStats?.["processedCount"] === "number"
+        ? rawStats["processedCount"]
+        : typeof rawAddr?.["processedCountToday"] === "number"
+          ? rawAddr["processedCountToday"]
+          : 0;
+    const remaining =
+      typeof rawStats?.["remainingToday"] === "number"
+        ? rawStats["remainingToday"]
+        : Math.max(0, dailyCap - used);
+    const exceeded =
+      rawQuotaWarn?.["exceededToday"] === true || used >= dailyCap;
+    const warning = exceeded || used >= Math.ceil(dailyCap * 0.8);
+
+    const rawQuarantine = Array.isArray(dto["quarantineRecords"])
+      ? dto["quarantineRecords"]
+      : [];
+    const quarantineRecords: EmailForwardingQuarantineSummary[] = [];
+    for (const item of rawQuarantine) {
+      if (!item || typeof item !== "object") continue;
+      const r = item as Record<string, unknown>;
+      if (typeof r["id"] !== "string" || typeof r["senderEmail"] !== "string") continue;
+      quarantineRecords.push({
+        id: r["id"],
+        senderEmail: r["senderEmail"],
+        reason: typeof r["reason"] === "string" ? r["reason"] : "quarantined",
+        subjectPreview: typeof r["subjectPreview"] === "string" ? r["subjectPreview"] : null,
+        dismissedAt: typeof r["dismissedAt"] === "string" ? r["dismissedAt"] : null,
+        expiresAt: typeof r["expiresAt"] === "string" ? r["expiresAt"] : "",
+        createdAt: typeof r["createdAt"] === "string" ? r["createdAt"] : "",
+      });
+    }
+    const activeQuarantineCount = quarantineRecords.filter((q) => !q.dismissedAt).length;
+    const statsQuarantineCount =
+      typeof rawStats?.["quarantinedCount"] === "number" ? rawStats["quarantinedCount"] : 0;
+
+    const addrStatus =
+      rawAddr?.["status"] === "active" ||
+      rawAddr?.["status"] === "paused" ||
+      rawAddr?.["status"] === "disabled"
+        ? rawAddr["status"]
+        : "disabled";
+
+    return {
+      signedIn: true,
+      offline: false,
+      enabled: dto["enabled"] === true,
+      paused: dto["paused"] === true || addrStatus === "paused",
+      resendRetentionAcceptedAt:
+        typeof dto["resendRetentionAcceptedAt"] === "string"
+          ? dto["resendRetentionAcceptedAt"]
+          : null,
+      forwardingAddress: rawAddr
+        ? {
+            id: String(rawAddr["id"] ?? ""),
+            forwardingAddress: String(rawAddr["forwardingAddress"] ?? ""),
+            status: addrStatus,
+            excludedSenders: Array.isArray(rawAddr["excludedSenders"])
+              ? rawAddr["excludedSenders"].filter((s): s is string => typeof s === "string")
+              : [],
+            dailyCap,
+            processedCountToday:
+              typeof rawAddr["processedCountToday"] === "number"
+                ? rawAddr["processedCountToday"]
+                : used,
+            processedCountDate:
+              typeof rawAddr["processedCountDate"] === "string"
+                ? rawAddr["processedCountDate"]
+                : null,
+            resendRetentionAcceptedAt:
+              typeof rawAddr["resendRetentionAcceptedAt"] === "string"
+                ? rawAddr["resendRetentionAcceptedAt"]
+                : null,
+            lastEmailReceivedAt:
+              typeof rawAddr["lastEmailReceivedAt"] === "string"
+                ? rawAddr["lastEmailReceivedAt"]
+                : null,
+            rotatedAt:
+              typeof rawAddr["rotatedAt"] === "string" ? rawAddr["rotatedAt"] : null,
+          }
+        : null,
+      verifiedAccountEmail:
+        typeof dto["verifiedAccountEmail"] === "string" ? dto["verifiedAccountEmail"] : null,
+      excludedSenders: Array.isArray(dto["excludedSenders"])
+        ? dto["excludedSenders"].filter((s): s is string => typeof s === "string")
+        : [],
+      dailyCap,
+      quotaMeter: {
+        used,
+        limit: dailyCap,
+        remaining,
+        warning,
+        exceeded,
+      },
+      quarantineCount: Math.max(activeQuarantineCount, statsQuarantineCount),
+      quarantineRecords,
+      error: null,
+    };
+  };
+
+  const requestEmailForwardingApi = async (
+    apiPath: string,
+    init?: RequestInit,
+  ): Promise<EmailForwardingActionResult> => {
+    const auth = await resolveCloudAuth();
+    if (!auth) {
+      return {
+        ok: false,
+        data: buildEmptyEmailForwardingState({
+          signedIn: false,
+          offline: false,
+          error: "Sign in to your Mnevie account to manage Email Forwarding.",
+        }),
+        errorCode: "not_signed_in",
+        errorMessage: "Sign in to your Mnevie account to manage Email Forwarding.",
+      };
+    }
+
+    const base = auth.authBaseUrl.replace(/\/+$/, "");
+    let res: Response;
+    try {
+      res = await fetchImpl(`${base}${apiPath}`, {
+        ...init,
+        headers: {
+          Authorization: `Bearer ${auth.accessToken}`,
+          ...(init?.body !== undefined ? { "Content-Type": "application/json" } : {}),
+          ...(init?.headers ?? {}),
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Network error";
+      return {
+        ok: false,
+        data: buildEmptyEmailForwardingState({
+          signedIn: true,
+          offline: true,
+          error: "Offline — unable to reach Mnevie Cloud for Email Forwarding settings.",
+        }),
+        errorCode: "network_offline",
+        errorMessage: msg,
+      };
+    }
+
+    const parsedJson = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!res.ok) {
+      const errCode =
+        typeof parsedJson?.["error"] === "string" ? parsedJson["error"] : `http_${res.status}`;
+      const errMsg =
+        typeof parsedJson?.["message"] === "string"
+          ? parsedJson["message"]
+          : `Email forwarding request failed (${res.status})`;
+      return {
+        ok: false,
+        errorCode: errCode,
+        errorMessage: errMsg,
+      };
+    }
+
+    const state = normalizeEmailForwardingDto(parsedJson);
+    brainStatus = {
+      ...brainStatus,
+      emailQuota: {
+        used: state.quotaMeter.used,
+        limit: state.quotaMeter.limit,
+        warning: state.quotaMeter.warning,
+        exceeded: state.quotaMeter.exceeded,
+      },
+    };
+    emitState();
+    return {
+      ok: true,
+      data: state,
+    };
+  };
+
+  const mapLocalGrants = (
+    grants: readonly import("@mnevie/brain-context").AppGrantRecord[],
+  ): LocalAiAppGrantView[] =>
+    grants.map((g) => ({
+      clientId: g.clientId,
+      appName: g.appName,
+      capabilities: [...g.capabilities] as DesktopAppCapability[],
+      revokedAt: g.revokedAt,
+      createdAt: g.createdAt,
+      updatedAt: g.updatedAt,
+    }));
+
+  let lastCloudOffline = false;
+  let lastCloudError: string | null = null;
+
+  const buildAiPermissionsState = async (opts?: {
+    skipCloudFetch?: boolean;
+  }): Promise<AiPermissionsUiState> => {
+    const localApps = mapLocalGrants(await aiPermissionsStore.listLocalApps());
+    const cached = await aiPermissionsStore.getCachedCloudApps();
+    const auth = opts?.skipCloudFetch ? null : await resolveCloudAuth();
+
+    if (opts?.skipCloudFetch) {
+      const hasAuth = (await resolveCloudAuth()) !== null;
+      const cloudOffline = !hasAuth || lastCloudOffline;
+      return {
+        localApps,
+        cloudApps: cached.clients,
+        cloudOffline,
+        signedIn: hasAuth,
+        cloudUpdatedAtIso: cached.updatedAtIso,
+        cloudError: cloudOffline ? lastCloudError : null,
+      };
+    }
+
+    if (!auth) {
+      lastCloudOffline = true;
+      lastCloudError = null;
+      return {
+        localApps,
+        cloudApps: cached.clients,
+        cloudOffline: true,
+        signedIn: false,
+        cloudUpdatedAtIso: cached.updatedAtIso,
+        cloudError: null,
+      };
+    }
+
+    try {
+      const base = auth.authBaseUrl.replace(/\/+$/, "");
+      const res = await fetchImpl(`${base}/api/mobile/settings`, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${auth.accessToken}`,
+        },
+      });
+      if (!res.ok) {
+        const errMsg = `Cloud settings returned HTTP ${res.status}`;
+        lastCloudOffline = true;
+        lastCloudError = errMsg;
+        return {
+          localApps,
+          cloudApps: cached.clients,
+          cloudOffline: true,
+          signedIn: true,
+          cloudUpdatedAtIso: cached.updatedAtIso,
+          cloudError: errMsg,
+        };
+      }
+      const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      const rawMcp =
+        json?.["mcp"] && typeof json["mcp"] === "object"
+          ? (json["mcp"] as Record<string, unknown>)
+          : null;
+      const rawClients = Array.isArray(rawMcp?.["clients"]) ? rawMcp["clients"] : [];
+      const cloudApps: CloudAiAppView[] = [];
+      for (const item of rawClients) {
+        if (!item || typeof item !== "object") continue;
+        const c = item as Record<string, unknown>;
+        if (typeof c["id"] === "string" && c["id"].trim()) {
+          cloudApps.push({
+            id: c["id"].trim(),
+            name: typeof c["name"] === "string" ? c["name"] : null,
+            scopes: Array.isArray(c["scopes"])
+              ? c["scopes"].filter((s): s is string => typeof s === "string")
+              : [],
+          });
+        }
+      }
+      const updatedAtIso = new Date(nowFn()).toISOString();
+      await aiPermissionsStore.setCachedCloudApps(cloudApps, updatedAtIso);
+      lastCloudOffline = false;
+      lastCloudError = null;
+      return {
+        localApps,
+        cloudApps,
+        cloudOffline: false,
+        signedIn: true,
+        cloudUpdatedAtIso: updatedAtIso,
+        cloudError: null,
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : "Offline";
+      lastCloudOffline = true;
+      lastCloudError = errMsg;
+      return {
+        localApps,
+        cloudApps: cached.clients,
+        cloudOffline: true,
+        signedIn: true,
+        cloudUpdatedAtIso: cached.updatedAtIso,
+        cloudError: errMsg,
+      };
+    }
+  };
+
   return {
     acquired: true,
     shell,
@@ -1755,7 +2231,11 @@ export async function startDesktopHostService(
         brainStatus = {
           ...nextStatus,
           forcedUpdate: nextStatus.forcedUpdate ? { ...nextStatus.forcedUpdate } : null,
-          emailQuota: nextStatus.emailQuota ? { ...nextStatus.emailQuota } : null,
+          emailQuota: nextStatus.emailQuota
+            ? { ...nextStatus.emailQuota }
+            : brainStatus.emailQuota
+              ? { ...brainStatus.emailQuota }
+              : null,
         };
         await enqueueCapturePauseSync(brainStatus);
         emitState();
@@ -2040,6 +2520,124 @@ export async function startDesktopHostService(
             : null,
       };
     })(),
+    emailForwarding: {
+      getState: () => requestEmailForwardingApi("/api/connectors/email", { method: "GET" }),
+      enable: async (input) => {
+        if (input?.resendRetentionAccepted !== true) {
+          return {
+            ok: false,
+            errorCode: "resend_retention_not_accepted",
+            errorMessage:
+              "You must accept the Resend 48-hour transient processing and 30-day retention disclosure before enabling email forwarding.",
+          };
+        }
+        return await requestEmailForwardingApi("/api/connectors/email", {
+          method: "POST",
+          body: JSON.stringify({ resendRetentionAccepted: true }),
+        });
+      },
+      rotate: () =>
+        requestEmailForwardingApi("/api/connectors/email/rotate", {
+          method: "POST",
+        }),
+      update: (input) =>
+        requestEmailForwardingApi("/api/connectors/email", {
+          method: "PATCH",
+          body: JSON.stringify({
+            ...(input.status !== undefined ? { status: input.status } : {}),
+            ...(input.excludedSenders !== undefined
+              ? { excludedSenders: input.excludedSenders }
+              : {}),
+          }),
+        }),
+    },
+    aiPermissions: {
+      getState: async () => ({
+        ok: true,
+        data: await buildAiPermissionsState(),
+      }),
+      grantLocalApp: async (input) => {
+        await aiPermissionsStore.grantLocalApp({
+          clientId: input.clientId,
+          appName: input.appName,
+          capabilities: input.capabilities,
+        });
+        return {
+          ok: true,
+          data: await buildAiPermissionsState({ skipCloudFetch: true }),
+        };
+      },
+      toggleLocalCapability: async (input) => {
+        await aiPermissionsStore.toggleLocalCapability({
+          clientId: input.clientId,
+          appName: input.appName,
+          capability: input.capability,
+          enabled: input.enabled,
+        });
+        return {
+          ok: true,
+          data: await buildAiPermissionsState({ skipCloudFetch: true }),
+        };
+      },
+      revokeLocalApp: async (clientId) => {
+        await aiPermissionsStore.revokeLocalApp(clientId);
+        return {
+          ok: true,
+          data: await buildAiPermissionsState({ skipCloudFetch: true }),
+        };
+      },
+      revokeCloudApp: async (clientId) => {
+        const auth = await resolveCloudAuth();
+        if (!auth) {
+          return {
+            ok: false,
+            data: await buildAiPermissionsState({ skipCloudFetch: true }),
+            errorCode: "not_signed_in",
+            errorMessage:
+              "Offline or signed out — Cloud AI app revocation requires an active Mnevie sign-in.",
+          };
+        }
+        const base = auth.authBaseUrl.replace(/\/+$/, "");
+        try {
+          const res = await fetchImpl(
+            `${base}/api/mobile/mcp/clients/${encodeURIComponent(clientId)}`,
+            {
+              method: "DELETE",
+              headers: {
+                Authorization: `Bearer ${auth.accessToken}`,
+              },
+            },
+          );
+          if (!res.ok && res.status !== 404) {
+            const errJson = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+            return {
+              ok: false,
+              data: await buildAiPermissionsState({ skipCloudFetch: true }),
+              errorCode:
+                typeof errJson?.["error"] === "string"
+                  ? errJson["error"]
+                  : `http_${res.status}`,
+              errorMessage:
+                typeof errJson?.["message"] === "string"
+                  ? errJson["message"]
+                  : `Failed to revoke Cloud AI app (${res.status})`,
+            };
+          }
+          await aiPermissionsStore.removeCachedCloudApp(clientId);
+          return {
+            ok: true,
+            data: await buildAiPermissionsState({ skipCloudFetch: false }),
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            data: await buildAiPermissionsState({ skipCloudFetch: true }),
+            errorCode: "network_offline",
+            errorMessage: err instanceof Error ? err.message : "Offline",
+          };
+        }
+      },
+    },
     ...(options.enableTestDispatch
       ? {
           dispatchTestEvents: (incomingId: string, events: readonly NormalizedIncomingEvent[]) => {

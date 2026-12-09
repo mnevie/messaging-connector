@@ -8,16 +8,20 @@ import type {
   UiBlock,
   UiFormField,
 } from "@mnevie/connector-core/ui";
-import type {
-  AppUiState,
-  BrainPauseMode,
-  BrainRuntimeUiStatus,
-  ConnectorSlotState,
-  DesktopNavView,
-  DestinationCatalogItem,
-  MessagingConnectorBridge,
-  VaultBackupInspectionView,
-  VaultCollisionChoice,
+import {
+  DESKTOP_APP_CAPABILITIES,
+  type AiPermissionsUiState,
+  type AppUiState,
+  type BrainPauseMode,
+  type BrainRuntimeUiStatus,
+  type ConnectorSlotState,
+  type DesktopAppCapability,
+  type DesktopNavView,
+  type DestinationCatalogItem,
+  type EmailForwardingUiState,
+  type MessagingConnectorBridge,
+  type VaultBackupInspectionView,
+  type VaultCollisionChoice,
 } from "./ipc-types.js";
 
 declare global {
@@ -71,6 +75,17 @@ let vaultSignOutDisposition: "lock_and_keep" | "wipe_local_copy" = "lock_and_kee
 let vaultSignOutConfirmWipe = false;
 let vaultDeletePhraseDraft = "";
 let vaultDeleteConfirmChecked = false;
+let emailForwardingState: EmailForwardingUiState | null = null;
+let emailForwardingLoading = false;
+let emailForwardingFeedback: { tone: "ok" | "error"; message: string } | null = null;
+let emailResendAcceptedDraft = false;
+let emailExcludedSendersDraft = "";
+let aiPermissionsState: AiPermissionsUiState | null = null;
+let aiPermissionsLoading = false;
+let aiPermissionsFeedback: { tone: "ok" | "error"; message: string } | null = null;
+let newLocalAppClientIdDraft = "";
+let newLocalAppNameDraft = "";
+const newLocalAppCapsDraft = new Set<DesktopAppCapability>(["read_memories"]);
 
 function reportAsyncUiError(err: unknown): void {
   uiTransientError = err instanceof Error ? err.message : String(err);
@@ -216,6 +231,12 @@ function isSameNavView(a: DesktopNavView, b: DesktopNavView): boolean {
   if (a.kind === "vault" && b.kind === "vault") {
     return true;
   }
+  if (a.kind === "email-forwarding" && b.kind === "email-forwarding") {
+    return true;
+  }
+  if (a.kind === "settings" && b.kind === "settings") {
+    return true;
+  }
   if (a.kind === "add-destination" && b.kind === "add-destination") {
     return true;
   }
@@ -233,11 +254,84 @@ function navigateTo(view: DesktopNavView): void {
     void openAddDestinationView();
     return;
   }
+  if (view.kind === "email-forwarding") {
+    void openEmailForwardingView();
+    return;
+  }
+  if (view.kind === "settings") {
+    void openSettingsView();
+    return;
+  }
   activeView = view;
   pendingConfirm = null;
   uiTransientError = null;
   if (currentState) {
     render(currentState);
+  }
+}
+
+async function openEmailForwardingView(): Promise<void> {
+  activeView = { kind: "email-forwarding" };
+  pendingConfirm = null;
+  uiTransientError = null;
+  emailForwardingFeedback = null;
+  emailForwardingLoading = true;
+  if (currentState) {
+    render(currentState);
+  }
+  try {
+    const api = bridge.emailForwarding;
+    if (api) {
+      const res = await api.getState();
+      if (res.data) {
+        emailForwardingState = res.data;
+        emailExcludedSendersDraft = res.data.excludedSenders.join(", ");
+      }
+      if (!res.ok && res.errorMessage) {
+        emailForwardingFeedback = { tone: "error", message: res.errorMessage };
+      }
+    }
+  } catch (err) {
+    emailForwardingFeedback = {
+      tone: "error",
+      message: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    emailForwardingLoading = false;
+    if (currentState) {
+      render(currentState);
+    }
+  }
+}
+
+async function openSettingsView(): Promise<void> {
+  activeView = { kind: "settings" };
+  pendingConfirm = null;
+  uiTransientError = null;
+  aiPermissionsFeedback = null;
+  aiPermissionsLoading = true;
+  if (currentState) {
+    render(currentState);
+  }
+  try {
+    const api = bridge.aiPermissions;
+    if (api) {
+      const res = await api.getState();
+      aiPermissionsState = res.data;
+      if (!res.ok && res.errorMessage) {
+        aiPermissionsFeedback = { tone: "error", message: res.errorMessage };
+      }
+    }
+  } catch (err) {
+    aiPermissionsFeedback = {
+      tone: "error",
+      message: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    aiPermissionsLoading = false;
+    if (currentState) {
+      render(currentState);
+    }
   }
 }
 
@@ -520,6 +614,38 @@ function renderSidebar(state: AppUiState): void {
   };
 
   appendConnectorGroup("Incoming", "incoming", state.incoming);
+
+  const emailNavBtn = document.createElement("button");
+  emailNavBtn.type = "button";
+  emailNavBtn.className = "nav-item";
+  emailNavBtn.dataset["focusKey"] = "nav:email-forwarding";
+  if (isSameNavView(activeView, { kind: "email-forwarding" })) {
+    emailNavBtn.classList.add("active");
+  }
+  const emailLeft = document.createElement("span");
+  emailLeft.className = "nav-dot-wrap";
+  const emailDot = document.createElement("span");
+  emailDot.className = "dot";
+  const emailDotStatus = emailForwardingState?.enabled
+    ? emailForwardingState.paused
+      ? "paused"
+      : "connected"
+    : "disconnected";
+  emailDot.setAttribute("data-status", emailDotStatus);
+  const emailLabel = document.createElement("span");
+  emailLabel.className = "nav-label-text";
+  emailLabel.textContent = "Email Forwarding";
+  emailLeft.append(emailDot, emailLabel);
+  emailNavBtn.appendChild(emailLeft);
+  if (state.brainStatus?.emailQuota) {
+    const qPill = document.createElement("span");
+    qPill.className = "count-pill";
+    qPill.textContent = `${state.brainStatus.emailQuota.used}/${state.brainStatus.emailQuota.limit}`;
+    emailNavBtn.appendChild(qPill);
+  }
+  emailNavBtn.addEventListener("click", () => navigateTo({ kind: "email-forwarding" }));
+  fragment.appendChild(emailNavBtn);
+
   appendConnectorGroup("Outgoing", "outgoing", state.outgoing, true);
 
   const addDestBtn = document.createElement("button");
@@ -550,6 +676,17 @@ function renderSidebar(state: AppUiState): void {
   vaultBtn.textContent = "Vault & Account";
   vaultBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
   fragment.appendChild(vaultBtn);
+
+  const settingsBtn = document.createElement("button");
+  settingsBtn.type = "button";
+  settingsBtn.className = "nav-item";
+  settingsBtn.dataset["focusKey"] = "nav:settings";
+  if (isSameNavView(activeView, { kind: "settings" })) {
+    settingsBtn.classList.add("active");
+  }
+  settingsBtn.textContent = "AI Permissions";
+  settingsBtn.addEventListener("click", () => navigateTo({ kind: "settings" }));
+  fragment.appendChild(settingsBtn);
 
   const diagBtn = document.createElement("button");
   diagBtn.type = "button";
@@ -2685,6 +2822,690 @@ function renderAddDestinationView(_state: AppUiState): DocumentFragment {
   return frag;
 }
 
+const CAPABILITY_LABELS: Record<DesktopAppCapability, { title: string; detail: string }> = {
+  read_memories: {
+    title: "Read Memories",
+    detail: "Search derived facts, preferences, routines, and episodes.",
+  },
+  read_original_evidence: {
+    title: "Read Original Evidence",
+    detail: "Access untrusted-framed original message excerpts and AI captures.",
+  },
+  contribute_memory: {
+    title: "Contribute Memory",
+    detail: "Submit notes/excerpts to the Vault as ai_capture evidence.",
+  },
+  read_organizer: {
+    title: "Read Organizer",
+    detail: "Read calendar events, tasks, reminders, and proposals.",
+  },
+  manage_organizer: {
+    title: "Manage Organizer",
+    detail: "Create or update tasks, reminders, and calendar actions.",
+  },
+  access_shared_spaces: {
+    title: "Access Shared Spaces",
+    detail: "Read shared household or family Space memory & plans.",
+  },
+};
+
+function renderEmailForwardingView(state: AppUiState): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  const emailApi = bridge.emailForwarding;
+
+  const header = document.createElement("div");
+  header.className = "page-header";
+  const left = document.createElement("div");
+  const h1 = document.createElement("h1");
+  h1.textContent = "Email Forwarding";
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent =
+    "Forward important emails via your private @in.mnevie.com forwarding address with zero plaintext storage in Cloud Postgres.";
+  left.append(h1, sub);
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "btn";
+  refreshBtn.textContent = emailForwardingLoading ? "Refreshing…" : "Refresh";
+  refreshBtn.disabled = emailForwardingLoading;
+  refreshBtn.dataset["focusKey"] = "email:refresh";
+  refreshBtn.addEventListener("click", () => {
+    void openEmailForwardingView();
+  });
+  header.append(left, refreshBtn);
+  frag.appendChild(header);
+
+  if (emailForwardingFeedback) {
+    const fb = document.createElement("div");
+    fb.className = `banner ${emailForwardingFeedback.tone === "ok" ? "ok" : "error"}`;
+    fb.textContent = emailForwardingFeedback.message;
+    frag.appendChild(fb);
+  }
+
+  const disclosureBanner = document.createElement("div");
+  disclosureBanner.className = "banner info";
+  const dTitle = document.createElement("div");
+  dTitle.className = "banner-title";
+  dTitle.textContent = "Resend Retention & Processing Disclosure";
+  const dBody = document.createElement("div");
+  dBody.className = "banner-body";
+  dBody.textContent =
+    "Inbound forwarded emails are processed by Resend (up to 48-hour transient webhook delivery retention; 30-day operational metadata & quarantine review logs). Raw email bodies are sealed immediately to your Brain public key and never persisted in plaintext in Cloud Postgres.";
+  disclosureBanner.append(dTitle, dBody);
+  frag.appendChild(disclosureBanner);
+
+  const ef = emailForwardingState;
+  const fallbackQuota = state.brainStatus?.emailQuota;
+  const quotaUsed = ef?.quotaMeter.used ?? fallbackQuota?.used ?? 0;
+  const quotaLimit = ef?.quotaMeter.limit ?? fallbackQuota?.limit ?? 150;
+  const quotaExceeded = ef?.quotaMeter.exceeded ?? (quotaUsed >= quotaLimit);
+  const quotaWarning = ef?.quotaMeter.warning ?? (quotaUsed >= Math.ceil(quotaLimit * 0.8));
+
+  if (!ef || !ef.forwardingAddress) {
+    const setupCard = document.createElement("div");
+    setupCard.className = "card";
+    const h2 = document.createElement("h2");
+    h2.textContent = "Activate Private Forwarding Address";
+    setupCard.appendChild(h2);
+
+    if (ef && !ef.signedIn) {
+      const signInMsg = document.createElement("div");
+      signInMsg.className = "sub";
+      signInMsg.textContent =
+        "Sign in to your Mnevie Cloud account (Outgoing → Mnevie Cloud) to provision and manage your forwarding address.";
+      setupCard.appendChild(signInMsg);
+    } else {
+      const checkRow = document.createElement("div");
+      checkRow.className = "ui-form-field inline";
+      checkRow.style.margin = "10px 0";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.id = "email-resend-retention-checkbox";
+      chk.checked = emailResendAcceptedDraft;
+      chk.dataset["focusKey"] = "email:retention-accept";
+      chk.addEventListener("change", () => {
+        emailResendAcceptedDraft = chk.checked;
+        if (currentState) render(currentState);
+      });
+      const lbl = document.createElement("label");
+      lbl.htmlFor = "email-resend-retention-checkbox";
+      lbl.className = "ui-form-label";
+      lbl.textContent =
+        "I understand and accept the Resend 48-hour transient delivery and 30-day operational retention disclosure.";
+      checkRow.append(chk, lbl);
+      setupCard.appendChild(checkRow);
+
+      const enableBtn = document.createElement("button");
+      enableBtn.type = "button";
+      enableBtn.className = "btn primary";
+      enableBtn.textContent = "Enable Email Forwarding";
+      enableBtn.disabled = !emailResendAcceptedDraft || !emailApi;
+      enableBtn.dataset["focusKey"] = "email:enable-btn";
+      enableBtn.addEventListener("click", () => {
+        if (!emailApi) return;
+        void emailApi
+          .enable({ resendRetentionAccepted: emailResendAcceptedDraft })
+          .then((res) => {
+            if (res.ok && res.data) {
+              emailForwardingState = res.data;
+              emailExcludedSendersDraft = res.data.excludedSenders.join(", ");
+              emailForwardingFeedback = {
+                tone: "ok",
+                message: "Email forwarding activated.",
+              };
+            } else {
+              emailForwardingFeedback = {
+                tone: "error",
+                message: res.errorMessage ?? "Failed to enable email forwarding.",
+              };
+            }
+            if (currentState) render(currentState);
+          })
+          .catch(reportAsyncUiError);
+      });
+      setupCard.appendChild(enableBtn);
+    }
+    frag.appendChild(setupCard);
+    return frag;
+  }
+
+  // Active / provisioned forwarding address card
+  const addrCard = document.createElement("div");
+  addrCard.className = "card";
+  const addrHead = document.createElement("div");
+  addrHead.className = "card-header";
+  const addrTitle = document.createElement("h2");
+  addrTitle.textContent = "Forwarding Address";
+  const statusLabel =
+    ef.forwardingAddress.status === "active"
+      ? "Active"
+      : ef.forwardingAddress.status === "paused"
+        ? "Paused"
+        : "Disabled";
+  addrHead.append(
+    addrTitle,
+    createBadge(
+      ef.forwardingAddress.status === "active"
+        ? "connected"
+        : ef.forwardingAddress.status === "paused"
+          ? "paused"
+          : "disconnected",
+      statusLabel,
+    ),
+  );
+  addrCard.appendChild(addrHead);
+
+  const codeBlock = document.createElement("div");
+  codeBlock.className = "code-block";
+  const codeLabel = document.createElement("div");
+  codeLabel.className = "sub";
+  codeLabel.textContent = "Send or auto-forward emails to:";
+  const codeValue = document.createElement("div");
+  codeValue.className = "code-value";
+  codeValue.textContent = ef.forwardingAddress.forwardingAddress;
+  codeBlock.append(codeLabel, codeValue);
+  addrCard.appendChild(codeBlock);
+
+  if (ef.verifiedAccountEmail) {
+    const verifiedNote = document.createElement("div");
+    verifiedNote.className = "sub";
+    verifiedNote.style.marginBottom = "10px";
+    verifiedNote.textContent = `Verified sender account: ${ef.verifiedAccountEmail}`;
+    addrCard.appendChild(verifiedNote);
+  }
+
+  const addrActions = document.createElement("div");
+  addrActions.className = "row";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "btn primary";
+  copyBtn.textContent = "Copy Address";
+  copyBtn.dataset["focusKey"] = "email:copy";
+  copyBtn.addEventListener("click", () => {
+    const addr = ef.forwardingAddress?.forwardingAddress ?? "";
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      void navigator.clipboard.writeText(addr).then(() => {
+        emailForwardingFeedback = { tone: "ok", message: "Forwarding address copied." };
+        if (currentState) render(currentState);
+      });
+    } else {
+      emailForwardingFeedback = { tone: "ok", message: `Address: ${addr}` };
+      if (currentState) render(currentState);
+    }
+  });
+  addrActions.appendChild(copyBtn);
+
+  const pauseResumeBtn = document.createElement("button");
+  pauseResumeBtn.type = "button";
+  pauseResumeBtn.className = "btn";
+  const isPausedOrDisabled = ef.forwardingAddress.status !== "active";
+  pauseResumeBtn.textContent = isPausedOrDisabled ? "Resume Forwarding" : "Pause Forwarding";
+  pauseResumeBtn.dataset["focusKey"] = "email:pause-resume";
+  pauseResumeBtn.addEventListener("click", () => {
+    if (!emailApi) return;
+    const nextStatus = isPausedOrDisabled ? "active" : "paused";
+    void emailApi
+      .update({ status: nextStatus })
+      .then((res) => {
+        if (res.ok && res.data) {
+          emailForwardingState = res.data;
+          emailForwardingFeedback = {
+            tone: "ok",
+            message: nextStatus === "paused" ? "Email forwarding paused." : "Email forwarding resumed.",
+          };
+        } else {
+          emailForwardingFeedback = {
+            tone: "error",
+            message: res.errorMessage ?? "Failed to update status.",
+          };
+        }
+        if (currentState) render(currentState);
+      })
+      .catch(reportAsyncUiError);
+  });
+  addrActions.appendChild(pauseResumeBtn);
+
+  const rotateBtn = document.createElement("button");
+  rotateBtn.type = "button";
+  rotateBtn.className = "btn";
+  rotateBtn.textContent = "Rotate Address";
+  rotateBtn.dataset["focusKey"] = "email:rotate";
+  rotateBtn.addEventListener("click", () => {
+    if (!emailApi) return;
+    void emailApi
+      .rotate()
+      .then((res) => {
+        if (res.ok && res.data) {
+          emailForwardingState = res.data;
+          emailForwardingFeedback = {
+            tone: "ok",
+            message: "Forwarding address rotated. Update your mail client forwarding filter.",
+          };
+        } else {
+          emailForwardingFeedback = {
+            tone: "error",
+            message: res.errorMessage ?? "Failed to rotate address.",
+          };
+        }
+        if (currentState) render(currentState);
+      })
+      .catch(reportAsyncUiError);
+  });
+  addrActions.appendChild(rotateBtn);
+
+  addrCard.appendChild(addrActions);
+  frag.appendChild(addrCard);
+
+  // Daily Quota Meter card
+  const quotaCard = document.createElement("div");
+  quotaCard.className = "card";
+  const qHead = document.createElement("div");
+  qHead.className = "card-header";
+  const qTitle = document.createElement("h2");
+  qTitle.textContent = "Daily Email Quota";
+  const qBadge = createBadge(
+    quotaExceeded ? "error" : quotaWarning ? "warn" : "ok",
+    quotaExceeded
+      ? `Cap Reached (${quotaUsed} / ${quotaLimit})`
+      : quotaWarning
+        ? `High Usage (${quotaUsed} / ${quotaLimit})`
+        : `${quotaUsed} / ${quotaLimit} today`,
+  );
+  qHead.append(qTitle, qBadge);
+  quotaCard.appendChild(qHead);
+
+  const barTrack = document.createElement("div");
+  barTrack.className = "quota-bar-track";
+  const barFill = document.createElement("div");
+  barFill.className = `quota-bar-fill${quotaExceeded ? " exceeded" : quotaWarning ? " warn" : ""}`;
+  const pct = Math.min(100, Math.round((quotaUsed / Math.max(1, quotaLimit)) * 100));
+  barFill.style.width = `${pct}%`;
+  barTrack.appendChild(barFill);
+  quotaCard.appendChild(barTrack);
+
+  if (quotaExceeded) {
+    const capBanner = document.createElement("div");
+    capBanner.className = "banner error";
+    capBanner.textContent = `Daily cap of ${quotaLimit}/day reached. Additional forwarded emails are deferred until the next UTC day.`;
+    quotaCard.appendChild(capBanner);
+  } else if (quotaWarning) {
+    const warnBanner = document.createElement("div");
+    warnBanner.className = "banner warn";
+    warnBanner.textContent = `Approaching daily cap (${quotaUsed} of ${quotaLimit} used — >= 80%).`;
+    quotaCard.appendChild(warnBanner);
+  }
+
+  const qMeta = document.createElement("div");
+  qMeta.className = "sub";
+  qMeta.textContent = `Remaining today: ${Math.max(0, quotaLimit - quotaUsed)} · Quarantined items: ${ef.quarantineCount}`;
+  quotaCard.appendChild(qMeta);
+  frag.appendChild(quotaCard);
+
+  // Excluded senders & Quarantine summary card
+  const filterCard = document.createElement("div");
+  filterCard.className = "card";
+  const fTitle = document.createElement("h2");
+  fTitle.textContent = "Excluded Senders & Quarantine";
+  filterCard.appendChild(fTitle);
+
+  const exclInput = document.createElement("input");
+  exclInput.type = "text";
+  exclInput.style.width = "100%";
+  exclInput.placeholder = "newsletter@example.com, @promo.example.org";
+  exclInput.value = emailExcludedSendersDraft;
+  exclInput.dataset["focusKey"] = "email:excluded-senders";
+  exclInput.addEventListener("input", () => {
+    emailExcludedSendersDraft = exclInput.value;
+  });
+
+  const saveExclBtn = document.createElement("button");
+  saveExclBtn.type = "button";
+  saveExclBtn.className = "btn";
+  saveExclBtn.style.marginTop = "8px";
+  saveExclBtn.textContent = "Save Excluded Senders";
+  saveExclBtn.dataset["focusKey"] = "email:save-excluded";
+  saveExclBtn.addEventListener("click", () => {
+    if (!emailApi) return;
+    const entries = emailExcludedSendersDraft
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    void emailApi
+      .update({ excludedSenders: entries })
+      .then((res) => {
+        if (res.ok && res.data) {
+          emailForwardingState = res.data;
+          emailExcludedSendersDraft = res.data.excludedSenders.join(", ");
+          emailForwardingFeedback = { tone: "ok", message: "Excluded senders saved." };
+        } else {
+          emailForwardingFeedback = {
+            tone: "error",
+            message: res.errorMessage ?? "Failed to save excluded senders.",
+          };
+        }
+        if (currentState) render(currentState);
+      })
+      .catch(reportAsyncUiError);
+  });
+
+  filterCard.append(exclInput, saveExclBtn);
+  frag.appendChild(filterCard);
+
+  return frag;
+}
+
+function renderSettingsView(_state: AppUiState): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  const permsApi = bridge.aiPermissions;
+
+  const header = document.createElement("div");
+  header.className = "page-header";
+  const left = document.createElement("div");
+  const h1 = document.createElement("h1");
+  h1.textContent = "AI Permissions";
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent =
+    "Control what local AI apps can access offline in your Vault, and review or revoke Cloud MCP app authorizations.";
+  left.append(h1, sub);
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "btn";
+  refreshBtn.textContent = aiPermissionsLoading ? "Refreshing…" : "Refresh";
+  refreshBtn.disabled = aiPermissionsLoading;
+  refreshBtn.dataset["focusKey"] = "settings:refresh";
+  refreshBtn.addEventListener("click", () => {
+    void openSettingsView();
+  });
+  header.append(left, refreshBtn);
+  frag.appendChild(header);
+
+  if (aiPermissionsFeedback) {
+    const fb = document.createElement("div");
+    fb.className = `banner ${aiPermissionsFeedback.tone === "ok" ? "ok" : "error"}`;
+    fb.textContent = aiPermissionsFeedback.message;
+    frag.appendChild(fb);
+  }
+
+  const ap = aiPermissionsState;
+
+  // Section 1: Local AI Apps (Always editable offline, no Cloud account required)
+  const localCard = document.createElement("div");
+  localCard.className = "card";
+  const lHead = document.createElement("div");
+  lHead.className = "card-header";
+  const lTitle = document.createElement("h2");
+  lTitle.textContent = "Local AI Apps (Offline-Capable)";
+  lHead.append(lTitle, createBadge("ok", "Works Offline"));
+  localCard.appendChild(lHead);
+
+  const localSub = document.createElement("div");
+  localSub.className = "sub";
+  localSub.style.marginBottom = "10px";
+  localSub.textContent =
+    "Changes persist locally in encrypted storage and take effect on the very next request—even offline without a Cloud account.";
+  localCard.appendChild(localSub);
+
+  // Add/register local AI app form
+  const addForm = document.createElement("div");
+  addForm.className = "ui-form";
+  const inputRow = document.createElement("div");
+  inputRow.className = "row";
+
+  const cidInput = document.createElement("input");
+  cidInput.type = "text";
+  cidInput.placeholder = "Client ID (e.g. claude-desktop)";
+  cidInput.value = newLocalAppClientIdDraft;
+  cidInput.dataset["focusKey"] = "settings:new-client-id";
+  cidInput.addEventListener("input", () => {
+    newLocalAppClientIdDraft = cidInput.value;
+  });
+
+  const nameInput = document.createElement("input");
+  nameInput.type = "text";
+  nameInput.placeholder = "App Name (e.g. Claude Desktop)";
+  nameInput.value = newLocalAppNameDraft;
+  nameInput.dataset["focusKey"] = "settings:new-app-name";
+  nameInput.addEventListener("input", () => {
+    newLocalAppNameDraft = nameInput.value;
+  });
+
+  inputRow.append(cidInput, nameInput);
+  addForm.appendChild(inputRow);
+
+  const newCapsGrid = document.createElement("div");
+  newCapsGrid.className = "cap-grid";
+  for (const cap of DESKTOP_APP_CAPABILITIES) {
+    const lbl = document.createElement("label");
+    lbl.className = "cap-toggle";
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = newLocalAppCapsDraft.has(cap);
+    chk.dataset["focusKey"] = `settings:new-cap:${cap}`;
+    chk.addEventListener("change", () => {
+      if (chk.checked) newLocalAppCapsDraft.add(cap);
+      else newLocalAppCapsDraft.delete(cap);
+    });
+    const span = document.createElement("span");
+    span.textContent = CAPABILITY_LABELS[cap].title;
+    lbl.append(chk, span);
+    newCapsGrid.appendChild(lbl);
+  }
+  addForm.appendChild(newCapsGrid);
+
+  const grantBtn = document.createElement("button");
+  grantBtn.type = "button";
+  grantBtn.className = "btn primary";
+  grantBtn.textContent = "Grant Local AI App";
+  grantBtn.disabled = !permsApi;
+  grantBtn.dataset["focusKey"] = "settings:grant-local";
+  grantBtn.addEventListener("click", () => {
+    if (!permsApi) return;
+    if (!newLocalAppClientIdDraft.trim() || !newLocalAppNameDraft.trim()) {
+      aiPermissionsFeedback = {
+        tone: "error",
+        message: "Both Client ID and App Name are required.",
+      };
+      if (currentState) render(currentState);
+      return;
+    }
+    void permsApi
+      .grantLocalApp({
+        clientId: newLocalAppClientIdDraft.trim(),
+        appName: newLocalAppNameDraft.trim(),
+        capabilities: Array.from(newLocalAppCapsDraft),
+      })
+      .then((res) => {
+        aiPermissionsState = res.data;
+        newLocalAppClientIdDraft = "";
+        newLocalAppNameDraft = "";
+        aiPermissionsFeedback = { tone: "ok", message: "Local AI app permissions saved." };
+        if (currentState) render(currentState);
+      })
+      .catch(reportAsyncUiError);
+  });
+  addForm.appendChild(grantBtn);
+  localCard.appendChild(addForm);
+
+  // List existing local AI apps
+  const localApps = ap?.localApps ?? [];
+  if (localApps.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "sub";
+    empty.style.marginTop = "12px";
+    empty.textContent = "No local AI apps registered yet.";
+    localCard.appendChild(empty);
+  } else {
+    for (const appGrant of localApps) {
+      const appBox = document.createElement("div");
+      appBox.className = "step-item";
+      appBox.style.marginTop = "10px";
+
+      const head = document.createElement("div");
+      head.className = "step-head";
+      const titleWrap = document.createElement("div");
+      const title = document.createElement("span");
+      title.className = "step-title";
+      title.textContent = `${appGrant.appName} `;
+      const idSub = document.createElement("span");
+      idSub.className = "sub";
+      idSub.textContent = `(${appGrant.clientId})`;
+      titleWrap.append(title, idSub);
+
+      const rightControls = document.createElement("div");
+      rightControls.className = "row";
+      const statusBadge = createBadge(
+        appGrant.revokedAt ? "error" : "ok",
+        appGrant.revokedAt ? "Revoked" : "Active",
+      );
+      rightControls.appendChild(statusBadge);
+
+      if (!appGrant.revokedAt) {
+        const revokeBtn = document.createElement("button");
+        revokeBtn.type = "button";
+        revokeBtn.className = "btn danger";
+        revokeBtn.textContent = "Revoke Immediately";
+        revokeBtn.dataset["focusKey"] = `settings:revoke-local:${appGrant.clientId}`;
+        revokeBtn.addEventListener("click", () => {
+          if (!permsApi) return;
+          void permsApi
+            .revokeLocalApp(appGrant.clientId)
+            .then((res) => {
+              aiPermissionsState = res.data;
+              aiPermissionsFeedback = {
+                tone: "ok",
+                message: `Revoked ${appGrant.appName} immediately offline.`,
+              };
+              if (currentState) render(currentState);
+            })
+            .catch(reportAsyncUiError);
+        });
+        rightControls.appendChild(revokeBtn);
+      }
+
+      head.append(titleWrap, rightControls);
+      appBox.appendChild(head);
+
+      const capsGrid = document.createElement("div");
+      capsGrid.className = "cap-grid";
+      for (const cap of DESKTOP_APP_CAPABILITIES) {
+        const lbl = document.createElement("label");
+        lbl.className = "cap-toggle";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = !appGrant.revokedAt && appGrant.capabilities.includes(cap);
+        chk.dataset["focusKey"] = `settings:cap:${appGrant.clientId}:${cap}`;
+        chk.addEventListener("change", () => {
+          if (!permsApi) return;
+          void permsApi
+            .toggleLocalCapability({
+              clientId: appGrant.clientId,
+              appName: appGrant.appName,
+              capability: cap,
+              enabled: chk.checked,
+            })
+            .then((res) => {
+              aiPermissionsState = res.data;
+              if (currentState) render(currentState);
+            })
+            .catch(reportAsyncUiError);
+        });
+        const span = document.createElement("span");
+        span.textContent = CAPABILITY_LABELS[cap].title;
+        lbl.append(chk, span);
+        capsGrid.appendChild(lbl);
+      }
+      appBox.appendChild(capsGrid);
+      localCard.appendChild(appBox);
+    }
+  }
+  frag.appendChild(localCard);
+
+  // Section 2: Cloud AI Apps
+  const cloudCard = document.createElement("div");
+  cloudCard.className = "card";
+  const cHead = document.createElement("div");
+  cHead.className = "card-header";
+  const cTitle = document.createElement("h2");
+  cTitle.textContent = "Cloud AI Apps (Mnevie MCP)";
+  const isCloudOffline = !ap || ap.cloudOffline || !ap.signedIn;
+  cHead.append(
+    cTitle,
+    createBadge(
+      isCloudOffline ? "warn" : "connected",
+      isCloudOffline ? "Offline — local apps remain editable" : "Online",
+    ),
+  );
+  cloudCard.appendChild(cHead);
+
+  if (isCloudOffline) {
+    const offBanner = document.createElement("div");
+    offBanner.className = "banner warn";
+    offBanner.textContent =
+      "Offline or not signed in to Mnevie Cloud. Cached Cloud AI app authorizations are read-only until reconnected; local AI apps above remain editable and revocable.";
+    cloudCard.appendChild(offBanner);
+  }
+
+  const cloudApps = ap?.cloudApps ?? [];
+  if (cloudApps.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "sub";
+    empty.textContent = "No authorized Cloud AI apps found.";
+    cloudCard.appendChild(empty);
+  } else {
+    for (const client of cloudApps) {
+      const box = document.createElement("div");
+      box.className = "step-item";
+      box.style.marginTop = "8px";
+      const head = document.createElement("div");
+      head.className = "step-head";
+
+      const info = document.createElement("div");
+      const nameEl = document.createElement("div");
+      nameEl.className = "step-title";
+      nameEl.textContent = `${client.name ?? client.id} (${client.id})`;
+      const scopesRow = document.createElement("div");
+      scopesRow.className = "scope-pill-row";
+      for (const scope of client.scopes) {
+        const pill = document.createElement("span");
+        pill.className = "scope-pill";
+        pill.textContent = scope;
+        scopesRow.appendChild(pill);
+      }
+      info.append(nameEl, scopesRow);
+
+      const revokeBtn = document.createElement("button");
+      revokeBtn.type = "button";
+      revokeBtn.className = "btn danger";
+      revokeBtn.textContent = "Revoke";
+      revokeBtn.disabled = isCloudOffline || !permsApi;
+      revokeBtn.dataset["focusKey"] = `settings:revoke-cloud:${client.id}`;
+      revokeBtn.addEventListener("click", () => {
+        if (!permsApi) return;
+        void permsApi
+          .revokeCloudApp(client.id)
+          .then((res) => {
+            aiPermissionsState = res.data;
+            aiPermissionsFeedback = res.ok
+              ? { tone: "ok", message: `Revoked Cloud AI app ${client.name ?? client.id}.` }
+              : { tone: "error", message: res.errorMessage ?? "Failed to revoke Cloud AI app." };
+            if (currentState) render(currentState);
+          })
+          .catch(reportAsyncUiError);
+      });
+
+      head.append(info, revokeBtn);
+      box.appendChild(head);
+      cloudCard.appendChild(box);
+    }
+  }
+
+  frag.appendChild(cloudCard);
+  return frag;
+}
+
 function renderVaultView(state: AppUiState): DocumentFragment {
   const frag = document.createDocumentFragment();
 
@@ -3338,8 +4159,14 @@ function render(state: AppUiState): void {
       case "add-destination":
         fragment = renderAddDestinationView(state);
         break;
+      case "email-forwarding":
+        fragment = renderEmailForwardingView(state);
+        break;
       case "vault":
         fragment = renderVaultView(state);
+        break;
+      case "settings":
+        fragment = renderSettingsView(state);
         break;
       case "diagnostics":
         fragment = renderDiagnosticsView(state);

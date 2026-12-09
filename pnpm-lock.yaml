@@ -5,6 +5,8 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
+  '@mnevie/brain-context': file:vendor/mnevie-brain-context-0.1.0.tgz
+  '@mnevie/brain-intake': file:vendor/mnevie-brain-intake-0.1.0.tgz
   '@mnevie/brain-ports': file:vendor/mnevie-brain-ports-0.1.0.tgz
   '@mnevie/brain-storage-sqlite': file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz
   '@mnevie/connector-kit': file:vendor/mnevie-connector-kit-0.1.0.tgz
@@ -45,6 +47,12 @@ importers:
 
   apps/desktop:
     dependencies:
+      '@mnevie/brain-context':
+        specifier: file:../../vendor/mnevie-brain-context-0.1.0.tgz
+        version: file:vendor/mnevie-brain-context-0.1.0.tgz
+      '@mnevie/brain-intake':
+        specifier: file:../../vendor/mnevie-brain-intake-0.1.0.tgz
+        version: file:vendor/mnevie-brain-intake-0.1.0.tgz
       '@mnevie/brain-ports':
         specifier: file:../../vendor/mnevie-brain-ports-0.1.0.tgz
         version: file:vendor/mnevie-brain-ports-0.1.0.tgz
@@ -671,6 +679,14 @@ packages:
   '@malept/flatpak-bundler@0.4.0':
     resolution: {integrity: sha512-9QOtNffcOF/c1seMCDnjckb3R9WHcG34tky+FHpNKKCW0wc/scYLwMtO+ptyGUfMW0/b/n4qRiALlaFHc9Oj7Q==}
     engines: {node: '>= 10.0.0'}
+
+  '@mnevie/brain-context@file:vendor/mnevie-brain-context-0.1.0.tgz':
+    resolution: {integrity: sha512-/DKQFCWfX1ZYbT5FRPgqm+zzm8GVPcNYsaQzI6maqkizrp90QGIhNcirL0jWDUZ3rvPhnkjH4J6NsbaQU7bbuA==, tarball: file:vendor/mnevie-brain-context-0.1.0.tgz}
+    version: 0.1.0
+
+  '@mnevie/brain-intake@file:vendor/mnevie-brain-intake-0.1.0.tgz':
+    resolution: {integrity: sha512-rA/ZulqfS2J3stJytB0rXx7+F/G7qivB8FP64W5RVePU3daHVtOwJ3jwRe7wHFXjnOIY2cNFS4xPrEf8cP6QOg==, tarball: file:vendor/mnevie-brain-intake-0.1.0.tgz}
+    version: 0.1.0
 
   '@mnevie/brain-ports@file:vendor/mnevie-brain-ports-0.1.0.tgz':
     resolution: {integrity: sha512-yR1Qy8d9TEltRS0PcUT7/izggUVFY6n4AKLoCPCzrfFwyDCY+VXsVrAzFWUYw9EuzWiOy382b/u/W0Hs7B37UQ==, tarball: file:vendor/mnevie-brain-ports-0.1.0.tgz}
@@ -2996,6 +3012,18 @@ snapshots:
       tmp-promise: 3.0.3
     transitivePeerDependencies:
       - supports-color
+
+  '@mnevie/brain-context@file:vendor/mnevie-brain-context-0.1.0.tgz':
+    dependencies:
+      '@mnevie/brain-ports': file:vendor/mnevie-brain-ports-0.1.0.tgz
+      '@mnevie/ingestion-protocol': file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
+      zod: 3.25.76
+
+  '@mnevie/brain-intake@file:vendor/mnevie-brain-intake-0.1.0.tgz':
+    dependencies:
+      '@mnevie/brain-ports': file:vendor/mnevie-brain-ports-0.1.0.tgz
+      '@mnevie/ingestion-protocol': file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
+      zod: 3.25.76
 
   '@mnevie/brain-ports@file:vendor/mnevie-brain-ports-0.1.0.tgz':
     dependencies:

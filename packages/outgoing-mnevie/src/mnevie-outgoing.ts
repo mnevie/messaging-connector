@@ -1818,6 +1818,29 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
     };
   }
 
+  async getCloudAuthContext(): Promise<{ authBaseUrl: string; accessToken: string } | null> {
+    if (
+      this.stopped ||
+      this.sharedWiped ||
+      this.takeoverDisplaced ||
+      this.authState !== "authenticated"
+    ) {
+      return null;
+    }
+    try {
+      const accessToken = await this.sharedTokenProvider.getAccessToken();
+      if (!accessToken.trim()) {
+        return null;
+      }
+      return {
+        authBaseUrl: this.authBaseUrl,
+        accessToken,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   private emitStateChanged(): void {
     if (this.stopped || this.stateListeners.size === 0) return;
     const snapshot = this.getSnapshot();

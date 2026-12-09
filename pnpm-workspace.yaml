@@ -19,6 +19,8 @@ allowBuilds:
 patchedDependencies:
   "@whiskeysockets/baileys@7.0.0-rc14": patches/@whiskeysockets__baileys@7.0.0-rc14.patch
 overrides:
+  "@mnevie/brain-context": "file:vendor/mnevie-brain-context-0.1.0.tgz"
+  "@mnevie/brain-intake": "file:vendor/mnevie-brain-intake-0.1.0.tgz"
   "@mnevie/brain-ports": "file:vendor/mnevie-brain-ports-0.1.0.tgz"
   "@mnevie/brain-storage-sqlite": "file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz"
   "@mnevie/connector-kit": "file:vendor/mnevie-connector-kit-0.1.0.tgz"
