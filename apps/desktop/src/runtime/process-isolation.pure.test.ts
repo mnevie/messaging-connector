@@ -438,4 +438,70 @@ describe("Split Brain & Connector process isolation (pure-TS)", () => {
       await runtime.stop();
     }
   });
+
+  it("disposes failed worker hosts without leaking when spawnConnector or bridgeChannel fails", async () => {
+    const userDataDir = makeTempDir();
+    const slowConfig: ConnectorAppConfig = {
+      incoming: [],
+      outgoing: [{ id: "local-brain", package: "@mnevie/outgoing-local-brain", enabled: true, config: {} }],
+      routes: [],
+    };
+    const channels: Array<ReturnType<typeof createNodeMessageChannelPair>> = [];
+
+    let brainKilled = false;
+    let connectorKilled = false;
+
+    const createTrackedBrainTransport = () => {
+      const pair = createInMemoryWorkerTransportPair();
+      const ctrl = createBrainWorkerController(pair.workerPort);
+      const origKill = pair.hostTransport.kill.bind(pair.hostTransport);
+      pair.hostTransport.kill = () => {
+        brainKilled = true;
+        ctrl.dispose();
+        return origKill();
+      };
+      return pair.hostTransport;
+    };
+
+    const createTrackedSlowConnectorTransport = (initDelayMs: number) => {
+      const pair = createInMemoryWorkerTransportPair();
+      const ctrl = createConnectorWorkerController(pair.workerPort, {
+        hostServiceStarter: async (opts) => {
+          await new Promise((resolve) => setTimeout(resolve, initDelayMs));
+          return await startDesktopHostService(opts);
+        },
+      });
+      const origKill = pair.hostTransport.kill.bind(pair.hostTransport);
+      pair.hostTransport.kill = () => {
+        connectorKilled = true;
+        ctrl.dispose();
+        return origKill();
+      };
+      return pair.hostTransport;
+    };
+
+    await expect(
+      startSplitDesktopRuntime({
+        rpcTimeoutMs: 40,
+        connectorInit: { userDataDir, connectorsConfig: slowConfig },
+        brainTransportFactory: createTrackedBrainTransport,
+        connectorTransportFactory: () => createTrackedSlowConnectorTransport(150),
+        channelPairFactory: () => {
+          const ch = createNodeMessageChannelPair();
+          channels.push(ch);
+          return { rawPort1: ch.rawPort1, rawPort2: ch.rawPort2 };
+        },
+      }),
+    ).rejects.toMatchObject({ code: "connector_worker_rpc_timeout" });
+
+    try {
+      expect(brainKilled).toBe(true);
+      expect(connectorKilled).toBe(true);
+    } finally {
+      for (const ch of channels) {
+        ch.port1.close();
+        ch.port2.close();
+      }
+    }
+  });
 });

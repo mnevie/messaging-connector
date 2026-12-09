@@ -520,9 +520,14 @@ export async function startSplitDesktopRuntime(
         },
       },
     });
-    await host.waitUntilReady();
-    await host.init(initCfg ?? options.brainInit ?? {});
-    return host;
+    try {
+      await host.waitUntilReady();
+      await host.init(initCfg ?? options.brainInit ?? {});
+      return host;
+    } catch (err) {
+      host.dispose();
+      throw err;
+    }
   };
 
   const spawnConnector = async (
@@ -553,12 +558,17 @@ export async function startSplitDesktopRuntime(
         },
       },
     });
-    await host.waitUntilReady();
-    await host.init({
-      ...(initOpts ?? options.connectorInit ?? {}),
-      useTunnelForVaultCapture: useTunnel,
-    });
-    return host;
+    try {
+      await host.waitUntilReady();
+      await host.init({
+        ...(initOpts ?? options.connectorInit ?? {}),
+        useTunnelForVaultCapture: useTunnel,
+      });
+      return host;
+    } catch (err) {
+      host.dispose();
+      throw err;
+    }
   };
 
   const bridgeChannel = async (): Promise<void> => {
