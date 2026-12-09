@@ -114,8 +114,8 @@ export interface BrainWorkerCaptureWithAttachmentsResult extends VaultCaptureDet
   retentions: AttachmentRetentionRecord[];
 }
 
-async function loadDefaultMacOsContactsSyncAdapter(options: {
-  ledgerPath?: string;
+export async function loadDefaultMacOsContactsSyncAdapter(options: {
+  executionLedgerPath?: string;
 } = {}): Promise<ContactsSyncNativeAdapter | undefined> {
   if (getPlatformKind() !== "macos") {
     return undefined;
@@ -123,13 +123,13 @@ async function loadDefaultMacOsContactsSyncAdapter(options: {
   try {
     const pkg = ["@mnevie", "incoming-apple-messages"].join("/");
     const mod = (await import(pkg)) as {
-      MacOsContactsAdapter?: new (opts?: { ledgerPath?: string }) => ContactsSyncNativeAdapter;
+      MacOsContactsAdapter?: new (opts?: { executionLedgerPath?: string }) => ContactsSyncNativeAdapter;
     };
     if (typeof mod.MacOsContactsAdapter !== "function") {
       return undefined;
     }
     return new mod.MacOsContactsAdapter({
-      ...(options.ledgerPath ? { ledgerPath: options.ledgerPath } : {}),
+      ...(options.executionLedgerPath ? { executionLedgerPath: options.executionLedgerPath } : {}),
     });
   } catch {
     return undefined;
@@ -596,17 +596,6 @@ export function createBrainWorkerController(
     });
     if (cfg.brokerBaseUrl && cfg.authToken && deps.contactsSyncAdapter) {
       contactsSyncManager.start();
-    } else if (cfg.brokerBaseUrl && cfg.authToken && !deps.contactsSyncAdapter) {
-      void loadDefaultMacOsContactsSyncAdapter({
-        ledgerPath: cfg.vaultDir ? path.join(cfg.vaultDir, "apple-contact-executions.json") : undefined,
-      }).then((adapter) => {
-        if (adapter && !disposed) {
-          contactsSyncManager?.configure({ nativeAdapter: adapter });
-          if (brokerConfigured) {
-            contactsSyncManager?.start();
-          }
-        }
-      });
     }
 
     unsubLease = leaseStateMachine.onChange(() => {
@@ -1496,6 +1485,17 @@ export function createBrainWorkerController(
         brokerConfigured = Boolean(msg.config.brokerBaseUrl && msg.config.authToken);
 
         if (brokerConfigured) {
+          if (!deps.contactsSyncAdapter) {
+            const adapter = await loadDefaultMacOsContactsSyncAdapter({
+              executionLedgerPath: msg.config.vaultDir
+                ? path.join(msg.config.vaultDir, "apple-contact-executions.json")
+                : undefined,
+            });
+            if (adapter && !disposed) {
+              contactsSyncManager?.configure({ nativeAdapter: adapter });
+            }
+          }
+          contactsSyncManager?.start();
           void connectionManager.start().catch(() => {});
         }
 
@@ -1617,17 +1617,10 @@ export function createBrainWorkerController(
           if (msg.brokerBaseUrl !== undefined && msg.authToken !== undefined) {
             brokerConfigured = Boolean(msg.brokerBaseUrl && msg.authToken);
           }
-          if (msg.connect) {
-            brokerConfigured = true;
-            await connectionManager.start({ takeover: Boolean(msg.takeover) });
-          } else if (msg.connect === false) {
-            contactsSyncManager?.stop();
-            await connectionManager.disconnect({ releaseLease: Boolean(msg.releaseLease) });
-          }
-          if (brokerConfigured && msg.connect !== false) {
+          if ((brokerConfigured || msg.connect) && msg.connect !== false) {
             if (!deps.contactsSyncAdapter) {
               const adapter = await loadDefaultMacOsContactsSyncAdapter({
-                ledgerPath: vaultDir
+                executionLedgerPath: vaultDir
                   ? path.join(vaultDir, "apple-contact-executions.json")
                   : undefined,
               });
@@ -1636,6 +1629,13 @@ export function createBrainWorkerController(
               }
             }
             contactsSyncManager?.start();
+          }
+          if (msg.connect) {
+            brokerConfigured = true;
+            await connectionManager.start({ takeover: Boolean(msg.takeover) });
+          } else if (msg.connect === false) {
+            contactsSyncManager?.stop();
+            await connectionManager.disconnect({ releaseLease: Boolean(msg.releaseLease) });
           }
         }
         const stats = await buildStats();

@@ -2,7 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { type ParentPortLike } from "../brain-ipc-protocol.js";
-import { createBrainWorkerController } from "../brain-worker.js";
+import {
+  createBrainWorkerController,
+  loadDefaultMacOsContactsSyncAdapter,
+} from "../brain-worker.js";
+import { getPlatformKind } from "@mnevie/connector-kit/platform";
 import { BrainWorkerHost } from "../brain-worker-host.js";
 import {
   ContactsSyncManager,
@@ -391,6 +395,24 @@ describe("ContactsSyncManager & Cloud contacts_change normalization (MNE-678)", 
       await host.configureBrokerSession({ signedInUserId: null });
     } finally {
       controller.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("loadDefaultMacOsContactsSyncAdapter passes executionLedgerPath to MacOsContactsAdapter", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "mnevie-bw-ledger-"));
+    try {
+      const executionLedgerPath = path.join(tmpDir, "apple-contact-executions.json");
+      const adapter = await loadDefaultMacOsContactsSyncAdapter({ executionLedgerPath });
+      if (getPlatformKind() === "macos") {
+        expect(adapter).toBeDefined();
+        expect((adapter as unknown as { executionLedgerPath?: string }).executionLedgerPath).toBe(
+          executionLedgerPath,
+        );
+      } else {
+        expect(adapter).toBeUndefined();
+      }
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
