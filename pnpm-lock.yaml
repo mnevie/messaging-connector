@@ -7,6 +7,7 @@ settings:
 overrides:
   '@mnevie/brain-context': file:vendor/mnevie-brain-context-0.1.0.tgz
   '@mnevie/brain-intake': file:vendor/mnevie-brain-intake-0.1.0.tgz
+  '@mnevie/brain-memory': file:vendor/mnevie-brain-memory-0.1.0.tgz
   '@mnevie/brain-ports': file:vendor/mnevie-brain-ports-0.1.0.tgz
   '@mnevie/brain-storage-sqlite': file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz
   '@mnevie/connector-kit': file:vendor/mnevie-connector-kit-0.1.0.tgz
@@ -53,6 +54,9 @@ importers:
       '@mnevie/brain-intake':
         specifier: file:../../vendor/mnevie-brain-intake-0.1.0.tgz
         version: file:vendor/mnevie-brain-intake-0.1.0.tgz
+      '@mnevie/brain-memory':
+        specifier: file:../../vendor/mnevie-brain-memory-0.1.0.tgz
+        version: file:vendor/mnevie-brain-memory-0.1.0.tgz
       '@mnevie/brain-ports':
         specifier: file:../../vendor/mnevie-brain-ports-0.1.0.tgz
         version: file:vendor/mnevie-brain-ports-0.1.0.tgz
@@ -688,12 +692,16 @@ packages:
     resolution: {integrity: sha512-rA/ZulqfS2J3stJytB0rXx7+F/G7qivB8FP64W5RVePU3daHVtOwJ3jwRe7wHFXjnOIY2cNFS4xPrEf8cP6QOg==, tarball: file:vendor/mnevie-brain-intake-0.1.0.tgz}
     version: 0.1.0
 
+  '@mnevie/brain-memory@file:vendor/mnevie-brain-memory-0.1.0.tgz':
+    resolution: {integrity: sha512-Jh4aDm7T7rcFLRpDMnW/h2SLjEXcPSEKqpS9AFVn1pIPPpEi2yMja+Qry1ZFEAnRbeadJoXTmjfccSpunMxiFQ==, tarball: file:vendor/mnevie-brain-memory-0.1.0.tgz}
+    version: 0.1.0
+
   '@mnevie/brain-ports@file:vendor/mnevie-brain-ports-0.1.0.tgz':
-    resolution: {integrity: sha512-yR1Qy8d9TEltRS0PcUT7/izggUVFY6n4AKLoCPCzrfFwyDCY+VXsVrAzFWUYw9EuzWiOy382b/u/W0Hs7B37UQ==, tarball: file:vendor/mnevie-brain-ports-0.1.0.tgz}
+    resolution: {integrity: sha512-anPkx/YTqunG1RqeLowaqnWiOWq6pwLYYiSKVUREkpO8pxGkcTBKP/eYl8FqnR4vhxWnOCPXr67ANqVPNHeQNw==, tarball: file:vendor/mnevie-brain-ports-0.1.0.tgz}
     version: 0.1.0
 
   '@mnevie/brain-storage-sqlite@file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz':
-    resolution: {integrity: sha512-I2N0kdkV5desbmEQ0cN12UAnJUhWmUy1u8ZI3ZmpdY0X6IGLVnXGVVw2v6NMu8zFK4JOBPF/yL1MtvuYh4qrog==, tarball: file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz}
+    resolution: {integrity: sha512-9pSBabyFceEYH+nZQUdVBL80JFiOtau2oMRqZfE5k9FubQ+IO9V9C1MO2nXKyXEJ2OfTdeuDziVBWztw0IjwIQ==, tarball: file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz}
     version: 0.1.0
 
   '@mnevie/connector-kit@file:vendor/mnevie-connector-kit-0.1.0.tgz':
@@ -3020,6 +3028,12 @@ snapshots:
       zod: 3.25.76
 
   '@mnevie/brain-intake@file:vendor/mnevie-brain-intake-0.1.0.tgz':
+    dependencies:
+      '@mnevie/brain-ports': file:vendor/mnevie-brain-ports-0.1.0.tgz
+      '@mnevie/ingestion-protocol': file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
+      zod: 3.25.76
+
+  '@mnevie/brain-memory@file:vendor/mnevie-brain-memory-0.1.0.tgz':
     dependencies:
       '@mnevie/brain-ports': file:vendor/mnevie-brain-ports-0.1.0.tgz
       '@mnevie/ingestion-protocol': file:vendor/mnevie-ingestion-protocol-0.2.0.tgz

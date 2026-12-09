@@ -67,6 +67,7 @@ import {
   type ContactsChangeObservation,
   type ContactsSyncNativeAdapter,
 } from "./contacts-sync-manager.js";
+import { OrganizerProfileSyncManager } from "./organizer-profile-sync.js";
 
 const VAULT_DEK_SECRET_KEY = "vault_dek_v1";
 const VAULT_INBOX_KEYS_SECRET_KEY = "vault_inbox_keys_v1";
@@ -297,6 +298,10 @@ export function createBrainWorkerController(
   let brokerConfigured = false;
   let lastBackupAtIso: string | null = null;
   let lastBackupPath: string | null = null;
+  let organizerProfileSync: OrganizerProfileSyncManager | null = null;
+  let lastBrokerConnStatus: string | null = null;
+  let runtimeDashboardBaseUrl: string | undefined;
+  let runtimeAuthToken: string | undefined;
 
   const pendingSecretStoreRpcs = new Map<
     string,
@@ -516,13 +521,52 @@ export function createBrainWorkerController(
       .catch(() => {});
   }
 
+  function rebindOrganizerProfileSync(): void {
+    organizerProfileSync?.dispose();
+    organizerProfileSync = new OrganizerProfileSyncManager(
+      {
+        deviceId,
+        apiBaseUrl: runtimeDashboardBaseUrl,
+      },
+      {
+        storage: getActiveStoragePort(),
+        searchIndex: getActiveSearchIndexPort(),
+        organizerPort: bundle.organizer,
+        fetchImpl: deps.fetchImpl,
+        getAuthToken: () => runtimeAuthToken,
+        getWriterGeneration: () =>
+          Math.max(
+            leaseStateMachine.getSnapshot().writerGeneration,
+            bindingManager.getRecord().writerGeneration,
+          ),
+        getInboxPrivateKeyPem: () => inboxKeyPair?.privateKeyPem,
+        getVaultId: () => vaultId,
+        getLastInboxSeq: () => bindingManager.getRecord().lastOrganizerEventSeq,
+        onInboxSeqAcked: (seq) => {
+          bindingManager.setLastOrganizerEventSeq(seq);
+        },
+        now: nowFn,
+      },
+    );
+  }
+
   function bindManagers(cfg: BrainInitConfig): void {
     unsubLease?.();
     unsubSys?.();
     unsubConn?.();
     contactsSyncManager?.dispose();
+    organizerProfileSync?.dispose();
+    organizerProfileSync = null;
+    lastBrokerConnStatus = null;
     connectionManager.dispose();
     systemResourceMonitor.stop();
+
+    if (cfg.dashboardBaseUrl !== undefined) {
+      runtimeDashboardBaseUrl = cfg.dashboardBaseUrl.trim() || undefined;
+    }
+    if (cfg.authToken !== undefined) {
+      runtimeAuthToken = cfg.authToken;
+    }
 
     const brainVersion = cfg.brainVersion?.trim() || defaultBrainVersion;
     const persistPath = resolvePersistStatePath(cfg);
@@ -564,6 +608,11 @@ export function createBrainWorkerController(
         leaseStateMachine,
         fetchImpl: deps.fetchImpl,
         streamConnector: deps.streamConnector,
+        onPendingInboxWakeup: () => {
+          if (runtimeDashboardBaseUrl && runtimeAuthToken) {
+            void organizerProfileSync?.drainPendingInbox().catch(() => {});
+          }
+        },
         now: nowFn,
       },
     );
@@ -598,6 +647,8 @@ export function createBrainWorkerController(
       contactsSyncManager.start();
     }
 
+    rebindOrganizerProfileSync();
+
     unsubLease = leaseStateMachine.onChange(() => {
       publishStatusChanged();
     });
@@ -605,9 +656,17 @@ export function createBrainWorkerController(
       leaseStateMachine.setLowDiskSpace(decision.lowDiskSpace);
       publishStatusChanged();
     });
-    unsubConn = connectionManager.onStatusChanged((snap) => {
-      if (snap.status === "connected") {
+    unsubConn = connectionManager.onStatusChanged((statusSnap) => {
+      const prev = lastBrokerConnStatus;
+      lastBrokerConnStatus = statusSnap.status;
+      if (statusSnap.status === "connected") {
         void contactsSyncManager?.onReconnect().catch(() => {});
+        if (prev !== "connected" && runtimeDashboardBaseUrl && runtimeAuthToken) {
+          void organizerProfileSync
+            ?.drainPendingInbox()
+            .then(() => organizerProfileSync?.reconcileOnReconnect())
+            .catch(() => {});
+        }
       }
       publishStatusChanged();
     });
@@ -1337,6 +1396,7 @@ export function createBrainWorkerController(
           liveQueued += lv;
         } else {
           leaseStateMachine.recordProcessedAt(new Date(nowFn()).toISOString());
+          organizerProfileSync?.schedulePush();
         }
         publishStatusChanged();
       }
@@ -1432,9 +1492,12 @@ export function createBrainWorkerController(
       }
 
       case "init": {
+        closeActiveSqliteStorage();
         deviceId = msg.config.deviceId?.trim() || deviceId;
         vaultDir = msg.config.vaultDir?.trim() || null;
         useSqliteVault = Boolean(msg.config.useSqliteVault && vaultDir);
+        runtimeDashboardBaseUrl = msg.config.dashboardBaseUrl?.trim() || undefined;
+        runtimeAuthToken = msg.config.authToken ?? undefined;
         resolvedSecretStore = deps.secretStore ?? null;
 
         if (vaultDir) {
@@ -1600,12 +1663,24 @@ export function createBrainWorkerController(
         if (msg.signedInUserId === null) {
           brokerConfigured = false;
           contactsSyncManager?.stop();
+          runtimeAuthToken = undefined;
+          organizerProfileSync?.updateConfig({ authToken: null });
           await connectionManager.disconnect({ releaseLease: Boolean(msg.releaseLease) });
           leaseStateMachine.onSignedOut();
         } else {
           if (msg.signedInUserId) {
             leaseStateMachine.onSignedIn({ userId: msg.signedInUserId });
           }
+          if (msg.dashboardBaseUrl !== undefined) {
+            runtimeDashboardBaseUrl = msg.dashboardBaseUrl?.trim() || undefined;
+          }
+          if (msg.authToken !== undefined) {
+            runtimeAuthToken = msg.authToken ?? undefined;
+          }
+          organizerProfileSync?.updateConfig({
+            apiBaseUrl: runtimeDashboardBaseUrl ?? null,
+            authToken: runtimeAuthToken ?? null,
+          });
           connectionManager.configure({
             brokerBaseUrl: msg.brokerBaseUrl,
             authToken: msg.authToken,
@@ -1700,6 +1775,7 @@ export function createBrainWorkerController(
         }
 
         if (result.resolved && result.record.vaultId !== prevVaultId) {
+          closeActiveSqliteStorage();
           await rotateVaultSecrets(prevVaultId);
           seenEvidenceIds.clear();
           trackedCursors.clear();
@@ -1709,6 +1785,7 @@ export function createBrainWorkerController(
             await ensureSqliteVaultSeededIfNeeded();
             await openActiveSqliteStorageIfNeeded();
           }
+          rebindOrganizerProfileSync();
         }
         post({
           type: "rpc_result",
@@ -1833,6 +1910,7 @@ export function createBrainWorkerController(
           snapshotDir: vaultDir ? path.join(vaultDir, "snapshots") : undefined,
         });
         await openActiveSqliteStorageIfNeeded();
+        rebindOrganizerProfileSync();
         lastBackupAtIso = result.descriptor.createdAt;
         lastBackupPath = result.filePath;
         post({
@@ -1896,6 +1974,7 @@ export function createBrainWorkerController(
         vaultId = result.descriptor.vaultId;
         await ensureSqliteVaultSeededIfNeeded();
         await openActiveSqliteStorageIfNeeded();
+        rebindOrganizerProfileSync();
         post({
           type: "rpc_result",
           requestId: msg.requestId,
@@ -1917,6 +1996,7 @@ export function createBrainWorkerController(
         unsubSys?.();
         unsubConn?.();
         contactsSyncManager?.dispose();
+        organizerProfileSync?.dispose();
         await connectionManager.disconnect({ releaseLease: false }).catch(() => {});
         connectionManager.dispose();
         systemResourceMonitor.stop();
@@ -1984,6 +2064,7 @@ export function createBrainWorkerController(
       unsubSys?.();
       unsubConn?.();
       contactsSyncManager?.dispose();
+      organizerProfileSync?.dispose();
       connectionManager.dispose();
       systemResourceMonitor.stop();
       for (const [id, p] of pendingSecretStoreRpcs) {

@@ -303,6 +303,7 @@ export interface BrainInitConfig {
   brainVersion?: string;
   protocolVersion?: string;
   brokerBaseUrl?: string;
+  dashboardBaseUrl?: string;
   authToken?: string;
   signedInUserId?: string | null;
   persistStatePath?: string;
@@ -388,6 +389,7 @@ export type MainToBrainMessage =
       requestId: string;
       signedInUserId?: string | null;
       brokerBaseUrl?: string | null;
+      dashboardBaseUrl?: string | null;
       authToken?: string | null;
       connect?: boolean;
       takeover?: boolean;
