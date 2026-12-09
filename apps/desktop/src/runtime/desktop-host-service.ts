@@ -61,6 +61,8 @@ import type {
   AddDestinationInput,
   AddDestinationResult,
   AppUiState,
+  BrainPauseMode,
+  BrainRuntimeUiStatus,
   ConnectorSlotState,
   DesktopDiagnosticsScope,
   DesktopNavView,
@@ -103,6 +105,7 @@ export interface DesktopHostServiceOptions {
     paths: AppPaths,
   ) => SecretStore;
   onOpenControlWindow?: (view?: DesktopNavView) => Promise<void> | void;
+  onPauseModeRequested?: (mode: BrainPauseMode) => Promise<void> | void;
   onError?: (err: unknown) => void;
   shutdownTimeoutMs?: number;
   enableTestDispatch?: boolean;
@@ -141,6 +144,11 @@ export interface DesktopHostServiceHandle {
   destinations: {
     listCatalog(): Promise<readonly DestinationCatalogItem[]>;
     addDestination(input: AddDestinationInput): Promise<AddDestinationResult>;
+  };
+  brain: {
+    getStatus(): BrainRuntimeUiStatus;
+    setPauseMode(mode: BrainPauseMode): Promise<AppUiState>;
+    applyStatus(status: BrainRuntimeUiStatus): Promise<AppUiState>;
   };
   checkForUpdates(): Promise<AppUiState>;
   downloadAndInstallUpdate(): Promise<AppUiState>;
@@ -446,6 +454,46 @@ function savePersistedRoutes(
   writeFileAtomic(routesFilePath, `${JSON.stringify(payload, null, 2)}\n`);
 }
 
+function loadPersistedPauseMode(filePath: string): BrainPauseMode {
+  if (!fs.existsSync(filePath)) {
+    return "active";
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    const mode = raw?.["pauseMode"];
+    if (mode === "paused_processing" || mode === "paused_all" || mode === "active") {
+      return mode;
+    }
+    return "active";
+  } catch {
+    return "active";
+  }
+}
+
+function savePersistedPauseMode(filePath: string, pauseMode: BrainPauseMode): void {
+  writeFileAtomic(filePath, `${JSON.stringify({ version: 1, pauseMode }, null, 2)}\n`);
+}
+
+function createDefaultBrainStatus(pauseMode: BrainPauseMode): BrainRuntimeUiStatus {
+  return {
+    connectionStatus: "disconnected",
+    reconnectAttempt: 0,
+    leaseState: pauseMode === "active" ? "accountless_local" : "paused_by_user",
+    holderDeviceLabel: null,
+    pauseMode,
+    lowDiskSpace: false,
+    freeDiskBytes: null,
+    schedulerThrottled: false,
+    onBattery: false,
+    systemWarningMessage: null,
+    forcedUpdate: null,
+    lastProcessedAtIso: null,
+    liveQueued: 0,
+    backfillQueued: 0,
+    emailQuota: null,
+  };
+}
+
 export async function startDesktopHostService(
   options: DesktopHostServiceOptions = {},
 ): Promise<DesktopHostServiceHandle> {
@@ -489,6 +537,13 @@ export async function startDesktopHostService(
   let windowOpener = options.onOpenControlWindow;
   let shell: ConnectorShell | null = null;
   let stopped = false;
+
+  const pauseStateFilePath = path.join(hostPaths.baseDir, "brain-pause-state.json");
+  let brainStatus: BrainRuntimeUiStatus = createDefaultBrainStatus(
+    loadPersistedPauseMode(pauseStateFilePath),
+  );
+  const autoPausedIncomingIds = new Set<string>();
+  let pauseSyncChain: Promise<void> = Promise.resolve();
 
   const incomingDescriptors: LoadedIncomingPluginDescriptor[] = [];
   const outgoingDescriptors: LoadedOutgoingPluginDescriptor[] = [];
@@ -567,6 +622,11 @@ export async function startDesktopHostService(
     outgoing: buildOutgoingSlots(),
     routes: router.getRoutes(),
     lastError,
+    brainStatus: {
+      ...brainStatus,
+      forcedUpdate: brainStatus.forcedUpdate ? { ...brainStatus.forcedUpdate } : null,
+      emailQuota: brainStatus.emailQuota ? { ...brainStatus.emailQuota } : null,
+    },
   });
 
   const emitState = (): void => {
@@ -790,6 +850,11 @@ export async function startDesktopHostService(
           errorCode: "instance_lock_not_acquired",
           errorMessage: "Messaging Connector instance lock not acquired.",
         }),
+      },
+      brain: {
+        getStatus: () => brainStatus,
+        setPauseMode: async () => getUiState(),
+        applyStatus: async () => getUiState(),
       },
       checkForUpdates: async () => getUiState(),
       downloadAndInstallUpdate: async () => getUiState(),
@@ -1062,6 +1127,57 @@ export async function startDesktopHostService(
     }
   }
 
+  const syncGlobalCapturePauseAcrossPlugins = async (
+    nextStatus: BrainRuntimeUiStatus,
+  ): Promise<void> => {
+    if (stopped) {
+      return;
+    }
+    const shouldHaltCapture =
+      nextStatus.pauseMode === "paused_all" ||
+      nextStatus.leaseState === "confirmed_another_holder" ||
+      nextStatus.leaseState === "forced_update_required" ||
+      nextStatus.lowDiskSpace;
+
+    const localBrain = outgoingInstances.get("local-brain");
+    if (localBrain) {
+      await localBrain
+        .invokeAction("sync_runtime_status", {
+          pauseMode: nextStatus.pauseMode,
+          leaseState: nextStatus.leaseState,
+          lowDiskSpace: nextStatus.lowDiskSpace,
+        })
+        .catch(() => {});
+    }
+
+    if (shouldHaltCapture) {
+      for (const [id, instance] of incomingInstances.entries()) {
+        const snap = instance.getSnapshot();
+        if (snap.status !== "paused") {
+          const res = await instance.invokeAction("pause").catch(() => ({ ok: false }));
+          if (res.ok) {
+            autoPausedIncomingIds.add(id);
+          }
+        }
+      }
+    } else if (nextStatus.leaseState !== "confirmed_another_holder") {
+      for (const id of Array.from(autoPausedIncomingIds)) {
+        autoPausedIncomingIds.delete(id);
+        const instance = incomingInstances.get(id);
+        if (instance && instance.getSnapshot().status === "paused") {
+          await instance.invokeAction("resume").catch(() => {});
+        }
+      }
+    }
+  };
+
+  const enqueueCapturePauseSync = (nextStatus: BrainRuntimeUiStatus): Promise<void> => {
+    const next = pauseSyncChain.then(() => syncGlobalCapturePauseAcrossPlugins(nextStatus));
+    pauseSyncChain = next.catch(() => {});
+    return next;
+  };
+
+  await enqueueCapturePauseSync(brainStatus);
   emitState();
 
   const requireIncomingFilters = (connectorId: string) => {
@@ -1449,6 +1565,46 @@ export async function startDesktopHostService(
     destinations: {
       listCatalog: listDestinationCatalog,
       addDestination,
+    },
+    brain: {
+      getStatus: () => ({
+        ...brainStatus,
+        forcedUpdate: brainStatus.forcedUpdate ? { ...brainStatus.forcedUpdate } : null,
+        emailQuota: brainStatus.emailQuota ? { ...brainStatus.emailQuota } : null,
+      }),
+      setPauseMode: async (mode: BrainPauseMode): Promise<AppUiState> => {
+        if (stopped) {
+          return getUiState();
+        }
+        savePersistedPauseMode(pauseStateFilePath, mode);
+        brainStatus = {
+          ...brainStatus,
+          pauseMode: mode,
+          ...(mode !== "active" &&
+          brainStatus.leaseState !== "confirmed_another_holder" &&
+          brainStatus.leaseState !== "forced_update_required"
+            ? { leaseState: "paused_by_user" as const }
+            : {}),
+        };
+        await enqueueCapturePauseSync(brainStatus);
+        emitState();
+        await options.onPauseModeRequested?.(mode);
+        return getUiState();
+      },
+      applyStatus: async (nextStatus: BrainRuntimeUiStatus): Promise<AppUiState> => {
+        if (stopped) {
+          return getUiState();
+        }
+        savePersistedPauseMode(pauseStateFilePath, nextStatus.pauseMode);
+        brainStatus = {
+          ...nextStatus,
+          forcedUpdate: nextStatus.forcedUpdate ? { ...nextStatus.forcedUpdate } : null,
+          emailQuota: nextStatus.emailQuota ? { ...nextStatus.emailQuota } : null,
+        };
+        await enqueueCapturePauseSync(brainStatus);
+        emitState();
+        return getUiState();
+      },
     },
     checkForUpdates: async () => {
       if (stopped) {

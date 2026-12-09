@@ -4,7 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ConnectorDirection } from "@mnevie/connector-core/ui";
 import { BrowserWindow, ipcMain } from "electron";
 import type { DesktopHostServiceHandle } from "../runtime/desktop-host-service.js";
-import type { DesktopNavView } from "./ipc-types.js";
+import type { BrainPauseMode, DesktopNavView } from "./ipc-types.js";
 
 export const CONTROL_WINDOW_WEB_PREFERENCES = {
   contextIsolation: true,
@@ -124,6 +124,15 @@ function assertOptionalPlainRecord(
   return assertPlainRecord(value, fieldName);
 }
 
+function assertBrainPauseMode(value: unknown): BrainPauseMode {
+  if (value !== "active" && value !== "paused_processing" && value !== "paused_all") {
+    throw new TypeError(
+      `Invalid IPC argument "mode": expected "active", "paused_processing", or "paused_all".`,
+    );
+  }
+  return value;
+}
+
 export function registerControlWindowIpcHandlers(
   service: DesktopHostServiceHandle,
   ipc: IpcMainLike = ipcMain,
@@ -193,6 +202,11 @@ export function registerControlWindowIpcHandlers(
       id: validId,
       ...(validConfig !== undefined ? { config: validConfig } : {}),
     });
+  });
+
+  handle("mc:brain:set-pause-mode", (mode) => {
+    const validMode = assertBrainPauseMode(mode);
+    return service.brain.setPauseMode(validMode);
   });
 
   return () => {

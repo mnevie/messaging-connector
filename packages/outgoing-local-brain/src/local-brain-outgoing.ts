@@ -244,6 +244,15 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
       return { status: "disconnected", statusLabel: this.stopped ? "Stopped" : "Not started" };
     }
     if (this.paused) {
+      if (this.lastError === "disk_low") {
+        return { status: "paused", statusLabel: "Paused (Low disk)" };
+      }
+      if (this.lastError === "paused_all") {
+        return { status: "paused", statusLabel: "Paused (Everything)" };
+      }
+      if (this.lastError === "forced_update_required") {
+        return { status: "update_required", statusLabel: "Update Required (426)" };
+      }
       return { status: "paused", statusLabel: "Paused" };
     }
     if (!this.captureTransport) {
@@ -253,7 +262,15 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
       return { status: "reconnecting", statusLabel: "Reconnecting to Brain" };
     }
     if (this.status === "paused") {
-      return { status: "paused", statusLabel: "Brain capture paused" };
+      return {
+        status: "paused",
+        statusLabel:
+          this.lastError === "disk_low"
+            ? "Paused (Low disk)"
+            : this.lastError === "paused_all"
+              ? "Paused (Everything)"
+              : "Brain capture paused",
+      };
     }
     return {
       status: "connected",
@@ -413,7 +430,9 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
         this.lastError = code;
         entry.lastError = code;
         this.status =
-          code === "vault_locked" || code === "paused_all" ? "paused" : "reconnecting";
+          code === "vault_locked" || code === "paused_all" || code === "disk_low"
+            ? "paused"
+            : "reconnecting";
         this.ctx.logger.warn("local_brain_capture_rejected", {
           sourceId: entry.source.id,
           errorCode: code,
@@ -507,9 +526,13 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
       lastSeenAtIso: this.lastSeenAtIso,
       unavailableReason: this.halted
         ? "Capture halted: another device holds the active Brain writer lease."
-        : !this.captureTransport && this.started && !this.stopped
-          ? "Vault Capture IPC transport is not attached."
-          : null,
+        : (this.paused || this.status === "paused") && this.lastError === "disk_low"
+          ? "Capture paused safely: low disk space. Free disk space to resume."
+          : (this.paused || this.status === "paused") && this.lastError === "paused_all"
+            ? "Capture paused by user (Pause everything)."
+            : !this.captureTransport && this.started && !this.stopped
+              ? "Vault Capture IPC transport is not attached."
+              : null,
       uiView: {
         overviewCard: {
           metrics: [
@@ -610,7 +633,8 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
         };
       }
 
-      case "pause": {
+      case "pause":
+      case "pause_all": {
         if (this.halted) {
           return {
             ok: false,
@@ -620,11 +644,15 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
         }
         this.paused = true;
         this.status = "paused";
+        if (actionId === "pause_all") {
+          this.lastError = "paused_all";
+        }
         this.emitStateChanged();
         return { ok: true };
       }
 
-      case "resume": {
+      case "resume":
+      case "resume_all": {
         if (this.halted) {
           return {
             ok: false,
@@ -633,6 +661,7 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
           };
         }
         this.paused = false;
+        this.lastError = null;
         this.status = this.captureTransport ? "connected" : "disconnected";
         this.emitStateChanged();
         await Promise.all(
@@ -640,6 +669,88 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
             this.enqueueTask(entry, () => this.flushSource(entry)),
           ),
         );
+        return { ok: true };
+      }
+
+      case "sync_runtime_status": {
+        const leaseState =
+          typeof payload?.["leaseState"] === "string" ? payload["leaseState"] : undefined;
+        const pauseMode =
+          typeof payload?.["pauseMode"] === "string" ? payload["pauseMode"] : undefined;
+        const lowDiskSpace = payload?.["lowDiskSpace"] === true;
+
+        if (leaseState === "confirmed_another_holder") {
+          this.halted = true;
+          this.leaseStatus = "superseded_other";
+          this.status = "takeover_displaced";
+          this.lastError = "takeover_displaced";
+          this.emitStateChanged();
+          return { ok: true };
+        }
+
+        // Non-superseded leaseState clears any prior takeover displacement cleanly.
+        let recoveredFromHalt = false;
+        if (this.halted && leaseState !== undefined) {
+          this.halted = false;
+          this.leaseStatus = leaseState === "online_lease_held" ? "active_self" : "unleased";
+          if (this.lastError === "takeover_displaced") {
+            this.lastError = null;
+          }
+          recoveredFromHalt = true;
+        } else if (leaseState === "online_lease_held") {
+          this.leaseStatus = "active_self";
+        } else if (
+          leaseState === "accountless_local" ||
+          leaseState === "offline_lease_unverified"
+        ) {
+          this.leaseStatus = "unleased";
+        }
+
+        if (lowDiskSpace) {
+          this.paused = true;
+          this.status = "paused";
+          this.lastError = "disk_low";
+          this.emitStateChanged();
+          return { ok: true };
+        }
+
+        if (leaseState === "forced_update_required") {
+          this.paused = true;
+          this.status = "update_required";
+          this.lastError = "forced_update_required";
+          this.emitStateChanged();
+          return { ok: true };
+        }
+
+        if (pauseMode === "paused_all") {
+          this.paused = true;
+          this.status = "paused";
+          this.lastError = "paused_all";
+          this.emitStateChanged();
+          return { ok: true };
+        }
+
+        if (
+          !this.halted &&
+          (recoveredFromHalt ||
+            (this.paused &&
+              (this.lastError === "paused_all" ||
+                this.lastError === "disk_low" ||
+                this.lastError === "forced_update_required" ||
+                this.lastError === null)))
+        ) {
+          this.paused = false;
+          this.lastError = null;
+          this.status = this.captureTransport ? "connected" : "disconnected";
+          this.emitStateChanged();
+          await Promise.all(
+            Array.from(this.sources.values(), (entry) =>
+              this.enqueueTask(entry, () => this.flushSource(entry)),
+            ),
+          );
+        } else {
+          this.emitStateChanged();
+        }
         return { ok: true };
       }
 

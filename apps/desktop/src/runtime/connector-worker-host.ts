@@ -12,6 +12,7 @@ import {
   createNodeMessageChannelPair,
   getElectronMainApisOrNull,
   isConnectorToMainMessage,
+  toBrainRuntimeUiStatus,
   type BrainInitConfig,
   type ConnectorWorkerInitOptions,
   type MainToConnectorMessage,
@@ -28,6 +29,8 @@ import type {
   AddDestinationInput,
   AddDestinationResult,
   AppUiState,
+  BrainPauseMode,
+  BrainRuntimeUiStatus,
   DesktopDiagnosticsScope,
   DestinationCatalogItem,
   ExportDesktopDiagnosticsResult,
@@ -53,6 +56,7 @@ export function createElectronConnectorWorkerTransport(
 
 export interface ConnectorWorkerHostHandlers {
   onUiState?: (state: AppUiState) => void;
+  onBrainPauseModeRequested?: (pauseMode: BrainPauseMode) => void;
   onTunnelVaultCaptureRequest?: (message: VaultCapturePortRequestMessage) => void;
   onError?: (errorCode: string, message?: string) => void;
   onExit?: (code: number) => void;
@@ -237,6 +241,10 @@ export class ConnectorWorkerHost {
         }
         return;
       }
+      case "brain_pause_mode_requested": {
+        this.handlers.onBrainPauseModeRequested?.(raw.pauseMode);
+        return;
+      }
       case "tunnel_vault_capture_request": {
         this.handlers.onTunnelVaultCaptureRequest?.(raw.message);
         return;
@@ -409,6 +417,26 @@ export class ConnectorWorkerHost {
     }));
   }
 
+  async setBrainStatus(brainStatus: BrainRuntimeUiStatus): Promise<AppUiState> {
+    const state = await this.callRpc<AppUiState>((requestId) => ({
+      type: "set_brain_status",
+      requestId,
+      brainStatus,
+    }));
+    this.latestUiState = state;
+    return state;
+  }
+
+  async setBrainPauseMode(pauseMode: BrainPauseMode): Promise<AppUiState> {
+    const state = await this.callRpc<AppUiState>((requestId) => ({
+      type: "set_brain_pause_mode",
+      requestId,
+      pauseMode,
+    }));
+    this.latestUiState = state;
+    return state;
+  }
+
   async dispatchTestEvents(
     incomingId: string,
     events: readonly NormalizedIncomingEvent[],
@@ -501,6 +529,11 @@ export async function startSplitDesktopRuntime(
       rpcTimeoutMs: options.rpcTimeoutMs,
       initTimeoutMs: options.initTimeoutMs,
       handlers: {
+        onBrainStatusChanged: (stats) => {
+          if (currentConnector?.isAlive()) {
+            void currentConnector.setBrainStatus(toBrainRuntimeUiStatus(stats)).catch(() => {});
+          }
+        },
         onTunnelVaultCaptureResponse: (message) => {
           if (currentConnector?.isAlive()) {
             currentConnector.forwardTunnelCaptureResponse(message, false);
@@ -538,6 +571,11 @@ export async function startSplitDesktopRuntime(
       rpcTimeoutMs: options.rpcTimeoutMs,
       initTimeoutMs: options.initTimeoutMs,
       handlers: {
+        onBrainPauseModeRequested: (pauseMode) => {
+          if (currentBrain?.isAlive()) {
+            void currentBrain.setPauseMode(pauseMode).catch(() => {});
+          }
+        },
         onTunnelVaultCaptureRequest: (message) => {
           if (currentBrain?.isAlive()) {
             currentBrain.forwardTunnelCaptureRequest(message);
@@ -584,6 +622,10 @@ export async function startSplitDesktopRuntime(
     currentBrain = await spawnBrain();
     currentConnector = await spawnConnector();
     await bridgeChannel();
+    const initialStats = currentBrain.getLatestStats();
+    if (initialStats) {
+      await currentConnector.setBrainStatus(toBrainRuntimeUiStatus(initialStats));
+    }
   } catch (err) {
     await Promise.allSettled([currentConnector?.stop(), currentBrain?.stop()]);
     throw err;

@@ -296,6 +296,9 @@ export function createConnectorWorkerController(
           pluginConfigOverrides: mergedOverrides,
           shutdownTimeoutMs: msg.options.shutdownTimeoutMs,
           enableTestDispatch: msg.options.enableTestDispatch,
+          onPauseModeRequested: (pauseMode) => {
+            post({ type: "brain_pause_mode_requested", pauseMode });
+          },
           onError: (err) => {
             post({
               type: "error",
@@ -408,6 +411,18 @@ export function createConnectorWorkerController(
         }
         host.dispatchTestEvents(msg.incomingId, msg.events);
         post({ type: "rpc_result", requestId: msg.requestId, data: { dispatched: msg.events.length } });
+        return;
+      }
+
+      case "set_brain_status": {
+        const state = await requireHost().brain.applyStatus(msg.brainStatus);
+        post({ type: "rpc_result", requestId: msg.requestId, data: state });
+        return;
+      }
+
+      case "set_brain_pause_mode": {
+        const state = await requireHost().brain.setPauseMode(msg.pauseMode);
+        post({ type: "rpc_result", requestId: msg.requestId, data: state });
         return;
       }
 

@@ -10,6 +10,8 @@ import type {
 } from "@mnevie/connector-core/ui";
 import type {
   AppUiState,
+  BrainPauseMode,
+  BrainRuntimeUiStatus,
   ConnectorSlotState,
   DesktopNavView,
   DestinationCatalogItem,
@@ -830,6 +832,296 @@ function renderOutgoingRoutesCard(
   return card;
 }
 
+function getBrokerConnectionBadge(
+  brainStatus: BrainRuntimeUiStatus,
+): { status: string; label: string } {
+  switch (brainStatus.connectionStatus) {
+    case "connected":
+      return { status: "connected", label: "Connected" };
+    case "reconnecting":
+      return {
+        status: "reconnecting",
+        label: `Reconnecting (attempt ${Math.max(1, brainStatus.reconnectAttempt)})`,
+      };
+    case "connecting":
+      return { status: "connecting", label: "Connecting" };
+    case "offline":
+      return { status: "reconnecting", label: "Offline" };
+    case "forced_update_required":
+      return { status: "update_required", label: "Update Required (426)" };
+    case "disconnected":
+    default:
+      return { status: "disconnected", label: "Disconnected" };
+  }
+}
+
+function getLeaseStateBadge(
+  brainStatus: BrainRuntimeUiStatus,
+): { status: string; label: string } {
+  switch (brainStatus.leaseState) {
+    case "online_lease_held":
+      return { status: "connected", label: "Active Writer" };
+    case "offline_lease_unverified":
+      return { status: "reconnecting", label: "Offline Unverified" };
+    case "confirmed_another_holder":
+      return { status: "takeover_displaced", label: "Another Device Holds Lease" };
+    case "paused_by_user":
+      if (brainStatus.lowDiskSpace) {
+        return { status: "paused", label: "Paused (Low Disk)" };
+      }
+      return {
+        status: "paused",
+        label:
+          brainStatus.pauseMode === "paused_all"
+            ? "Paused (Everything)"
+            : "Paused (Processing)",
+      };
+    case "forced_update_required":
+      return { status: "update_required", label: "Update Required" };
+    case "accountless_local":
+    default:
+      return { status: "ok", label: "Local Only" };
+  }
+}
+
+function renderBrainGlobalBanners(brainStatus: BrainRuntimeUiStatus | undefined): HTMLElement[] {
+  if (!brainStatus) {
+    return [];
+  }
+  const banners: HTMLElement[] = [];
+
+  if (brainStatus.forcedUpdate || brainStatus.leaseState === "forced_update_required") {
+    const banner = document.createElement("div");
+    banner.className = "banner danger";
+    banner.setAttribute("role", "alert");
+    banner.dataset["brainBanner"] = "forced-update-426";
+
+    const title = document.createElement("div");
+    title.className = "banner-title";
+    title.textContent = "Update Required (426)";
+
+    const body = document.createElement("div");
+    body.className = "banner-body";
+    const minVer = brainStatus.forcedUpdate?.minSupportedVersion ?? "latest";
+    const reason =
+      brainStatus.forcedUpdate?.reason ??
+      "This version of Mnevie Messaging Connector must be updated before syncing.";
+    body.textContent = `Minimum supported version: ${minVer}. ${reason}`;
+
+    const actions = document.createElement("div");
+    actions.className = "banner-actions";
+    const updateBtn = document.createElement("button");
+    updateBtn.type = "button";
+    updateBtn.className = "btn primary";
+    updateBtn.textContent = "Check for Updates";
+    updateBtn.dataset["focusKey"] = "brain:forced-update-check";
+    updateBtn.addEventListener("click", () => {
+      void bridge.checkForUpdates().then(handleBridgeStateUpdate).catch(reportAsyncUiError);
+    });
+    actions.appendChild(updateBtn);
+    banner.append(title, body, actions);
+    banners.push(banner);
+  }
+
+  if (brainStatus.leaseState === "confirmed_another_holder") {
+    const banner = document.createElement("div");
+    banner.className = "banner danger";
+    banner.setAttribute("role", "alert");
+    banner.dataset["brainBanner"] = "another-holder";
+
+    const title = document.createElement("div");
+    title.className = "banner-title";
+    title.textContent = "Another Device Holds the Writer Lease";
+
+    const body = document.createElement("div");
+    body.className = "banner-body";
+    const holder = brainStatus.holderDeviceLabel ?? "Another device";
+    body.textContent = `${holder} holds the active writer lease. Capture and processing are stopped; this Vault is read-only.`;
+    banner.append(title, body);
+    banners.push(banner);
+  }
+
+  if (brainStatus.lowDiskSpace) {
+    const banner = document.createElement("div");
+    banner.className = "banner warn";
+    banner.setAttribute("role", "alert");
+    banner.dataset["brainBanner"] = "low-disk-space";
+
+    const title = document.createElement("div");
+    title.className = "banner-title";
+    title.textContent = "Low Disk Space — Capture Paused";
+
+    const body = document.createElement("div");
+    body.className = "banner-body";
+    body.textContent =
+      brainStatus.systemWarningMessage ??
+      "Disk space is critically low. Capture paused safely at last durable commit without deleting queued evidence.";
+    banner.append(title, body);
+    banners.push(banner);
+  }
+
+  if (brainStatus.emailQuota && (brainStatus.emailQuota.warning || brainStatus.emailQuota.exceeded)) {
+    const banner = document.createElement("div");
+    banner.className = brainStatus.emailQuota.exceeded ? "banner danger" : "banner warn";
+    banner.setAttribute("role", "status");
+    banner.dataset["brainBanner"] = "email-quota-warning";
+
+    const title = document.createElement("div");
+    title.className = "banner-title";
+    title.textContent = brainStatus.emailQuota.exceeded
+      ? "Email Forwarding Daily Quota Reached"
+      : "Email Forwarding Daily Quota Warning";
+
+    const body = document.createElement("div");
+    body.className = "banner-body";
+    body.textContent = `Daily email forwarding usage: ${brainStatus.emailQuota.used} / ${brainStatus.emailQuota.limit}.`;
+    banner.append(title, body);
+    banners.push(banner);
+  }
+
+  return banners;
+}
+
+function renderBrainRuntimeCard(brainStatus: BrainRuntimeUiStatus): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.dataset["brainCard"] = "runtime-status";
+
+  const header = document.createElement("div");
+  header.className = "card-header";
+  const titleWrap = document.createElement("div");
+  const h2 = document.createElement("h2");
+  h2.textContent = "Personal Brain Runtime";
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent = "Session Broker connection, writer lease authority, and pause controls.";
+  titleWrap.append(h2, sub);
+
+  const badges = document.createElement("div");
+  badges.className = "row";
+  const connBadgeInfo = getBrokerConnectionBadge(brainStatus);
+  const connBadge = createBadge(connBadgeInfo.status, connBadgeInfo.label);
+  connBadge.dataset["brainBadge"] = "connection";
+  const leaseBadgeInfo = getLeaseStateBadge(brainStatus);
+  const leaseBadge = createBadge(leaseBadgeInfo.status, leaseBadgeInfo.label);
+  leaseBadge.dataset["brainBadge"] = "lease";
+  badges.append(connBadge, leaseBadge);
+
+  header.append(titleWrap, badges);
+  card.appendChild(header);
+
+  const grid = document.createElement("div");
+  grid.className = "grid";
+
+  const metrics: Array<{ key: string; label: string; value: string }> = [
+    {
+      key: "last-processed",
+      label: "Last Processed",
+      value: brainStatus.lastProcessedAtIso
+        ? formatShortRouteTimestamp(brainStatus.lastProcessedAtIso)
+        : "Never",
+    },
+    {
+      key: "live-queued",
+      label: "Live Backlog",
+      value: String(brainStatus.liveQueued),
+    },
+    {
+      key: "backfill-queued",
+      label: "Backfill Backlog",
+      value: String(brainStatus.backfillQueued),
+    },
+    {
+      key: "scheduler",
+      label: "Scheduler",
+      value:
+        brainStatus.pauseMode !== "active"
+          ? brainStatus.pauseMode === "paused_all"
+            ? "Paused (All)"
+            : "Paused (Processing)"
+          : brainStatus.schedulerThrottled
+            ? brainStatus.onBattery
+              ? "Throttled (Battery)"
+              : "Throttled (Load)"
+            : "Normal",
+    },
+  ];
+
+  for (const item of metrics) {
+    const metric = document.createElement("div");
+    metric.className = "metric";
+    metric.dataset["brainMetric"] = item.key;
+    const lbl = document.createElement("div");
+    lbl.className = "label";
+    lbl.textContent = item.label;
+    const val = document.createElement("div");
+    val.className = "val";
+    val.textContent = item.value;
+    metric.append(lbl, val);
+    grid.appendChild(metric);
+  }
+  card.appendChild(grid);
+
+  if (brainStatus.systemWarningMessage && !brainStatus.lowDiskSpace) {
+    const warnNote = document.createElement("div");
+    warnNote.className = "sub";
+    warnNote.style.marginBottom = "10px";
+    warnNote.textContent = brainStatus.systemWarningMessage;
+    card.appendChild(warnNote);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "row";
+  const controlsDisabled =
+    !bridge.brain?.setPauseMode ||
+    brainStatus.leaseState === "confirmed_another_holder" ||
+    brainStatus.leaseState === "forced_update_required";
+
+  const triggerPauseMode = (nextMode: BrainPauseMode) => {
+    const fn = bridge.brain?.setPauseMode;
+    if (typeof fn !== "function") {
+      return;
+    }
+    void fn(nextMode).then(handleBridgeStateUpdate).catch(reportAsyncUiError);
+  };
+
+  const pauseProcBtn = document.createElement("button");
+  pauseProcBtn.type = "button";
+  pauseProcBtn.className =
+    brainStatus.pauseMode === "paused_processing" ? "btn primary" : "btn";
+  pauseProcBtn.textContent =
+    brainStatus.pauseMode === "paused_processing"
+      ? "Resume processing"
+      : "Pause processing";
+  pauseProcBtn.disabled = controlsDisabled;
+  pauseProcBtn.dataset["focusKey"] = "brain:pause-processing";
+  pauseProcBtn.dataset["brainAction"] = "pause-processing";
+  pauseProcBtn.addEventListener("click", () => {
+    triggerPauseMode(
+      brainStatus.pauseMode === "paused_processing" ? "active" : "paused_processing",
+    );
+  });
+
+  const pauseAllBtn = document.createElement("button");
+  pauseAllBtn.type = "button";
+  pauseAllBtn.className =
+    brainStatus.pauseMode === "paused_all" ? "btn primary" : "btn danger";
+  pauseAllBtn.textContent =
+    brainStatus.pauseMode === "paused_all"
+      ? "Resume everything"
+      : "Pause everything";
+  pauseAllBtn.disabled = controlsDisabled;
+  pauseAllBtn.dataset["focusKey"] = "brain:pause-everything";
+  pauseAllBtn.dataset["brainAction"] = "pause-everything";
+  pauseAllBtn.addEventListener("click", () => {
+    triggerPauseMode(brainStatus.pauseMode === "paused_all" ? "active" : "paused_all");
+  });
+
+  actions.append(pauseProcBtn, pauseAllBtn);
+  card.appendChild(actions);
+  return card;
+}
+
 function renderOverviewView(state: AppUiState): DocumentFragment {
   const frag = document.createDocumentFragment();
 
@@ -845,6 +1137,10 @@ function renderOverviewView(state: AppUiState): DocumentFragment {
   titleWrap.append(h1, sub);
   header.appendChild(titleWrap);
   frag.appendChild(header);
+
+  if (state.brainStatus) {
+    frag.appendChild(renderBrainRuntimeCard(state.brainStatus));
+  }
 
   const inHeading = document.createElement("div");
   inHeading.className = "section-heading";
@@ -2186,6 +2482,11 @@ function render(state: AppUiState): void {
     const bannerMessage = uiTransientError ?? state.lastError ?? "";
     globalErr.textContent = bannerMessage;
     globalErr.classList.toggle("hidden", !bannerMessage);
+  }
+
+  const brainBannersHost = document.getElementById("brain-global-banners");
+  if (brainBannersHost) {
+    brainBannersHost.replaceChildren(...renderBrainGlobalBanners(state.brainStatus));
   }
 
   renderSidebar(state);

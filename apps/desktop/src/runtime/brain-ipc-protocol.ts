@@ -15,10 +15,17 @@ import type {
   ConnectorDirection,
   PlatformKind,
 } from "@mnevie/connector-core/ui";
+import type { JobQueueMode } from "@mnevie/brain-ports";
 import type {
   AddDestinationInput,
   AppUiState,
+  BrainPauseMode,
+  BrainRuntimeUiStatus,
+  BrokerConnectionStatus,
+  EmailDailyQuotaStatus,
+  LeaseMachineState,
 } from "../ui/ipc-types.js";
+import type { SystemResourceSample } from "./system-resource-monitor.js";
 
 const require = createRequire(import.meta.url);
 
@@ -284,6 +291,15 @@ export interface BrainInitConfig {
   deviceId?: string;
   vaultDir?: string;
   vaultId?: string;
+  brainVersion?: string;
+  protocolVersion?: string;
+  brokerBaseUrl?: string;
+  authToken?: string;
+  signedInUserId?: string | null;
+  persistStatePath?: string;
+  minCaptureDiskBytes?: number;
+  initialOnBattery?: boolean;
+  upgradeUrl?: string;
 }
 
 export interface BrainVaultStatsSnapshot {
@@ -295,6 +311,46 @@ export interface BrainVaultStatsSnapshot {
   writerGeneration: number;
   committedEvidenceCount: number;
   captureCursors: Record<string, string>;
+  connectionStatus: BrokerConnectionStatus;
+  reconnectAttempt: number;
+  leaseState: LeaseMachineState;
+  holderDeviceLabel: string | null;
+  pauseMode: BrainPauseMode;
+  effectiveQueueMode: JobQueueMode;
+  lowDiskSpace: boolean;
+  freeDiskBytes: number | null;
+  schedulerThrottled: boolean;
+  onBattery: boolean;
+  systemWarningMessage: string | null;
+  forcedUpdate: {
+    minSupportedVersion: string;
+    reason: string;
+    upgradeUrl?: string;
+  } | null;
+  lastProcessedAtIso: string | null;
+  liveQueued: number;
+  backfillQueued: number;
+  emailQuota: EmailDailyQuotaStatus | null;
+}
+
+export function toBrainRuntimeUiStatus(stats: BrainVaultStatsSnapshot): BrainRuntimeUiStatus {
+  return {
+    connectionStatus: stats.connectionStatus,
+    reconnectAttempt: stats.reconnectAttempt,
+    leaseState: stats.leaseState,
+    holderDeviceLabel: stats.holderDeviceLabel,
+    pauseMode: stats.pauseMode,
+    lowDiskSpace: stats.lowDiskSpace,
+    freeDiskBytes: stats.freeDiskBytes,
+    schedulerThrottled: stats.schedulerThrottled,
+    onBattery: stats.onBattery,
+    systemWarningMessage: stats.systemWarningMessage,
+    forcedUpdate: stats.forcedUpdate ? { ...stats.forcedUpdate } : null,
+    lastProcessedAtIso: stats.lastProcessedAtIso,
+    liveQueued: stats.liveQueued,
+    backfillQueued: stats.backfillQueued,
+    emailQuota: stats.emailQuota ? { ...stats.emailQuota } : null,
+  };
 }
 
 export type MainToBrainMessage =
@@ -309,6 +365,34 @@ export type MainToBrainMessage =
       mode: VaultCaptureLeaseStatus;
       writerGeneration?: number;
     }
+  | { type: "set_pause_mode"; requestId: string; pauseMode: BrainPauseMode }
+  | {
+      type: "update_system_resources";
+      requestId: string;
+      sample: Partial<SystemResourceSample> | null;
+    }
+  | {
+      type: "configure_broker_session";
+      requestId: string;
+      signedInUserId?: string | null;
+      brokerBaseUrl?: string | null;
+      authToken?: string | null;
+      connect?: boolean;
+      takeover?: boolean;
+      releaseLease?: boolean;
+    }
+  | {
+      type: "set_email_quota_status";
+      requestId: string;
+      quota: EmailDailyQuotaStatus | null;
+    }
+  | {
+      type: "record_processed_event";
+      requestId: string;
+      processedAtIso?: string;
+      liveQueued?: number;
+      backfillQueued?: number;
+    }
   | { type: "tunnel_vault_capture_request"; requestId: string; message: VaultCapturePortRequestMessage }
   | { type: "stop"; requestId: string };
 
@@ -317,6 +401,7 @@ export type BrainToMainMessage =
   | { type: "pong"; requestId: string }
   | { type: "rpc_result"; requestId: string; data?: unknown }
   | { type: "rpc_error"; requestId: string; errorCode: string; message: string }
+  | { type: "brain_status_changed"; stats: BrainVaultStatsSnapshot }
   | { type: "tunnel_vault_capture_response"; message: VaultCapturePortResponseMessage }
   | { type: "error"; errorCode: string; message?: string };
 
@@ -399,6 +484,16 @@ export type MainToConnectorMessage =
       message: VaultCapturePortResponseMessage;
       disconnected?: boolean;
     }
+  | {
+      type: "set_brain_status";
+      requestId: string;
+      brainStatus: BrainRuntimeUiStatus;
+    }
+  | {
+      type: "set_brain_pause_mode";
+      requestId: string;
+      pauseMode: BrainPauseMode;
+    }
   | { type: "stop"; requestId: string };
 
 export type ConnectorToMainMessage =
@@ -407,6 +502,7 @@ export type ConnectorToMainMessage =
   | { type: "rpc_result"; requestId: string; data?: unknown }
   | { type: "rpc_error"; requestId: string; errorCode: string; message: string }
   | { type: "ui_state"; state: AppUiState }
+  | { type: "brain_pause_mode_requested"; pauseMode: BrainPauseMode }
   | { type: "tunnel_vault_capture_request"; message: VaultCapturePortRequestMessage }
   | { type: "error"; errorCode: string; message?: string };
 
