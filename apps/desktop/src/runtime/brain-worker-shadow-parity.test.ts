@@ -101,6 +101,7 @@ function makeUsage(model = "gemini-2.5-flash"): InferenceUsage {
 }
 
 class DeterministicShadowInferencePort implements InferencePort {
+  readonly provider = "vertex" as const;
   agentTurnCalls = 0;
   structuredCalls = 0;
   entailmentCalls = 0;
@@ -1021,6 +1022,8 @@ describe("MNE-683 BrainWorker Dual-Run Shadow Parity & Portable Brain-Actions", 
                 text: "done",
                 toolCalls: [{ callId: "tc-1", toolName: "propose_action", arguments: {} }],
                 finishReason: "tool_calls",
+                structuredPlanningError: "schema_mismatch_retry",
+                toolCallRejection: "none",
                 usage: makeUsage("gpt-4o-mini"),
               }),
               { status: 200, headers: { "content-type": "application/json" } },
@@ -1069,6 +1072,7 @@ describe("MNE-683 BrainWorker Dual-Run Shadow Parity & Portable Brain-Actions", 
       },
     });
 
+    expect(adapter.provider).toBe("vertex");
     expect(adapter.isConfigured()).toBe(true);
     expect(await adapter.ping()).toBe(true);
 
@@ -1089,6 +1093,8 @@ describe("MNE-683 BrainWorker Dual-Run Shadow Parity & Portable Brain-Actions", 
       ],
     });
     expect(turn.toolCalls).toHaveLength(1);
+    expect(turn.structuredPlanningError).toBe("schema_mismatch_retry");
+    expect(turn.toolCallRejection).toBe("none");
 
     const nli = await adapter.evaluateEntailment({
       sourceText: "Alice has a dentist appointment",
