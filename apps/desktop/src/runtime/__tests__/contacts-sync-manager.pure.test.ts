@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { type ParentPortLike } from "../brain-ipc-protocol.js";
+import { createBrainWorkerController } from "../brain-worker.js";
+import { BrainWorkerHost } from "../brain-worker-host.js";
 import {
   ContactsSyncManager,
   normalizeCloudContactsChangePayload,
@@ -232,6 +235,162 @@ describe("ContactsSyncManager & Cloud contacts_change normalization (MNE-678)", 
         birthday: "1993-09-13",
       });
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects malformed consecutive-dot or leading-dot emails in normalizeCloudContactsChangePayload", () => {
+    const obs = normalizeCloudContactsChangePayload({
+      itemId: "item-bad-email",
+      occurredAt: "2026-12-09T10:10:00.000Z",
+      payload: {
+        changeType: "manual_people_edit",
+        personId: "00000000-0000-4000-8000-000000000099",
+        name: "Bad Email Check",
+        preferredEmail: "bad..dot@example.invalid",
+      },
+    });
+    expect(obs).toEqual({
+      kind: "contacts_change",
+      itemId: "item-bad-email",
+      occurredAt: "2026-12-09T10:10:00.000Z",
+      personId: "00000000-0000-4000-8000-000000000099",
+      displayName: "Bad Email Check",
+      emails: [],
+      phones: [],
+    });
+
+    const patchObs = normalizeCloudContactsChangePayload({
+      itemId: "item-bad-patch",
+      occurredAt: "2026-12-09T10:11:00.000Z",
+      payload: {
+        changeType: "outbound_contact_update_executed",
+        personId: "00000000-0000-4000-8000-000000000099",
+        patches: [
+          { field: "email", operation: "add", value: ".leading@example.invalid" },
+          { field: "email", operation: "add", value: "valid.email@example.invalid" },
+        ],
+      },
+    });
+    expect(patchObs?.emails).toEqual(["valid.email@example.invalid"]);
+  });
+
+  it("starts ContactsSyncManager on configure_broker_session and wires default adapter in brain-worker", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "mnevie-bw-contacts-"));
+    const hostMsgs = new Set<(m: unknown) => void>();
+    const workerMsgs = new Set<(ev: { data: unknown; ports?: unknown[] }) => void>();
+    let syncHits = 0;
+
+    const workerPort: ParentPortLike = {
+      postMessage(msg) {
+        queueMicrotask(() => {
+          for (const fn of hostMsgs) fn(msg);
+        });
+      },
+      on(_ev, fn) {
+        workerMsgs.add(fn);
+      },
+      off(_ev, fn) {
+        workerMsgs.delete(fn);
+      },
+    };
+
+    const nativeAdapter: ContactsSyncNativeAdapter = {
+      loadFullContacts: vi.fn(async () => ({
+        status: "authorized",
+        contacts: [
+          {
+            externalContactId: "apple-bw-1",
+            providerVersion: "v1",
+            displayName: "Nora Worker",
+            emails: [{ value: "nora.worker@example.invalid", isPrimary: true }],
+            phones: [],
+            addresses: [],
+          },
+        ],
+      })),
+      applyContactPatch: vi.fn(async () => ({
+        status: "authorized",
+        applied: true,
+        conflict: false,
+        currentVersion: "v1",
+        errorCode: null,
+      })),
+    };
+
+    const fetchMock = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input);
+      if (url.endsWith("/api/mobile/contacts/sync")) {
+        syncHits += 1;
+        return new Response(
+          JSON.stringify({
+            syncedAt: "2026-12-09T12:10:00.000Z",
+            nextSyncCursor: "apple:bw-dev:2026-12-09T12:10:00.000Z",
+            matchedCount: 1,
+            createdCount: 0,
+            mergedMatchCandidateCount: 0,
+            updatedPeople: [],
+            pendingOutboundProposals: [],
+            deletedExternalIds: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    const controller = createBrainWorkerController(workerPort, {
+      contactsSyncAdapter: nativeAdapter,
+      contactsSyncPollIntervalMs: 15,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    const host = new BrainWorkerHost({
+      transport: {
+        pid: 99999,
+        postMessage(msg, ports) {
+          const clonedPorts = ports ? [...ports] : undefined;
+          queueMicrotask(() => {
+            for (const fn of workerMsgs) fn({ data: msg, ports: clonedPorts });
+          });
+        },
+        onMessage(fn) {
+          hostMsgs.add(fn);
+          return () => hostMsgs.delete(fn);
+        },
+        onExit() {
+          return () => {};
+        },
+        kill() {
+          controller.dispose();
+          return true;
+        },
+      },
+    });
+
+    try {
+      await host.init({
+        deviceId: "bw-dev-1",
+        vaultDir: tmpDir,
+      });
+      expect(syncHits).toBe(0);
+
+      await host.configureBrokerSession({
+        signedInUserId: "user-1",
+        brokerBaseUrl: "https://api.example.invalid",
+        authToken: "synthetic-bearer-token",
+      });
+
+      await vi.waitFor(
+        () => {
+          expect(syncHits).toBeGreaterThanOrEqual(1);
+        },
+        { timeout: 2000 },
+      );
+
+      // Signing out stops periodic contacts sync cleanly
+      await host.configureBrokerSession({ signedInUserId: null });
+    } finally {
+      controller.dispose();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

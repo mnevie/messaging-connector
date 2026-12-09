@@ -130,7 +130,8 @@ export interface ContactsSyncRunResult {
   outboundFailedCount: number;
 }
 
-const SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SIMPLE_EMAIL_REGEX =
+  /^(?!.*\.\.)[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$/;
 
 /**
  * Normalizes Cloud `pending_inbox_items` payloads (`kind: "contacts_change"`, e.g. from
@@ -376,6 +377,10 @@ export class ContactsSyncManager {
     this.timer = setInterval(() => {
       void this.syncNow().catch(() => {});
     }, this.pollIntervalMs);
+  }
+
+  isRunning(): boolean {
+    return this.timer !== null && !this.disposed;
   }
 
   stop(): void {

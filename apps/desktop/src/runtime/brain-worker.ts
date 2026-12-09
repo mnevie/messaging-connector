@@ -106,11 +106,34 @@ export interface BrainWorkerControllerDeps {
   }) => Promise<{ writerGeneration: number }>;
   replayPendingInbox?: (afterSeq: number) => Promise<void> | void;
   contactsSyncAdapter?: ContactsSyncNativeAdapter;
+  contactsSyncPollIntervalMs?: number;
   onContactsChangeObservation?: (observation: ContactsChangeObservation) => Promise<void> | void;
 }
 
 export interface BrainWorkerCaptureWithAttachmentsResult extends VaultCaptureDetailedResult {
   retentions: AttachmentRetentionRecord[];
+}
+
+async function loadDefaultMacOsContactsSyncAdapter(options: {
+  ledgerPath?: string;
+} = {}): Promise<ContactsSyncNativeAdapter | undefined> {
+  if (getPlatformKind() !== "macos") {
+    return undefined;
+  }
+  try {
+    const pkg = ["@mnevie", "incoming-apple-messages"].join("/");
+    const mod = (await import(pkg)) as {
+      MacOsContactsAdapter?: new (opts?: { ledgerPath?: string }) => ContactsSyncNativeAdapter;
+    };
+    if (typeof mod.MacOsContactsAdapter !== "function") {
+      return undefined;
+    }
+    return new mod.MacOsContactsAdapter({
+      ...(options.ledgerPath ? { ledgerPath: options.ledgerPath } : {}),
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 export interface BrainWorkerController {
@@ -550,6 +573,9 @@ export function createBrainWorkerController(
       cloudBaseUrl: cfg.brokerBaseUrl,
       authToken: cfg.authToken,
       stateFilePath: cfg.vaultDir ? path.join(cfg.vaultDir, "apple-contacts-sync-state.json") : undefined,
+      ...(deps.contactsSyncPollIntervalMs !== undefined
+        ? { pollIntervalMs: deps.contactsSyncPollIntervalMs }
+        : {}),
       nativeAdapter: deps.contactsSyncAdapter,
       fetchImpl: deps.fetchImpl,
       now: nowFn,
@@ -570,6 +596,17 @@ export function createBrainWorkerController(
     });
     if (cfg.brokerBaseUrl && cfg.authToken && deps.contactsSyncAdapter) {
       contactsSyncManager.start();
+    } else if (cfg.brokerBaseUrl && cfg.authToken && !deps.contactsSyncAdapter) {
+      void loadDefaultMacOsContactsSyncAdapter({
+        ledgerPath: cfg.vaultDir ? path.join(cfg.vaultDir, "apple-contact-executions.json") : undefined,
+      }).then((adapter) => {
+        if (adapter && !disposed) {
+          contactsSyncManager?.configure({ nativeAdapter: adapter });
+          if (brokerConfigured) {
+            contactsSyncManager?.start();
+          }
+        }
+      });
     }
 
     unsubLease = leaseStateMachine.onChange(() => {
@@ -1562,6 +1599,7 @@ export function createBrainWorkerController(
       case "configure_broker_session": {
         if (msg.signedInUserId === null) {
           brokerConfigured = false;
+          contactsSyncManager?.stop();
           await connectionManager.disconnect({ releaseLease: Boolean(msg.releaseLease) });
           leaseStateMachine.onSignedOut();
         } else {
@@ -1583,7 +1621,21 @@ export function createBrainWorkerController(
             brokerConfigured = true;
             await connectionManager.start({ takeover: Boolean(msg.takeover) });
           } else if (msg.connect === false) {
+            contactsSyncManager?.stop();
             await connectionManager.disconnect({ releaseLease: Boolean(msg.releaseLease) });
+          }
+          if (brokerConfigured && msg.connect !== false) {
+            if (!deps.contactsSyncAdapter) {
+              const adapter = await loadDefaultMacOsContactsSyncAdapter({
+                ledgerPath: vaultDir
+                  ? path.join(vaultDir, "apple-contact-executions.json")
+                  : undefined,
+              });
+              if (adapter && !disposed) {
+                contactsSyncManager?.configure({ nativeAdapter: adapter });
+              }
+            }
+            contactsSyncManager?.start();
           }
         }
         const stats = await buildStats();
