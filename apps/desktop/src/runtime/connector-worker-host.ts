@@ -62,12 +62,17 @@ export interface ConnectorWorkerHostOptions {
   transport: WorkerProcessTransport;
   handlers?: ConnectorWorkerHostHandlers;
   rpcTimeoutMs?: number;
+  initTimeoutMs?: number;
 }
+
+const DEFAULT_CONNECTOR_RPC_TIMEOUT_MS = 30_000;
+const DEFAULT_CONNECTOR_INIT_TIMEOUT_MS = 90_000;
 
 export class ConnectorWorkerHost {
   private readonly transport: WorkerProcessTransport;
   private readonly handlers: ConnectorWorkerHostHandlers;
   private readonly rpcTimeoutMs: number;
+  private readonly initTimeoutMs: number;
   private readonly pendingRpcs = new Map<
     string,
     {
@@ -93,7 +98,9 @@ export class ConnectorWorkerHost {
   constructor(options: ConnectorWorkerHostOptions) {
     this.transport = options.transport;
     this.handlers = options.handlers ?? {};
-    this.rpcTimeoutMs = options.rpcTimeoutMs ?? 30_000;
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_CONNECTOR_RPC_TIMEOUT_MS;
+    this.initTimeoutMs =
+      options.initTimeoutMs ?? options.rpcTimeoutMs ?? DEFAULT_CONNECTOR_INIT_TIMEOUT_MS;
     this.workerPid = options.transport.pid;
 
     this.readyPromise = new Promise((resolve, reject) => {
@@ -241,7 +248,7 @@ export class ConnectorWorkerHost {
     }
   }
 
-  async waitUntilReady(timeoutMs = this.rpcTimeoutMs): Promise<{ pid: number }> {
+  async waitUntilReady(timeoutMs = this.initTimeoutMs): Promise<{ pid: number }> {
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       return await Promise.race([
@@ -264,11 +271,15 @@ export class ConnectorWorkerHost {
   }
 
   async init(options: ConnectorWorkerInitOptions = {}): Promise<AppUiState> {
-    const state = await this.callRpc<AppUiState>((requestId) => ({
-      type: "init",
-      requestId,
-      options,
-    }));
+    const state = await this.callRpc<AppUiState>(
+      (requestId) => ({
+        type: "init",
+        requestId,
+        options,
+      }),
+      undefined,
+      this.initTimeoutMs,
+    );
     this.latestUiState = state;
     return state;
   }
@@ -453,6 +464,7 @@ export interface SplitDesktopRuntimeOptions {
   };
   useTunnelForVaultCapture?: boolean;
   rpcTimeoutMs?: number;
+  initTimeoutMs?: number;
 }
 
 export interface SplitDesktopRuntimeHandle {
@@ -480,13 +492,14 @@ export async function startSplitDesktopRuntime(
 
   const useTunnel = Boolean(options.useTunnelForVaultCapture);
 
-  let currentBrain!: BrainWorkerHost;
-  let currentConnector!: ConnectorWorkerHost;
+  let currentBrain: BrainWorkerHost | undefined;
+  let currentConnector: ConnectorWorkerHost | undefined;
 
   const spawnBrain = async (initCfg?: BrainInitConfig): Promise<BrainWorkerHost> => {
     const host = new BrainWorkerHost({
       transport: createBrainTransport(),
       rpcTimeoutMs: options.rpcTimeoutMs,
+      initTimeoutMs: options.initTimeoutMs,
       handlers: {
         onTunnelVaultCaptureResponse: (message) => {
           if (currentConnector?.isAlive()) {
@@ -507,9 +520,14 @@ export async function startSplitDesktopRuntime(
         },
       },
     });
-    await host.waitUntilReady();
-    await host.init(initCfg ?? options.brainInit ?? {});
-    return host;
+    try {
+      await host.waitUntilReady();
+      await host.init(initCfg ?? options.brainInit ?? {});
+      return host;
+    } catch (err) {
+      host.dispose();
+      throw err;
+    }
   };
 
   const spawnConnector = async (
@@ -518,6 +536,7 @@ export async function startSplitDesktopRuntime(
     const host = new ConnectorWorkerHost({
       transport: createConnectorTransport(),
       rpcTimeoutMs: options.rpcTimeoutMs,
+      initTimeoutMs: options.initTimeoutMs,
       handlers: {
         onTunnelVaultCaptureRequest: (message) => {
           if (currentBrain?.isAlive()) {
@@ -539,16 +558,21 @@ export async function startSplitDesktopRuntime(
         },
       },
     });
-    await host.waitUntilReady();
-    await host.init({
-      ...(initOpts ?? options.connectorInit ?? {}),
-      useTunnelForVaultCapture: useTunnel,
-    });
-    return host;
+    try {
+      await host.waitUntilReady();
+      await host.init({
+        ...(initOpts ?? options.connectorInit ?? {}),
+        useTunnelForVaultCapture: useTunnel,
+      });
+      return host;
+    } catch (err) {
+      host.dispose();
+      throw err;
+    }
   };
 
   const bridgeChannel = async (): Promise<void> => {
-    if (useTunnel) {
+    if (useTunnel || !currentBrain || !currentConnector) {
       return;
     }
     const { rawPort1, rawPort2 } = createChannelPair();
@@ -556,16 +580,21 @@ export async function startSplitDesktopRuntime(
     await currentConnector.attachVaultCapturePort(rawPort2);
   };
 
-  currentBrain = await spawnBrain();
-  currentConnector = await spawnConnector();
-  await bridgeChannel();
+  try {
+    currentBrain = await spawnBrain();
+    currentConnector = await spawnConnector();
+    await bridgeChannel();
+  } catch (err) {
+    await Promise.allSettled([currentConnector?.stop(), currentBrain?.stop()]);
+    throw err;
+  }
 
   return {
     get brain() {
-      return currentBrain;
+      return currentBrain!;
     },
     get connector() {
-      return currentConnector;
+      return currentConnector!;
     },
     rebridgeVaultCaptureChannel: bridgeChannel,
     async respawnBrain(initConfig?: BrainInitConfig): Promise<BrainWorkerHost> {
@@ -583,7 +612,7 @@ export async function startSplitDesktopRuntime(
       return nextConnector;
     },
     async stop(): Promise<void> {
-      await Promise.allSettled([currentConnector.stop(), currentBrain.stop()]);
+      await Promise.allSettled([currentConnector?.stop(), currentBrain?.stop()]);
     },
   };
 }

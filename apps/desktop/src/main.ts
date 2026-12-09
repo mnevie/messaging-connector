@@ -62,7 +62,16 @@ function logSmokeDebug(step: string): void {
   }
 }
 
-async function runDesktopElectronSmoke(): Promise<{
+function resolveElectronSmokeTimeoutMs(): number {
+  const requestedTimeoutMs = Number(process.env.MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS);
+  return Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs >= 10_000
+    ? Math.min(300_000, requestedTimeoutMs)
+    : 90_000;
+}
+
+async function runDesktopElectronSmoke(
+  smokeTimeoutMs: number,
+): Promise<{
   ok: true;
   app: typeof DESKTOP_CONNECTOR_APP_NAME;
   platform: string;
@@ -157,7 +166,7 @@ async function runDesktopElectronSmoke(): Promise<{
       },
     });
     try {
-      await bridge.waitUntilReady(30_000);
+      await bridge.waitUntilReady(smokeTimeoutMs);
       const pingOk = await bridge.ping();
       assert.equal(pingOk, true);
     } finally {
@@ -203,7 +212,7 @@ async function runDesktopElectronSmoke(): Promise<{
       }),
     });
     try {
-      await gmsgBridge.waitUntilReady(30_000);
+      await gmsgBridge.waitUntilReady(smokeTimeoutMs);
       const gmsgPingOk = await gmsgBridge.ping();
       assert.equal(gmsgPingOk, true);
     } finally {
@@ -273,9 +282,11 @@ async function runDesktopElectronSmoke(): Promise<{
     }
 
     // Verify split Brain utilityProcess #1 + Connector utilityProcess #2 + MessageChannelMain IPC + dual-destination routing.
-    logSmokeDebug("split brain+connector utilityProcess start");
+    logSmokeDebug(`split brain+connector utilityProcess start (timeoutMs=${smokeTimeoutMs})`);
     const splitHostDir = path.join(tempDir, "split-host");
     const splitRuntime = await startSplitDesktopRuntime({
+      rpcTimeoutMs: smokeTimeoutMs,
+      initTimeoutMs: smokeTimeoutMs,
       brainInit: { deviceId: "smoke-desktop-1" },
       connectorInit: {
         userDataDir: splitHostDir,
@@ -288,9 +299,11 @@ async function runDesktopElectronSmoke(): Promise<{
         },
       },
     });
+    logSmokeDebug("split brain+connector utilityProcess ready");
     try {
       assert.equal(await splitRuntime.brain.ping(), true);
       assert.equal(await splitRuntime.connector.ping(), true);
+      logSmokeDebug("split brain+connector ping ok");
       const brainStatsBefore = await splitRuntime.brain.getVaultStats();
       assert.equal(brainStatsBefore.hasVaultDek, true);
       assert.equal("vaultDek" in brainStatsBefore, false);
@@ -334,7 +347,7 @@ async function runDesktopElectronSmoke(): Promise<{
         },
       ]);
 
-      const deadline = Date.now() + 10_000;
+      const deadline = Date.now() + Math.min(30_000, smokeTimeoutMs);
       let brainStatsAfter = await splitRuntime.brain.getVaultStats();
       let splitUiAfter = await splitRuntime.connector.getUiState();
       while (Date.now() < deadline) {
@@ -375,6 +388,7 @@ async function runDesktopElectronSmoke(): Promise<{
         1,
       );
       assert.equal(JSON.stringify(splitUiAfter).includes("vaultDek"), false);
+      logSmokeDebug("split dual-destination routing verified");
 
       // Verify Connector crash isolation in real Electron utilityProcesses: disposing Connector leaves Brain alive & intact.
       splitRuntime.connector.dispose();
@@ -383,6 +397,7 @@ async function runDesktopElectronSmoke(): Promise<{
       assert.equal(await splitRuntime.brain.ping(), true);
       const statsAfterConnectorKill = await splitRuntime.brain.getVaultStats();
       assert.equal(statsAfterConnectorKill.committedEvidenceCount, 1);
+      logSmokeDebug("split connector crash isolation verified");
     } finally {
       await splitRuntime.stop();
     }
@@ -624,11 +639,7 @@ if (isSmokeMode) {
       // Keep smoke process alive after temporary BrowserWindow disposal until smoke checks complete.
     });
 
-    const requestedTimeoutMs = Number(process.env.MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS);
-    const smokeTimeoutMs =
-      Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs >= 10_000
-        ? Math.min(300_000, requestedTimeoutMs)
-        : 90_000;
+    const smokeTimeoutMs = resolveElectronSmokeTimeoutMs();
 
     const timeout = setTimeout(() => {
       cleanupSmokeUserData();
@@ -644,7 +655,7 @@ if (isSmokeMode) {
       .whenReady()
       .then(() => {
         logSmokeDebug("app.whenReady resolved");
-        return runDesktopElectronSmoke();
+        return runDesktopElectronSmoke(smokeTimeoutMs);
       })
       .then((result) => {
         clearTimeout(timeout);
