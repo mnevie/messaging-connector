@@ -310,7 +310,7 @@ describe("MNE-677 AI permissions store & desktop email forwarding IPC (pure)", (
             processedCountToday: 150,
             rotatedAt: "2026-12-09T02:05:00.000Z",
           },
-          dailyStats: {
+          todayStats: {
             dailyCap: 150,
             processedCount: 150,
             remainingToday: 0,
@@ -434,6 +434,17 @@ describe("MNE-677 AI permissions store & desktop email forwarding IPC (pure)", (
       expect(paused.ok).toBe(true);
       expect(paused.data?.paused).toBe(true);
       expect(paused.data?.excludedSenders).toEqual(["newsletter@example.com"]);
+
+      // 5. Regression: brain_status_changed (brain.applyStatus with emailQuota: null) preserves sidebar emailQuota.
+      const beforeBrainTick = service.brain.getStatus();
+      expect(beforeBrainTick.emailQuota?.exceeded).toBe(true);
+      await service.brain.applyStatus({
+        ...beforeBrainTick,
+        liveQueued: 3,
+        emailQuota: null,
+      });
+      expect(service.getUiState().brainStatus?.liveQueued).toBe(3);
+      expect(service.getUiState().brainStatus?.emailQuota).toEqual(beforeBrainTick.emailQuota);
     } finally {
       await service.stop();
     }
@@ -542,7 +553,50 @@ describe("MNE-677 AI permissions store & desktop email forwarding IPC (pure)", (
       expect(revokeLocalRes.ok).toBe(true);
       expect(revokeLocalRes.data.localApps.find((a) => a.clientId === "local-cursor")?.revokedAt).not.toBeNull();
 
-      // Come back online and revoke Cloud AI app via DELETE /api/mobile/mcp/clients/cloud-mcp-1.
+      // 2b. Even when signed-in, if Cloud settings API fails (503/network), toggling a local AI app preserves cloudOffline: true.
+      let cloudStatus = 200;
+      online = true;
+      await service.aiPermissions.grantLocalApp({
+        clientId: "local-cursor-2",
+        appName: "Cursor Offline Toggle",
+        capabilities: ["read_memories", "read_organizer"],
+      });
+      cloudStatus = 503;
+      const failFetchService = await startDesktopHostService({
+        userDataDir: makeTempDir(),
+        connectorsConfig: config,
+        platformKind: "macos",
+        fetchImpl: async (input, init) => {
+          if (cloudStatus === 503 && String(input).endsWith("/api/mobile/settings")) {
+            return new Response("unavailable", { status: 503 });
+          }
+          return fetchImpl(input, init);
+        },
+        cloudAuthResolver: async () => ({
+          authBaseUrl: "https://cloud.example.com",
+          accessToken: "bearer_cloud_tok",
+        }),
+        pluginOverrides: {
+          "@mnevie/synthetic-in": createStubIncomingPlugin("synthetic-in"),
+          "@mnevie/synthetic-mnevie": createStubOutgoingPlugin(),
+        },
+      });
+      try {
+        const failedCloudState = await failFetchService.aiPermissions.getState();
+        expect(failedCloudState.data.signedIn).toBe(true);
+        expect(failedCloudState.data.cloudOffline).toBe(true);
+        const afterLocalToggle = await failFetchService.aiPermissions.toggleLocalCapability({
+          clientId: "local-offline-only",
+          appName: "Offline Toggle App",
+          capability: "read_memories",
+          enabled: true,
+        });
+        expect(afterLocalToggle.ok).toBe(true);
+        expect(afterLocalToggle.data.signedIn).toBe(true);
+        expect(afterLocalToggle.data.cloudOffline).toBe(true);
+      } finally {
+        await failFetchService.stop();
+      }
       online = true;
       const onlineCloudRevoke = (await handlers.get("mc:ai-permissions:revoke-cloud")!(
         {},

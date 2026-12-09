@@ -2025,6 +2025,9 @@ export async function startDesktopHostService(
       updatedAt: g.updatedAt,
     }));
 
+  let lastCloudOffline = false;
+  let lastCloudError: string | null = null;
+
   const buildAiPermissionsState = async (opts?: {
     skipCloudFetch?: boolean;
   }): Promise<AiPermissionsUiState> => {
@@ -2034,17 +2037,20 @@ export async function startDesktopHostService(
 
     if (opts?.skipCloudFetch) {
       const hasAuth = (await resolveCloudAuth()) !== null;
+      const cloudOffline = !hasAuth || lastCloudOffline;
       return {
         localApps,
         cloudApps: cached.clients,
-        cloudOffline: !hasAuth,
+        cloudOffline,
         signedIn: hasAuth,
         cloudUpdatedAtIso: cached.updatedAtIso,
-        cloudError: null,
+        cloudError: cloudOffline ? lastCloudError : null,
       };
     }
 
     if (!auth) {
+      lastCloudOffline = true;
+      lastCloudError = null;
       return {
         localApps,
         cloudApps: cached.clients,
@@ -2064,13 +2070,16 @@ export async function startDesktopHostService(
         },
       });
       if (!res.ok) {
+        const errMsg = `Cloud settings returned HTTP ${res.status}`;
+        lastCloudOffline = true;
+        lastCloudError = errMsg;
         return {
           localApps,
           cloudApps: cached.clients,
           cloudOffline: true,
           signedIn: true,
           cloudUpdatedAtIso: cached.updatedAtIso,
-          cloudError: `Cloud settings returned HTTP ${res.status}`,
+          cloudError: errMsg,
         };
       }
       const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
@@ -2095,6 +2104,8 @@ export async function startDesktopHostService(
       }
       const updatedAtIso = new Date(nowFn()).toISOString();
       await aiPermissionsStore.setCachedCloudApps(cloudApps, updatedAtIso);
+      lastCloudOffline = false;
+      lastCloudError = null;
       return {
         localApps,
         cloudApps,
@@ -2104,13 +2115,16 @@ export async function startDesktopHostService(
         cloudError: null,
       };
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : "Offline";
+      lastCloudOffline = true;
+      lastCloudError = errMsg;
       return {
         localApps,
         cloudApps: cached.clients,
         cloudOffline: true,
         signedIn: true,
         cloudUpdatedAtIso: cached.updatedAtIso,
-        cloudError: err instanceof Error ? err.message : "Offline",
+        cloudError: errMsg,
       };
     }
   };
@@ -2217,7 +2231,11 @@ export async function startDesktopHostService(
         brainStatus = {
           ...nextStatus,
           forcedUpdate: nextStatus.forcedUpdate ? { ...nextStatus.forcedUpdate } : null,
-          emailQuota: nextStatus.emailQuota ? { ...nextStatus.emailQuota } : null,
+          emailQuota: nextStatus.emailQuota
+            ? { ...nextStatus.emailQuota }
+            : brainStatus.emailQuota
+              ? { ...brainStatus.emailQuota }
+              : null,
         };
         await enqueueCapturePauseSync(brainStatus);
         emitState();
