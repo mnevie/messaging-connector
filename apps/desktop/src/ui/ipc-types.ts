@@ -34,6 +34,19 @@ export interface EmailDailyQuotaStatus {
   exceeded: boolean;
 }
 
+export interface ShadowParityDiagnosticsView {
+  shadowMode: boolean;
+  shadowParityEnabled: boolean;
+  authorityMode: "cloud_legacy" | "desktop_primary";
+  liveCloudWriter: "outgoing-mnevie";
+  suppressesLiveCloudWriter: false;
+  localActionRuns?: number;
+  localShadowMutations?: number;
+  localMemoryExtractions?: number;
+  telemetryEmittedCount?: number;
+  lastShadowRunAtIso?: string | null;
+}
+
 export interface BrainRuntimeUiStatus {
   connectionStatus: BrokerConnectionStatus;
   reconnectAttempt: number;
@@ -54,6 +67,7 @@ export interface BrainRuntimeUiStatus {
   liveQueued: number;
   backfillQueued: number;
   emailQuota: EmailDailyQuotaStatus | null;
+  shadowParity?: ShadowParityDiagnosticsView;
 }
 
 export type DesktopNavView =
@@ -359,6 +373,7 @@ export interface ExportDesktopDiagnosticsResult {
     exportedAtIso: string;
     incoming: Record<string, SanitizedDiagnosticsSnapshot>;
     outgoing: Record<string, SanitizedDiagnosticsSnapshot>;
+    shadowParity?: ShadowParityDiagnosticsView;
   };
 }
 

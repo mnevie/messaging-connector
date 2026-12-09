@@ -15,6 +15,7 @@ import { getPlatformInfo } from "@mnevie/connector-kit/platform";
 import { afterEach, describe, expect, it } from "vitest";
 import localBrainOutgoingPlugin, {
   LocalBrainOutgoingInstance,
+  OutgoingLocalBrainConfigSchema,
   type LocalBrainOutgoingConfig,
 } from "./index.js";
 
@@ -396,5 +397,70 @@ describe("@mnevie/outgoing-local-brain plugin", () => {
     expect(stats.committedCount).toBe(2);
     expect(stats.pendingCount).toBe(0);
     expect(stats.cursorCheckpoint).toContain("mixed-valid-2");
+  });
+
+  it("enforces explicit shadowMode/shadowParityEnabled defaults, status snapshots, and never suppresses outgoing-mnevie", async () => {
+    const parsedDefault = OutgoingLocalBrainConfigSchema.parse({});
+    expect(parsedDefault.shadowMode).toBe(true);
+    expect(parsedDefault.shadowParityEnabled).toBe(true);
+    expect(parsedDefault.authorityMode).toBe("cloud_legacy");
+
+    const brainBundle = createInMemoryBrainPortsBundle();
+    const ctxHandle = createTestPluginContext<LocalBrainOutgoingConfig>({
+      connectorId: "local-brain",
+      config: {
+        shadowMode: true,
+        shadowParityEnabled: true,
+        authorityMode: "cloud_legacy",
+        sendVaultCaptureRequest: async (_ch, req) =>
+          await brainBundle.vaultCapture.handleCapture(req),
+      },
+    });
+    cleanups.push(() => ctxHandle.cleanup());
+
+    const instance = await LocalBrainOutgoingInstance.create(ctxHandle.context);
+    cleanups.push(() => instance.stop());
+    await instance.start();
+
+    const parity = instance.getShadowParityStatus();
+    expect(parity).toEqual({
+      shadowMode: true,
+      shadowParityEnabled: true,
+      authorityMode: "cloud_legacy",
+      liveCloudWriter: "outgoing-mnevie",
+      suppressesLiveCloudWriter: false,
+    });
+
+    const snap = assertValidConnectorSnapshot(instance.getSnapshot());
+    const modeMetric = snap.uiView.overviewCard.metrics.find((m) => m.label === "Mode");
+    expect(modeMetric?.value).toBe("Shadow (cloud_legacy)");
+
+    const sectionMetrics = snap.uiView.sections.find((s) => s.id === "vault-capture")?.blocks[0];
+    expect(sectionMetrics?.type).toBe("metrics");
+    if (sectionMetrics?.type === "metrics") {
+      expect(sectionMetrics.items).toContainEqual({ label: "Shadow Mode", value: "Enabled" });
+      expect(sectionMetrics.items).toContainEqual({ label: "Shadow Parity", value: "Enabled" });
+      expect(sectionMetrics.items).toContainEqual({
+        label: "Authority Mode",
+        value: "cloud_legacy",
+      });
+    }
+
+    const syncRes = await instance.invokeAction("sync_runtime_status", {
+      shadowMode: false,
+      shadowParityEnabled: false,
+      authorityMode: "desktop_primary",
+    });
+    expect(syncRes.ok).toBe(true);
+    expect(instance.getShadowParityStatus()).toEqual({
+      shadowMode: false,
+      shadowParityEnabled: false,
+      authorityMode: "desktop_primary",
+      liveCloudWriter: "outgoing-mnevie",
+      suppressesLiveCloudWriter: false,
+    });
+
+    const diag = await instance.exportDiagnostics();
+    SanitizedDiagnosticsSnapshotSchema.parse(diag);
   });
 });

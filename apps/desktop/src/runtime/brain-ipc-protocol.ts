@@ -24,6 +24,7 @@ import type {
   BrokerConnectionStatus,
   EmailDailyQuotaStatus,
   LeaseMachineState,
+  ShadowParityDiagnosticsView,
   VaultAccountDeletionInput,
   VaultBackupExportInput,
   VaultBackupInspectInput,
@@ -311,6 +312,9 @@ export interface BrainInitConfig {
   initialOnBattery?: boolean;
   upgradeUrl?: string;
   useSqliteVault?: boolean;
+  shadowMode?: boolean;
+  shadowParityEnabled?: boolean;
+  authorityMode?: "cloud_legacy" | "desktop_primary";
 }
 
 export interface BrainVaultStatsSnapshot {
@@ -342,6 +346,7 @@ export interface BrainVaultStatsSnapshot {
   liveQueued: number;
   backfillQueued: number;
   emailQuota: EmailDailyQuotaStatus | null;
+  shadowParity?: ShadowParityDiagnosticsView;
   lifecycle?: VaultLifecycleUiState;
 }
 
@@ -362,6 +367,7 @@ export function toBrainRuntimeUiStatus(stats: BrainVaultStatsSnapshot): BrainRun
     liveQueued: stats.liveQueued,
     backfillQueued: stats.backfillQueued,
     emailQuota: stats.emailQuota ? { ...stats.emailQuota } : null,
+    ...(stats.shadowParity ? { shadowParity: { ...stats.shadowParity } } : {}),
   };
 }
 

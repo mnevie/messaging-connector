@@ -1,4 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+  BrainAuthorityModeSchema,
+  type BrainAuthorityMode,
+} from "@mnevie/brain-ports";
 import {
   VAULT_CAPTURE_IPC_CHANNEL,
   VaultCaptureRequestSchema,
@@ -34,12 +39,36 @@ export type VaultCaptureTransport = (
   request: VaultCaptureRequest,
 ) => Promise<VaultCaptureResponse>;
 
+export const OutgoingLocalBrainConfigSchema = z.object({
+  channel: z.string().min(1).default(VAULT_CAPTURE_IPC_CHANNEL),
+  batchSize: z.number().int().min(1).max(MAX_BATCH_SIZE).default(DEFAULT_BATCH_SIZE),
+  maxPendingEvents: z.number().int().min(1).default(DEFAULT_MAX_PENDING_EVENTS),
+  sourceAccountId: z.string().min(1).default(DEFAULT_SOURCE_ACCOUNT_ID),
+  observedLeaseGeneration: z.number().int().min(1).optional(),
+  shadowMode: z.boolean().default(true),
+  shadowParityEnabled: z.boolean().default(true),
+  authorityMode: BrainAuthorityModeSchema.default("cloud_legacy"),
+});
+
+export type OutgoingLocalBrainParsedConfig = z.output<typeof OutgoingLocalBrainConfigSchema>;
+
+export interface LocalBrainShadowParityStatus {
+  shadowMode: boolean;
+  shadowParityEnabled: boolean;
+  authorityMode: BrainAuthorityMode;
+  liveCloudWriter: "outgoing-mnevie";
+  suppressesLiveCloudWriter: false;
+}
+
 export interface LocalBrainOutgoingConfig {
   channel?: string;
   batchSize?: number;
   maxPendingEvents?: number;
   sourceAccountId?: string;
   observedLeaseGeneration?: number;
+  shadowMode?: boolean;
+  shadowParityEnabled?: boolean;
+  authorityMode?: BrainAuthorityMode;
   sendVaultCaptureRequest?: VaultCaptureTransport;
   captureEndpoint?: VaultCaptureEndpoint;
   now?: () => number;
@@ -122,6 +151,9 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
   private readonly now: () => number;
 
   private observedLeaseGeneration: number | undefined;
+  private shadowMode: boolean;
+  private shadowParityEnabled: boolean;
+  private authorityMode: BrainAuthorityMode;
   private captureTransport: VaultCaptureTransport | null = null;
 
   private readonly sources = new Map<string, ManagedSourceEntry>();
@@ -142,11 +174,28 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
     config: LocalBrainOutgoingConfig,
   ) {
     this.ctx = ctx;
-    this.channel = config.channel?.trim() || VAULT_CAPTURE_IPC_CHANNEL;
-    this.batchSize = clampBatchSize(config.batchSize);
-    this.maxPendingEvents = clampMaxPendingEvents(config.maxPendingEvents);
-    this.sourceAccountId = config.sourceAccountId?.trim() || DEFAULT_SOURCE_ACCOUNT_ID;
-    this.observedLeaseGeneration = config.observedLeaseGeneration;
+    const parsed = OutgoingLocalBrainConfigSchema.parse({
+      channel: config.channel?.trim() || VAULT_CAPTURE_IPC_CHANNEL,
+      batchSize: clampBatchSize(config.batchSize),
+      maxPendingEvents: clampMaxPendingEvents(config.maxPendingEvents),
+      sourceAccountId: config.sourceAccountId?.trim() || DEFAULT_SOURCE_ACCOUNT_ID,
+      ...(config.observedLeaseGeneration !== undefined
+        ? { observedLeaseGeneration: config.observedLeaseGeneration }
+        : {}),
+      ...(config.shadowMode !== undefined ? { shadowMode: config.shadowMode } : {}),
+      ...(config.shadowParityEnabled !== undefined
+        ? { shadowParityEnabled: config.shadowParityEnabled }
+        : {}),
+      ...(config.authorityMode !== undefined ? { authorityMode: config.authorityMode } : {}),
+    });
+    this.channel = parsed.channel;
+    this.batchSize = parsed.batchSize;
+    this.maxPendingEvents = parsed.maxPendingEvents;
+    this.sourceAccountId = parsed.sourceAccountId;
+    this.observedLeaseGeneration = parsed.observedLeaseGeneration;
+    this.shadowMode = parsed.shadowMode;
+    this.shadowParityEnabled = parsed.shadowParityEnabled;
+    this.authorityMode = parsed.authorityMode;
     this.now = config.now ?? (() => Date.now());
 
     if (typeof config.sendVaultCaptureRequest === "function") {
@@ -173,6 +222,16 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
 
   getLeaseStatus(): VaultCaptureLeaseStatus {
     return this.leaseStatus;
+  }
+
+  getShadowParityStatus(): LocalBrainShadowParityStatus {
+    return {
+      shadowMode: this.shadowMode,
+      shadowParityEnabled: this.shadowParityEnabled,
+      authorityMode: this.authorityMode,
+      liveCloudWriter: "outgoing-mnevie",
+      suppressesLiveCloudWriter: false,
+    };
   }
 
   getSourceStats(sourceId: string): LocalBrainSourceStats | null {
@@ -539,6 +598,10 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
             { label: "Committed", value: String(totals.committedEvents) },
             { label: "Pending", value: String(totals.queuedEvents) },
             { label: "Lease", value: this.leaseStatus },
+            {
+              label: "Mode",
+              value: this.shadowMode ? `Shadow (${this.authorityMode})` : this.authorityMode,
+            },
           ],
           primaryAction: this.paused
             ? { actionId: "resume", label: "Resume Capture", variant: "primary" }
@@ -558,6 +621,12 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
                   { label: "Pending", value: String(totals.queuedEvents) },
                   { label: "Failed Batches", value: String(this.failedBatchesCount) },
                   { label: "Lease Status", value: this.leaseStatus },
+                  { label: "Shadow Mode", value: this.shadowMode ? "Enabled" : "Disabled" },
+                  {
+                    label: "Shadow Parity",
+                    value: this.shadowParityEnabled ? "Enabled" : "Disabled",
+                  },
+                  { label: "Authority Mode", value: this.authorityMode },
                 ],
               },
               {
@@ -678,6 +747,18 @@ export class LocalBrainOutgoingInstance implements OutgoingConnectorInstance {
         const pauseMode =
           typeof payload?.["pauseMode"] === "string" ? payload["pauseMode"] : undefined;
         const lowDiskSpace = payload?.["lowDiskSpace"] === true;
+        if (typeof payload?.["shadowMode"] === "boolean") {
+          this.shadowMode = payload["shadowMode"];
+        }
+        if (typeof payload?.["shadowParityEnabled"] === "boolean") {
+          this.shadowParityEnabled = payload["shadowParityEnabled"];
+        }
+        if (
+          payload?.["authorityMode"] === "cloud_legacy" ||
+          payload?.["authorityMode"] === "desktop_primary"
+        ) {
+          this.authorityMode = payload["authorityMode"];
+        }
 
         if (leaseState === "confirmed_another_holder") {
           this.halted = true;

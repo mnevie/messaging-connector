@@ -19,6 +19,8 @@ allowBuilds:
 patchedDependencies:
   "@whiskeysockets/baileys@7.0.0-rc14": patches/@whiskeysockets__baileys@7.0.0-rc14.patch
 overrides:
+  "@mnevie/brain-actions": "file:vendor/mnevie-brain-actions-0.1.0.tgz"
+  "@mnevie/brain-agent-core": "file:vendor/mnevie-brain-agent-core-0.1.0.tgz"
   "@mnevie/brain-context": "file:vendor/mnevie-brain-context-0.1.0.tgz"
   "@mnevie/brain-intake": "file:vendor/mnevie-brain-intake-0.1.0.tgz"
   "@mnevie/brain-memory": "file:vendor/mnevie-brain-memory-0.1.0.tgz"

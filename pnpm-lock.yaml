@@ -5,6 +5,8 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
+  '@mnevie/brain-actions': file:vendor/mnevie-brain-actions-0.1.0.tgz
+  '@mnevie/brain-agent-core': file:vendor/mnevie-brain-agent-core-0.1.0.tgz
   '@mnevie/brain-context': file:vendor/mnevie-brain-context-0.1.0.tgz
   '@mnevie/brain-intake': file:vendor/mnevie-brain-intake-0.1.0.tgz
   '@mnevie/brain-memory': file:vendor/mnevie-brain-memory-0.1.0.tgz
@@ -48,6 +50,12 @@ importers:
 
   apps/desktop:
     dependencies:
+      '@mnevie/brain-actions':
+        specifier: file:../../vendor/mnevie-brain-actions-0.1.0.tgz
+        version: file:vendor/mnevie-brain-actions-0.1.0.tgz
+      '@mnevie/brain-agent-core':
+        specifier: file:../../vendor/mnevie-brain-agent-core-0.1.0.tgz
+        version: file:vendor/mnevie-brain-agent-core-0.1.0.tgz
       '@mnevie/brain-context':
         specifier: file:../../vendor/mnevie-brain-context-0.1.0.tgz
         version: file:vendor/mnevie-brain-context-0.1.0.tgz
@@ -684,8 +692,16 @@ packages:
     resolution: {integrity: sha512-9QOtNffcOF/c1seMCDnjckb3R9WHcG34tky+FHpNKKCW0wc/scYLwMtO+ptyGUfMW0/b/n4qRiALlaFHc9Oj7Q==}
     engines: {node: '>= 10.0.0'}
 
+  '@mnevie/brain-actions@file:vendor/mnevie-brain-actions-0.1.0.tgz':
+    resolution: {integrity: sha512-SwWNCXwCVlpgC/vXxDXsb6rbdwXsWxtystmzVyaRgp4yDZog16uDP6bXMes5vN0oO0e6XMfZ6S5gGhUpPi2eng==, tarball: file:vendor/mnevie-brain-actions-0.1.0.tgz}
+    version: 0.1.0
+
+  '@mnevie/brain-agent-core@file:vendor/mnevie-brain-agent-core-0.1.0.tgz':
+    resolution: {integrity: sha512-B9fGQu8fU4ny0a75gPCBp3W/vZ3VyKWjYWn6oRmuSY28QsxOBbUYeoav+PDhoVlaIaPnZ91AVwIfgiB30gy5DQ==, tarball: file:vendor/mnevie-brain-agent-core-0.1.0.tgz}
+    version: 0.1.0
+
   '@mnevie/brain-context@file:vendor/mnevie-brain-context-0.1.0.tgz':
-    resolution: {integrity: sha512-/DKQFCWfX1ZYbT5FRPgqm+zzm8GVPcNYsaQzI6maqkizrp90QGIhNcirL0jWDUZ3rvPhnkjH4J6NsbaQU7bbuA==, tarball: file:vendor/mnevie-brain-context-0.1.0.tgz}
+    resolution: {integrity: sha512-cH7Z/0ENic1zfPh+v2fsQis/Y+hGbwdYa3c9m/xE1wKOvLnrUPjolmYyhwrFUzJVURT2Te5in2+SvhXpIZtvWg==, tarball: file:vendor/mnevie-brain-context-0.1.0.tgz}
     version: 0.1.0
 
   '@mnevie/brain-intake@file:vendor/mnevie-brain-intake-0.1.0.tgz':
@@ -3020,6 +3036,20 @@ snapshots:
       tmp-promise: 3.0.3
     transitivePeerDependencies:
       - supports-color
+
+  '@mnevie/brain-actions@file:vendor/mnevie-brain-actions-0.1.0.tgz':
+    dependencies:
+      '@mnevie/brain-agent-core': file:vendor/mnevie-brain-agent-core-0.1.0.tgz
+      '@mnevie/brain-intake': file:vendor/mnevie-brain-intake-0.1.0.tgz
+      '@mnevie/brain-ports': file:vendor/mnevie-brain-ports-0.1.0.tgz
+      '@mnevie/ingestion-protocol': file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
+      zod: 3.25.76
+
+  '@mnevie/brain-agent-core@file:vendor/mnevie-brain-agent-core-0.1.0.tgz':
+    dependencies:
+      '@mnevie/brain-ports': file:vendor/mnevie-brain-ports-0.1.0.tgz
+      '@mnevie/ingestion-protocol': file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
+      zod: 3.25.76
 
   '@mnevie/brain-context@file:vendor/mnevie-brain-context-0.1.0.tgz':
     dependencies:

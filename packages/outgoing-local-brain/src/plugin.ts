@@ -5,8 +5,11 @@ import type {
 } from "@mnevie/connector-core";
 import {
   LocalBrainOutgoingInstance,
+  OutgoingLocalBrainConfigSchema,
   type LocalBrainOutgoingConfig,
 } from "./local-brain-outgoing.js";
+
+export { OutgoingLocalBrainConfigSchema };
 
 export const localBrainOutgoingPlugin: OutgoingConnectorPlugin<LocalBrainOutgoingConfig> = {
   manifest: {
@@ -35,12 +38,31 @@ export const localBrainOutgoingPlugin: OutgoingConnectorPlugin<LocalBrainOutgoin
           maximum: 100,
           default: 50,
         },
+        shadowMode: {
+          type: "boolean",
+          title: "Dual-Run Shadow Mode",
+          default: true,
+        },
+        shadowParityEnabled: {
+          type: "boolean",
+          title: "Shadow Parity Execution",
+          default: true,
+        },
+        authorityMode: {
+          type: "string",
+          title: "Brain Authority Mode",
+          enum: ["cloud_legacy", "desktop_primary"],
+          default: "cloud_legacy",
+        },
       },
       additionalProperties: true,
     },
     defaultConfig: {
       channel: VAULT_CAPTURE_IPC_CHANNEL,
       batchSize: 50,
+      shadowMode: true,
+      shadowParityEnabled: true,
+      authorityMode: "cloud_legacy",
     },
   },
 

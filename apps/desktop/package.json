@@ -20,6 +20,8 @@
     "smoke:electron": "node scripts/electron-smoke.mjs"
   },
   "dependencies": {
+    "@mnevie/brain-actions": "0.1.0",
+    "@mnevie/brain-agent-core": "0.1.0",
     "@mnevie/brain-context": "0.1.0",
     "@mnevie/brain-intake": "0.1.0",
     "@mnevie/brain-memory": "0.1.0",
