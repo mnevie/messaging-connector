@@ -14,6 +14,76 @@ export interface ContactsLoadResult {
   contacts: TextingContactRecord[];
 }
 
+export interface FullDeviceContactEmail {
+  value: string;
+  type: string | null;
+  isPrimary: boolean;
+}
+
+export interface FullDeviceContactPhone {
+  value: string;
+  canonicalE164: string | null;
+  type: string | null;
+  isPrimary: boolean;
+}
+
+export interface FullDeviceContactOrganization {
+  name: string | null;
+  title: string | null;
+}
+
+export interface FullDeviceContactAddress {
+  street: string | null;
+  city: string | null;
+  region: string | null;
+  postalCode: string | null;
+  country: string | null;
+  type: string | null;
+}
+
+export interface FullDeviceContactRecord {
+  externalContactId: string;
+  providerVersion: string | null;
+  displayName: string | null;
+  givenName: string | null;
+  familyName: string | null;
+  nicknames: string[];
+  emails: FullDeviceContactEmail[];
+  phones: FullDeviceContactPhone[];
+  birthday: string | null;
+  organization: FullDeviceContactOrganization | null;
+  addresses: FullDeviceContactAddress[];
+}
+
+export interface FullContactsLoadResult {
+  status: ContactsPermissionStatus;
+  contacts: FullDeviceContactRecord[];
+}
+
+export interface AppleContactPatchOperation {
+  field: "email" | "phone" | "address" | "nickname" | "organization" | "birthday";
+  operation: "add" | "update" | "remove";
+  value: string;
+  previousValue?: string | null;
+  label?: string | null;
+}
+
+export interface ApplyContactPatchInput {
+  externalContactId: string;
+  executionKey?: string;
+  expectedVersion?: string | null;
+  patchOperations: AppleContactPatchOperation[];
+}
+
+export interface ApplyContactPatchResult {
+  status: ContactsPermissionStatus;
+  applied: boolean;
+  conflict: boolean;
+  deduplicated: boolean;
+  currentVersion: string | null;
+  errorCode: string | null;
+}
+
 export interface ContactsLookupPort {
   getAuthorizationStatus(): Promise<ContactsPermissionStatus>;
   requestAccess(): Promise<ContactsPermissionStatus>;
@@ -21,18 +91,25 @@ export interface ContactsLookupPort {
   getSettingsUrl(): string | null;
 }
 
-export type ContactsHelperFlag = "--status" | "--request" | "--fetch";
+export type ContactsHelperFlag =
+  | "--status"
+  | "--request"
+  | "--fetch"
+  | "--fetch-full"
+  | "--apply-patch";
 
 export type ContactsCommandRunner = (
   binaryPath: string,
   args: readonly ContactsHelperFlag[],
   timeoutMs: number,
+  stdinJson?: string,
 ) => Promise<{ stdout: string; stderr: string }>;
 
 const E164_MIN_7_DIGITS_REGEX = /^\+[1-9]\d{6,14}$/;
 const DEFAULT_STATUS_TIMEOUT_MS = 10_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+const DEFAULT_PATCH_TIMEOUT_MS = 15_000;
 
 const HelperContactSchema = z
   .object({
@@ -43,10 +120,71 @@ const HelperContactSchema = z
   })
   .strict();
 
+const HelperFullEmailSchema = z
+  .object({
+    value: z.string(),
+    type: z.string().nullable().optional(),
+    isPrimary: z.boolean().default(false),
+  })
+  .strict();
+
+const HelperFullPhoneSchema = z
+  .object({
+    value: z.string(),
+    type: z.string().nullable().optional(),
+    isPrimary: z.boolean().default(false),
+  })
+  .strict();
+
+const HelperFullOrganizationSchema = z
+  .object({
+    name: z.string().nullable().optional(),
+    title: z.string().nullable().optional(),
+  })
+  .strict();
+
+const HelperFullAddressSchema = z
+  .object({
+    street: z.string().nullable().optional(),
+    city: z.string().nullable().optional(),
+    region: z.string().nullable().optional(),
+    postalCode: z.string().nullable().optional(),
+    country: z.string().nullable().optional(),
+    type: z.string().nullable().optional(),
+  })
+  .strict();
+
+const HelperFullContactSchema = z
+  .object({
+    externalContactId: z.string().min(1),
+    providerVersion: z.string().nullable().optional(),
+    displayName: z.string().nullable().optional(),
+    givenName: z.string().nullable().optional(),
+    familyName: z.string().nullable().optional(),
+    nicknames: z.array(z.string()).default([]),
+    emails: z.array(HelperFullEmailSchema).default([]),
+    phones: z.array(HelperFullPhoneSchema).default([]),
+    birthday: z.string().nullable().optional(),
+    organization: HelperFullOrganizationSchema.nullable().optional(),
+    addresses: z.array(HelperFullAddressSchema).default([]),
+  })
+  .strict();
+
 const HelperOutputSchema = z
   .object({
     status: z.enum(["authorized", "denied", "restricted", "not_determined"]),
     contacts: z.array(HelperContactSchema).optional(),
+    fullContacts: z.array(HelperFullContactSchema).optional(),
+  })
+  .strict();
+
+const HelperPatchOutputSchema = z
+  .object({
+    status: z.enum(["authorized", "denied", "restricted", "not_determined", "unavailable"]),
+    applied: z.boolean(),
+    conflict: z.boolean(),
+    currentVersion: z.string().nullable().optional(),
+    errorCode: z.string().nullable().optional(),
   })
   .strict();
 
@@ -59,7 +197,6 @@ export function normalizeContactPhone(
   if (cleaned.toLowerCase().startsWith("tel:")) {
     cleaned = cleaned.slice(4).trim();
   }
-  // Strip visual formatting characters while preserving leading '+' if present.
   const hasPlus = cleaned.startsWith("+");
   let digits = cleaned.replace(/\D/g, "");
   if (!digits) return null;
@@ -134,6 +271,81 @@ function normalizeHelperContacts(
   return out;
 }
 
+function normalizeFullHelperContacts(
+  rawContacts: ReadonlyArray<z.infer<typeof HelperFullContactSchema>>,
+  defaultCountryCode: string | null,
+): FullDeviceContactRecord[] {
+  const out: FullDeviceContactRecord[] = [];
+  for (const item of rawContacts) {
+    const seenEmails = new Set<string>();
+    const emails: FullDeviceContactEmail[] = [];
+    for (const e of item.emails) {
+      const norm = normalizeContactEmail(e.value);
+      if (!norm || seenEmails.has(norm)) continue;
+      seenEmails.add(norm);
+      emails.push({
+        value: norm,
+        type: e.type?.trim() || null,
+        isPrimary: e.isPrimary,
+      });
+    }
+
+    const seenPhones = new Set<string>();
+    const phones: FullDeviceContactPhone[] = [];
+    for (const p of item.phones) {
+      const rawVal = p.value.trim();
+      if (!rawVal) continue;
+      const canonical = normalizeContactPhone(rawVal, defaultCountryCode);
+      const dedupeKey = canonical ?? rawVal;
+      if (seenPhones.has(dedupeKey)) continue;
+      seenPhones.add(dedupeKey);
+      phones.push({
+        value: rawVal,
+        canonicalE164: canonical,
+        type: p.type?.trim() || null,
+        isPrimary: p.isPrimary,
+      });
+    }
+
+    const nicknames = Array.from(
+      new Set(item.nicknames.map((n) => n.trim()).filter((n) => n.length > 0)),
+    );
+
+    const org =
+      item.organization && (item.organization.name?.trim() || item.organization.title?.trim())
+        ? {
+            name: item.organization.name?.trim() || null,
+            title: item.organization.title?.trim() || null,
+          }
+        : null;
+
+    const addresses: FullDeviceContactAddress[] = item.addresses.map((a) => ({
+      street: a.street?.trim() || null,
+      city: a.city?.trim() || null,
+      region: a.region?.trim() || null,
+      postalCode: a.postalCode?.trim() || null,
+      country: a.country?.trim() || null,
+      type: a.type?.trim() || null,
+    }));
+
+    // Retain contacts even when phones AND emails are both empty (e.g., name + birthday).
+    out.push({
+      externalContactId: item.externalContactId.trim(),
+      providerVersion: item.providerVersion?.trim() || null,
+      displayName: item.displayName?.trim() || null,
+      givenName: item.givenName?.trim() || null,
+      familyName: item.familyName?.trim() || null,
+      nicknames,
+      emails,
+      phones,
+      birthday: item.birthday?.trim() || null,
+      organization: org,
+      addresses,
+    });
+  }
+  return out;
+}
+
 export function resolveContactsHelperPath(options: {
   explicitPath?: string;
   resourcesPath?: string | null;
@@ -169,9 +381,10 @@ function defaultContactsCommandRunner(
   binaryPath: string,
   args: readonly ContactsHelperFlag[],
   timeoutMs: number,
+  stdinJson?: string,
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       binaryPath,
       [...args],
       {
@@ -188,6 +401,10 @@ function defaultContactsCommandRunner(
         resolve({ stdout: stdout ?? "", stderr: stderr ?? "" });
       },
     );
+    if (stdinJson !== undefined && child.stdin) {
+      child.stdin.write(stdinJson);
+      child.stdin.end();
+    }
   });
 }
 
@@ -200,6 +417,8 @@ export interface MacOsContactsAdapterOptions {
   statusTimeoutMs?: number;
   requestTimeoutMs?: number;
   fetchTimeoutMs?: number;
+  patchTimeoutMs?: number;
+  executionLedgerPath?: string;
 }
 
 export class MacOsContactsAdapter implements ContactsLookupPort {
@@ -212,6 +431,9 @@ export class MacOsContactsAdapter implements ContactsLookupPort {
   private readonly statusTimeoutMs: number;
   private readonly requestTimeoutMs: number;
   private readonly fetchTimeoutMs: number;
+  private readonly patchTimeoutMs: number;
+  private readonly executionLedgerPath?: string;
+  private readonly executedKeys = new Map<string, { currentVersion: string | null }>();
 
   constructor(options: MacOsContactsAdapterOptions = {}) {
     this.explicitHelperPath = options.helperPath;
@@ -224,6 +446,45 @@ export class MacOsContactsAdapter implements ContactsLookupPort {
     this.statusTimeoutMs = options.statusTimeoutMs ?? DEFAULT_STATUS_TIMEOUT_MS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+    this.patchTimeoutMs = options.patchTimeoutMs ?? DEFAULT_PATCH_TIMEOUT_MS;
+    this.executionLedgerPath = options.executionLedgerPath;
+    this.loadExecutionLedger();
+  }
+
+  private loadExecutionLedger(): void {
+    if (!this.executionLedgerPath || !fs.existsSync(this.executionLedgerPath)) {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.executionLedgerPath, "utf8")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && typeof v === "object" && "currentVersion" in v) {
+            const ver = (v as { currentVersion?: unknown }).currentVersion;
+            this.executedKeys.set(k, { currentVersion: typeof ver === "string" ? ver : null });
+          }
+        }
+      }
+    } catch {
+      // Corrupt ledger falls back to empty map
+    }
+  }
+
+  private persistExecutionKey(executionKey: string, currentVersion: string | null): void {
+    this.executedKeys.set(executionKey, { currentVersion });
+    if (!this.executionLedgerPath) return;
+    const obj: Record<string, { currentVersion: string | null }> = {};
+    for (const [k, v] of this.executedKeys.entries()) {
+      obj[k] = v;
+    }
+    fs.mkdirSync(path.dirname(this.executionLedgerPath), { recursive: true, mode: 0o700 });
+    const tmp = `${this.executionLedgerPath}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      fs.writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+      fs.renameSync(tmp, this.executionLedgerPath);
+    } catch {
+      fs.rmSync(tmp, { force: true });
+    }
   }
 
   private getEffectivePlatform(): string {
@@ -300,5 +561,98 @@ export class MacOsContactsAdapter implements ContactsLookupPort {
       status: "authorized",
       contacts: normalized,
     };
+  }
+
+  async loadFullContacts(): Promise<FullContactsLoadResult> {
+    const status = await this.getAuthorizationStatus();
+    if (status !== "authorized") {
+      return { status, contacts: [] };
+    }
+    const output = await this.invokeHelper("--fetch-full", this.fetchTimeoutMs);
+    if (!output) {
+      return { status: "unavailable", contacts: [] };
+    }
+    if (output.status !== "authorized") {
+      return { status: output.status, contacts: [] };
+    }
+    const normalized = normalizeFullHelperContacts(
+      output.fullContacts ?? [],
+      this.defaultCountryCode,
+    );
+    return {
+      status: "authorized",
+      contacts: normalized,
+    };
+  }
+
+  async applyContactPatch(input: ApplyContactPatchInput): Promise<ApplyContactPatchResult> {
+    const execKey = input.executionKey?.trim();
+    if (execKey && this.executedKeys.has(execKey)) {
+      const cached = this.executedKeys.get(execKey)!;
+      return {
+        status: "authorized",
+        applied: true,
+        conflict: false,
+        deduplicated: true,
+        currentVersion: cached.currentVersion,
+        errorCode: null,
+      };
+    }
+
+    const binaryPath = this.resolveBinary();
+    if (!binaryPath) {
+      return {
+        status: "unavailable",
+        applied: false,
+        conflict: false,
+        deduplicated: false,
+        currentVersion: null,
+        errorCode: "helper_unavailable",
+      };
+    }
+
+    try {
+      const { stdout } = await this.runHelper(
+        binaryPath,
+        ["--apply-patch"],
+        this.patchTimeoutMs,
+        JSON.stringify(input),
+      );
+      const parsedJson = JSON.parse(stdout) as unknown;
+      const validated = HelperPatchOutputSchema.safeParse(parsedJson);
+      if (!validated.success) {
+        return {
+          status: "unavailable",
+          applied: false,
+          conflict: false,
+          deduplicated: false,
+          currentVersion: null,
+          errorCode: "invalid_helper_response",
+        };
+      }
+
+      const data = validated.data;
+      if (data.applied && execKey) {
+        this.persistExecutionKey(execKey, data.currentVersion ?? null);
+      }
+
+      return {
+        status: data.status,
+        applied: data.applied,
+        conflict: data.conflict,
+        deduplicated: false,
+        currentVersion: data.currentVersion ?? null,
+        errorCode: data.errorCode ?? null,
+      };
+    } catch {
+      return {
+        status: "unavailable",
+        applied: false,
+        conflict: false,
+        deduplicated: false,
+        currentVersion: null,
+        errorCode: "helper_exec_failed",
+      };
+    }
   }
 }

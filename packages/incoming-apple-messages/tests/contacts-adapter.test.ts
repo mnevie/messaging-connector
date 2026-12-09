@@ -232,4 +232,171 @@ describe("MacOsContactsAdapter & handle-only fallback", () => {
     });
     expect(await invalidSchema.loadContacts()).toEqual({ status: "unavailable", contacts: [] });
   });
+
+  it("loadFullContacts retains contacts without phones or emails and preserves birthday/org/addresses", async () => {
+    const runner = vi.fn<ContactsCommandRunner>(async (_bin, args) => {
+      if (args[0] === "--status") {
+        return { stdout: JSON.stringify({ status: "authorized" }), stderr: "" };
+      }
+      if (args[0] === "--fetch-full") {
+        return {
+          stdout: JSON.stringify({
+            status: "authorized",
+            fullContacts: [
+              {
+                externalContactId: "cnt-bday-only",
+                providerVersion: "v1-hash",
+                displayName: "Aunt Clara",
+                givenName: "Clara",
+                familyName: "Vance",
+                nicknames: ["Clary"],
+                emails: [],
+                phones: [],
+                birthday: "--08-03",
+                organization: { name: "Studio C", title: "Architect" },
+                addresses: [{ street: "10 Pine St", city: "Portland", region: "OR", postalCode: "97201", country: "US", type: "home" }],
+              },
+              {
+                externalContactId: "cnt-with-handles",
+                providerVersion: "v2-hash",
+                displayName: "Alex Rivera",
+                givenName: "Alex",
+                familyName: "Rivera",
+                nicknames: [],
+                emails: [{ value: "Alex@Example.Invalid", type: "work", isPrimary: true }],
+                phones: [{ value: "(555) 234-5678", type: "mobile", isPrimary: true }],
+                birthday: "1990-05-14",
+                organization: null,
+                addresses: [],
+              },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      throw new Error(`Unexpected flag: ${args.join(",")}`);
+    });
+
+    const adapter = new MacOsContactsAdapter({
+      helperPath: "mock://contacts-helper",
+      platformKind: "macos",
+      runHelper: runner,
+    });
+
+    const full = await adapter.loadFullContacts();
+    expect(full.status).toBe("authorized");
+    expect(full.contacts).toHaveLength(2);
+    expect(full.contacts[0]).toEqual({
+      externalContactId: "cnt-bday-only",
+      providerVersion: "v1-hash",
+      displayName: "Aunt Clara",
+      givenName: "Clara",
+      familyName: "Vance",
+      nicknames: ["Clary"],
+      emails: [],
+      phones: [],
+      birthday: "--08-03",
+      organization: { name: "Studio C", title: "Architect" },
+      addresses: [{ street: "10 Pine St", city: "Portland", region: "OR", postalCode: "97201", country: "US", type: "home" }],
+    });
+    expect(full.contacts[1]?.emails[0]?.value).toBe("alex@example.invalid");
+    expect(full.contacts[1]?.phones[0]?.canonicalE164).toBe("+15552345678");
+  });
+
+  it("applyContactPatch sends JSON stdin for birthday/email patches, detects version conflict, and deduplicates executionKey", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const tmpDir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "mnevie-contacts-ledger-"));
+    const ledgerPath = path.join(tmpDir, "apple-contact-executions.json");
+
+    try {
+      let applyCalls = 0;
+      const runner = vi.fn<ContactsCommandRunner>(async (_bin, args, _timeout, stdinJson) => {
+        if (args[0] === "--apply-patch") {
+          applyCalls += 1;
+          const payload = JSON.parse(stdinJson ?? "{}") as {
+            externalContactId: string;
+            expectedVersion?: string;
+            patchOperations: Array<{ field: string; value: string }>;
+          };
+          if (payload.expectedVersion === "stale-ver") {
+            return {
+              stdout: JSON.stringify({
+                status: "authorized",
+                applied: false,
+                conflict: true,
+                currentVersion: "newer-ver",
+                errorCode: "version_conflict",
+              }),
+              stderr: "",
+            };
+          }
+          expect(payload.patchOperations[0]).toEqual({
+            field: "birthday",
+            operation: "add",
+            value: "1991-08-20",
+          });
+          return {
+            stdout: JSON.stringify({
+              status: "authorized",
+              applied: true,
+              conflict: false,
+              currentVersion: "v2",
+              errorCode: null,
+            }),
+            stderr: "",
+          };
+        }
+        throw new Error(`Unexpected flag: ${args.join(",")}`);
+      });
+
+      const adapter = new MacOsContactsAdapter({
+        helperPath: "mock://contacts-helper",
+        platformKind: "macos",
+        runHelper: runner,
+        executionLedgerPath: ledgerPath,
+      });
+
+      const conflictRes = await adapter.applyContactPatch({
+        externalContactId: "cnt-1",
+        executionKey: "exec-conflict-1",
+        expectedVersion: "stale-ver",
+        patchOperations: [{ field: "birthday", operation: "add", value: "1991-08-20" }],
+      });
+      expect(conflictRes.applied).toBe(false);
+      expect(conflictRes.conflict).toBe(true);
+      expect(conflictRes.currentVersion).toBe("newer-ver");
+
+      const okRes = await adapter.applyContactPatch({
+        externalContactId: "cnt-1",
+        executionKey: "exec-ok-1",
+        expectedVersion: "v1",
+        patchOperations: [{ field: "birthday", operation: "add", value: "1991-08-20" }],
+      });
+      expect(okRes.applied).toBe(true);
+      expect(okRes.deduplicated).toBe(false);
+      expect(okRes.currentVersion).toBe("v2");
+      expect(applyCalls).toBe(2);
+
+      // Re-instantiating adapter from same ledgerPath deduplicates without calling helper again
+      const restartedAdapter = new MacOsContactsAdapter({
+        helperPath: "mock://contacts-helper",
+        platformKind: "macos",
+        runHelper: runner,
+        executionLedgerPath: ledgerPath,
+      });
+      const replayRes = await restartedAdapter.applyContactPatch({
+        externalContactId: "cnt-1",
+        executionKey: "exec-ok-1",
+        expectedVersion: "v1",
+        patchOperations: [{ field: "birthday", operation: "add", value: "1991-08-20" }],
+      });
+      expect(replayRes.applied).toBe(true);
+      expect(replayRes.deduplicated).toBe(true);
+      expect(replayRes.currentVersion).toBe("v2");
+      expect(applyCalls).toBe(2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

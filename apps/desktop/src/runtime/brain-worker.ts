@@ -62,6 +62,11 @@ import {
   type BrainStorageSqliteModule,
 } from "./vault-backup-manager.js";
 import { VaultBindingManager } from "./vault-binding-manager.js";
+import {
+  ContactsSyncManager,
+  type ContactsChangeObservation,
+  type ContactsSyncNativeAdapter,
+} from "./contacts-sync-manager.js";
 
 const VAULT_DEK_SECRET_KEY = "vault_dek_v1";
 const VAULT_INBOX_KEYS_SECRET_KEY = "vault_inbox_keys_v1";
@@ -100,6 +105,8 @@ export interface BrainWorkerControllerDeps {
     expectedMinGeneration: number;
   }) => Promise<{ writerGeneration: number }>;
   replayPendingInbox?: (afterSeq: number) => Promise<void> | void;
+  contactsSyncAdapter?: ContactsSyncNativeAdapter;
+  onContactsChangeObservation?: (observation: ContactsChangeObservation) => Promise<void> | void;
 }
 
 export interface BrainWorkerCaptureWithAttachmentsResult extends VaultCaptureDetailedResult {
@@ -363,6 +370,7 @@ export function createBrainWorkerController(
   let unsubLease: (() => void) | null = null;
   let unsubSys: (() => void) | null = null;
   let unsubConn: (() => void) | null = null;
+  let contactsSyncManager: ContactsSyncManager | null = null;
   function post(message: BrainToMainMessage): void {
     if (!disposed) {
       port.postMessage(message);
@@ -489,6 +497,7 @@ export function createBrainWorkerController(
     unsubLease?.();
     unsubSys?.();
     unsubConn?.();
+    contactsSyncManager?.dispose();
     connectionManager.dispose();
     systemResourceMonitor.stop();
 
@@ -536,6 +545,33 @@ export function createBrainWorkerController(
       },
     );
 
+    contactsSyncManager = new ContactsSyncManager({
+      deviceId,
+      cloudBaseUrl: cfg.brokerBaseUrl,
+      authToken: cfg.authToken,
+      stateFilePath: cfg.vaultDir ? path.join(cfg.vaultDir, "apple-contacts-sync-state.json") : undefined,
+      nativeAdapter: deps.contactsSyncAdapter,
+      fetchImpl: deps.fetchImpl,
+      now: nowFn,
+      onContactsChangeObservation: async (obs) => {
+        await deps.onContactsChangeObservation?.(obs);
+        const id = obs.personId ?? `apple_cnt_${crypto.createHash("sha256").update(obs.itemId).digest("hex").slice(0, 12)}`;
+        const existing = await bundle.storage.people.get(id);
+        await bundle.storage.people.upsert({
+          id,
+          displayName: obs.displayName,
+          emails: Array.from(new Set([...(existing?.emails ?? []), ...obs.emails])),
+          phones: Array.from(new Set([...(existing?.phones ?? []), ...obs.phones])),
+          ...(obs.birthday ?? existing?.birthday ? { birthday: obs.birthday ?? existing?.birthday } : {}),
+          createdAt: existing?.createdAt ?? obs.occurredAt,
+          updatedAt: obs.occurredAt,
+        });
+      },
+    });
+    if (cfg.brokerBaseUrl && cfg.authToken && deps.contactsSyncAdapter) {
+      contactsSyncManager.start();
+    }
+
     unsubLease = leaseStateMachine.onChange(() => {
       publishStatusChanged();
     });
@@ -543,7 +579,10 @@ export function createBrainWorkerController(
       leaseStateMachine.setLowDiskSpace(decision.lowDiskSpace);
       publishStatusChanged();
     });
-    unsubConn = connectionManager.onStatusChanged(() => {
+    unsubConn = connectionManager.onStatusChanged((snap) => {
+      if (snap.status === "connected") {
+        void contactsSyncManager?.onReconnect().catch(() => {});
+      }
       publishStatusChanged();
     });
 
@@ -1533,6 +1572,10 @@ export function createBrainWorkerController(
             brokerBaseUrl: msg.brokerBaseUrl,
             authToken: msg.authToken,
           });
+          contactsSyncManager?.configure({
+            cloudBaseUrl: msg.brokerBaseUrl,
+            authToken: msg.authToken,
+          });
           if (msg.brokerBaseUrl !== undefined && msg.authToken !== undefined) {
             brokerConfigured = Boolean(msg.brokerBaseUrl && msg.authToken);
           }
@@ -1821,6 +1864,7 @@ export function createBrainWorkerController(
         unsubLease?.();
         unsubSys?.();
         unsubConn?.();
+        contactsSyncManager?.dispose();
         await connectionManager.disconnect({ releaseLease: false }).catch(() => {});
         connectionManager.dispose();
         systemResourceMonitor.stop();
@@ -1887,6 +1931,7 @@ export function createBrainWorkerController(
       unsubLease?.();
       unsubSys?.();
       unsubConn?.();
+      contactsSyncManager?.dispose();
       connectionManager.dispose();
       systemResourceMonitor.stop();
       for (const [id, p] of pendingSecretStoreRpcs) {
