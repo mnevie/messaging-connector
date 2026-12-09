@@ -36,7 +36,9 @@
       "package": "@mnevie/outgoing-local-brain",
       "enabled": true,
       "config": {
-        "channel": "mnevie:brain:vault-capture:v1"
+        "channel": "mnevie:brain:vault-capture:v1",
+        "shadowMode": true,
+        "shadowParityEnabled": true
       }
     }
   ],

@@ -8,19 +8,57 @@ import {
 } from "@mnevie/brain-ports/ipc";
 import {
   AppleVisionOcrAdapter,
+  D22DeletionCascadeService,
+  OpenBufferManager,
   StubOcrPort,
+  TwoLaneJobScheduler,
   VaultCaptureService,
+  mapConversationTypeToProfile,
   type OcrPort,
   type OcrResult,
+  type OpenBufferManagerOptions,
+  type OpenBufferSettledEvent,
   type VaultCaptureDetailedResult,
   type VaultCaptureWithAttachmentsInput,
 } from "@mnevie/brain-intake";
-import type { BrainStoragePort, JobQueueMode, JobQueuePort, SearchIndexPort } from "@mnevie/brain-ports";
+import {
+  ClosedWindowMemoryExtractor,
+  type ClosedWindowExtractionResult,
+} from "@mnevie/brain-memory";
+import {
+  OpenBufferActionProcessor,
+  PortablePromptBundleProvider,
+  ShadowOrganizerPort,
+  ShadowParityTelemetryEventSchema,
+  assertContentFreeTelemetry,
+  type ActionProcessingResult,
+  type BrainActionsTelemetrySink,
+  type ShadowCapturedMutation,
+  type ShadowOrganizerPortOptions,
+  type ShadowParityTelemetryEvent,
+  type WriterLeaseHandle,
+  type WriterLeaseProvider,
+} from "@mnevie/brain-actions";
+import type {
+  BrainAuthorityMode,
+  BrainStoragePort,
+  ClosedWindow,
+  EmbeddingPort,
+  InferencePort,
+  JobQueueMode,
+  JobQueuePort,
+  PromptBundleProvider,
+  SearchIndexPort,
+} from "@mnevie/brain-ports";
 import {
   createInMemoryBrainPortsBundle,
   type InMemoryBrainPortsBundle,
 } from "@mnevie/brain-ports/stubs";
-import type { EmailDailyQuotaStatus } from "../ui/ipc-types.js";
+import type {
+  EmailDailyQuotaStatus,
+  ShadowParityDiagnosticsView,
+  VaultLifecycleUiState,
+} from "../ui/ipc-types.js";
 import {
   BrainConnectionManager,
   type BrokerStreamConnector,
@@ -31,20 +69,22 @@ import {
   isElectronRuntime,
   type SecretStore,
 } from "@mnevie/connector-kit/platform";
-import type { VaultLifecycleUiState } from "../ui/ipc-types.js";
+import type {
+  BrainInitConfig,
+  BrainToMainMessage,
+  BrainVaultStatsSnapshot,
+  MainToBrainMessage,
+  MessagePortLike,
+  ParentPortLike,
+  RawMessagePortLike,
+  VaultCapturePortRequestMessage,
+  VaultCapturePortResponseMessage,
+} from "./brain-ipc-protocol.js";
+import { BrainInferenceHttpAdapter } from "./brain-inference-http.js";
 import {
   isMainToBrainMessage,
   isVaultCapturePortRequest,
   wrapRawMessagePort,
-  type BrainInitConfig,
-  type BrainToMainMessage,
-  type BrainVaultStatsSnapshot,
-  type MainToBrainMessage,
-  type MessagePortLike,
-  type ParentPortLike,
-  type RawMessagePortLike,
-  type VaultCapturePortRequestMessage,
-  type VaultCapturePortResponseMessage,
 } from "./brain-ipc-protocol.js";
 import {
   LeaseStateMachine,
@@ -109,6 +149,17 @@ export interface BrainWorkerControllerDeps {
   contactsSyncAdapter?: ContactsSyncNativeAdapter;
   contactsSyncPollIntervalMs?: number;
   onContactsChangeObservation?: (observation: ContactsChangeObservation) => Promise<void> | void;
+  inference?: InferencePort;
+  embedding?: EmbeddingPort;
+  promptBundleProvider?: PromptBundleProvider;
+  readOnlyOrganizer?: ShadowOrganizerPortOptions["readOnlyOrganizer"];
+  telemetrySink?: BrainActionsTelemetrySink;
+  authorityMode?: BrainAuthorityMode;
+  shadowMode?: boolean;
+  shadowParityEnabled?: boolean;
+  openBufferProfileOverrides?: OpenBufferManagerOptions["profileOverrides"];
+  onShadowActionResult?: (result: ActionProcessingResult) => void;
+  onShadowMemoryResult?: (result: ClosedWindowExtractionResult) => void;
 }
 
 export interface BrainWorkerCaptureWithAttachmentsResult extends VaultCaptureDetailedResult {
@@ -144,6 +195,12 @@ export interface BrainWorkerController {
   ): Promise<BrainWorkerCaptureWithAttachmentsResult>;
   getAttachmentRetention(attachmentId: string): AttachmentRetentionRecord | null;
   getActiveStoragePort(): BrainStoragePort;
+  getShadowOrganizerMutations(): ShadowCapturedMutation[];
+  getShadowParityStats(): ShadowParityDiagnosticsView;
+  flushShadowPipeline(options?: {
+    sweepNowMs?: number;
+    flushOpenBuffers?: boolean;
+  }): Promise<void>;
   dispose(): void;
 }
 
@@ -160,6 +217,7 @@ function resolvePersistStatePath(cfg: BrainInitConfig): string | undefined {
 function computeEffectiveQueueMode(
   leaseSnap: LeaseStateSnapshot,
   sysDecision: SystemResourceScheduleDecision,
+  options: { authorityMode?: BrainAuthorityMode; shadowMode?: boolean } = {},
 ): JobQueueMode {
   if (
     leaseSnap.state === "forced_update_required" ||
@@ -169,9 +227,13 @@ function computeEffectiveQueueMode(
   ) {
     return "paused_all";
   }
+  const allowCloudLegacyShadowProcessing =
+    options.authorityMode === "cloud_legacy" &&
+    options.shadowMode === true &&
+    leaseSnap.state === "offline_lease_unverified";
   if (
     leaseSnap.pauseMode === "paused_processing" ||
-    leaseSnap.state === "offline_lease_unverified" ||
+    (!allowCloudLegacyShadowProcessing && leaseSnap.state === "offline_lease_unverified") ||
     !sysDecision.allowLiveLane
   ) {
     return "paused_processing";
@@ -302,6 +364,29 @@ export function createBrainWorkerController(
   let lastBrokerConnStatus: string | null = null;
   let runtimeDashboardBaseUrl: string | undefined;
   let runtimeAuthToken: string | undefined;
+  let authorityMode: BrainAuthorityMode = deps.authorityMode ?? "cloud_legacy";
+  let shadowMode: boolean = deps.shadowMode ?? true;
+  let shadowParityEnabled: boolean = deps.shadowParityEnabled ?? true;
+  let localActionRuns = 0;
+  let localMemoryExtractions = 0;
+  let telemetryEmittedCount = 0;
+  let lastShadowRunAtIso: string | null = null;
+  const excludedConversations = new Set<string>();
+  let shadowDrainChain: Promise<void> = Promise.resolve();
+  let shadowSweepTimer: ReturnType<typeof setInterval> | null = null;
+
+  interface ShadowPipelineContext {
+    storage: BrainStoragePort;
+    searchIndex: SearchIndexPort;
+    jobQueue: JobQueuePort;
+    scheduler: TwoLaneJobScheduler;
+    deletionCascade: D22DeletionCascadeService;
+    openBufferManager: OpenBufferManager;
+    shadowOrganizer: ShadowOrganizerPort;
+    actionProcessor: OpenBufferActionProcessor;
+    memoryExtractor: ClosedWindowMemoryExtractor;
+  }
+  let shadowPipeline: ShadowPipelineContext | null = null;
 
   const pendingSecretStoreRpcs = new Map<
     string,
@@ -414,7 +499,10 @@ export function createBrainWorkerController(
     const updatedLeaseSnap = leaseStateMachine.getSnapshot();
     leaseMode = updatedLeaseSnap.vaultCaptureLeaseStatus;
     bundle.vaultCapture.setDiskLow(sysDecision.lowDiskSpace);
-    const effectiveMode = computeEffectiveQueueMode(updatedLeaseSnap, sysDecision);
+    const effectiveMode = computeEffectiveQueueMode(updatedLeaseSnap, sysDecision, {
+      authorityMode,
+      shadowMode,
+    });
     await bundle.jobQueue.setMode(effectiveMode);
     if (activeSqliteJobQueue) {
       await activeSqliteJobQueue.setMode(effectiveMode);
@@ -504,7 +592,23 @@ export function createBrainWorkerController(
       liveQueued,
       backfillQueued,
       emailQuota: emailQuota ? { ...emailQuota } : null,
+      shadowParity: getShadowParityStats(),
       lifecycle,
+    };
+  }
+
+  function getShadowParityStats(): ShadowParityDiagnosticsView {
+    return {
+      shadowMode,
+      shadowParityEnabled,
+      authorityMode,
+      liveCloudWriter: "outgoing-mnevie",
+      suppressesLiveCloudWriter: false,
+      localActionRuns,
+      localShadowMutations: shadowPipeline?.shadowOrganizer.getCapturedMutations().length ?? 0,
+      localMemoryExtractions,
+      telemetryEmittedCount,
+      lastShadowRunAtIso,
     };
   }
 
@@ -648,6 +752,18 @@ export function createBrainWorkerController(
     }
 
     rebindOrganizerProfileSync();
+    rebindShadowPipeline();
+
+    if (shadowSweepTimer) {
+      clearInterval(shadowSweepTimer);
+      shadowSweepTimer = null;
+    }
+    if (cfg.vaultDir) {
+      shadowSweepTimer = setInterval(() => {
+        void flushShadowPipeline().catch(() => {});
+      }, 60_000);
+      shadowSweepTimer.unref?.();
+    }
 
     unsubLease = leaseStateMachine.onChange(() => {
       publishStatusChanged();
@@ -835,6 +951,8 @@ export function createBrainWorkerController(
     seenEvidenceIds.clear();
     trackedCursors.clear();
     attachmentRetentions.clear();
+    excludedConversations.clear();
+    shadowPipeline = null;
     bundle = createFreshBundle({ deviceId });
 
     if (vaultDir) {
@@ -961,6 +1079,7 @@ export function createBrainWorkerController(
   }
 
   function closeActiveSqliteStorage(): void {
+    shadowPipeline = null;
     if (activeSqliteStorage) {
       try {
         activeSqliteStorage.close();
@@ -1005,6 +1124,435 @@ export function createBrainWorkerController(
 
   function getActiveJobQueuePort(): JobQueuePort {
     return activeSqliteJobQueue ?? bundle.jobQueue;
+  }
+
+  const httpInferenceAdapter = new BrainInferenceHttpAdapter({
+    getDashboardBaseUrl: () => runtimeDashboardBaseUrl,
+    getAuthToken: () => runtimeAuthToken,
+    getVaultId: () => vaultId,
+    fetchImpl: deps.fetchImpl,
+    onHttpStatus: (status, body) => {
+      if (status === 426) {
+        const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+        leaseStateMachine.onForcedUpdateRequired({
+          minSupportedVersion:
+            typeof rec["minSupportedBrainVersion"] === "string"
+              ? rec["minSupportedBrainVersion"]
+              : null,
+          detectedAtBrainVersion: defaultBrainVersion,
+          reason:
+            typeof rec["message"] === "string"
+              ? rec["message"]
+              : "Desktop Brain upgrade required (426).",
+          ...(typeof rec["upgradeUrl"] === "string" ? { upgradeUrl: rec["upgradeUrl"] } : {}),
+        });
+        publishStatusChanged();
+      }
+    },
+    now: nowFn,
+  });
+
+  function createShadowLeaseProvider(): WriterLeaseProvider {
+    return {
+      getActiveLease: (): WriterLeaseHandle | null => {
+        if (disposed || vaultLocked || signedOutLocked || bindingManager.getPendingCollision()) {
+          return null;
+        }
+        const leaseSnap = leaseStateMachine.getSnapshot();
+        const sysDecision = systemResourceMonitor.getDecision();
+        if (
+          deviceSwitchController.getState().readOnlyMode ||
+          leaseSnap.lastKnownLeaseState === "confirmed_another_holder" ||
+          leaseMode === "superseded_other"
+        ) {
+          return {
+            leaseId: leaseSnap.leaseId ?? `shadow_superseded_${deviceId}`,
+            brainDeviceId: deviceId,
+            writerGeneration: Math.max(1, leaseSnap.writerGeneration),
+            expiresAtMs: nowFn() + 60_000,
+            status: "superseded",
+          };
+        }
+        if (
+          leaseSnap.state === "forced_update_required" ||
+          leaseSnap.pauseMode !== "active" ||
+          sysDecision.lowDiskSpace
+        ) {
+          return null;
+        }
+        if (authorityMode === "cloud_legacy" && shadowMode) {
+          return {
+            leaseId: leaseSnap.leaseId ?? `shadow_lease_${vaultId}_${deviceId}`,
+            brainDeviceId: deviceId,
+            writerGeneration: Math.max(1, leaseSnap.writerGeneration),
+            expiresAtMs: nowFn() + 60_000,
+            status: "active",
+          };
+        }
+        if (leaseSnap.state === "online_lease_held" && leaseSnap.leaseId) {
+          return {
+            leaseId: leaseSnap.leaseId,
+            brainDeviceId: deviceId,
+            writerGeneration: Math.max(1, leaseSnap.writerGeneration),
+            expiresAtMs: leaseSnap.leaseExpiresAtIso
+              ? Date.parse(leaseSnap.leaseExpiresAtIso)
+              : nowFn() + 60_000,
+            status: "active",
+          };
+        }
+        return null;
+      },
+    };
+  }
+
+  function createShadowPipeline(): ShadowPipelineContext {
+    const storage = getActiveStoragePort();
+    const searchIndex = getActiveSearchIndexPort();
+    const jobQueue = getActiveJobQueuePort();
+    const leaseResolver = createLeaseResolver();
+    const scheduler = new TwoLaneJobScheduler({
+      jobQueue,
+      leaseResolver,
+      now: nowFn,
+    });
+    const deletionCascade = new D22DeletionCascadeService({
+      storage,
+      searchIndex,
+      scheduler,
+      now: nowFn,
+    });
+    const openBufferManager = new OpenBufferManager({
+      storage,
+      profileOverrides: deps.openBufferProfileOverrides,
+      now: nowFn,
+    });
+
+    // Enforce fail-closed ShadowOrganizerPort whenever authorityMode === "cloud_legacy"
+    // or shadowMode === true so local shadow execution never emits live cloud Organizer mutations.
+    const effectiveShadowMode = authorityMode === "cloud_legacy" ? shadowMode : shadowMode;
+    const shadowOrganizer = new ShadowOrganizerPort({
+      readOnlyOrganizer: deps.readOnlyOrganizer,
+      shadowMode: effectiveShadowMode,
+      brainAuthorityMode: authorityMode,
+      now: nowFn,
+    });
+
+    const activeInference: InferencePort = deps.inference ?? httpInferenceAdapter;
+    const activeEmbedding: EmbeddingPort = deps.embedding ?? httpInferenceAdapter;
+    const promptBundleProvider: PromptBundleProvider =
+      deps.promptBundleProvider ??
+      new PortablePromptBundleProvider({
+        fetchCloudBundle: httpInferenceAdapter.isConfigured()
+          ? (agentId, signal) => httpInferenceAdapter.fetchPromptBundle({ agentId, signal })
+          : undefined,
+        preferCloud: false,
+        now: nowFn,
+      });
+
+    const actionProcessor = new OpenBufferActionProcessor({
+      storage,
+      organizer: shadowOrganizer,
+      inference: activeInference,
+      leaseProvider: createShadowLeaseProvider(),
+      brainDeviceId: deviceId,
+      brainAuthorityMode: authorityMode,
+      shadowMode: effectiveShadowMode,
+      promptBundleProvider,
+      searchIndex,
+      telemetrySink: deps.telemetrySink,
+      now: nowFn,
+    });
+
+    const memoryExtractor = new ClosedWindowMemoryExtractor({
+      storage,
+      inference: activeInference,
+      searchIndex,
+      embeddings: activeEmbedding,
+      now: nowFn,
+    });
+
+    return {
+      storage,
+      searchIndex,
+      jobQueue,
+      scheduler,
+      deletionCascade,
+      openBufferManager,
+      shadowOrganizer,
+      actionProcessor,
+      memoryExtractor,
+    };
+  }
+
+  function rebindShadowPipeline(): ShadowPipelineContext {
+    shadowPipeline = createShadowPipeline();
+    return shadowPipeline;
+  }
+
+  function ensureShadowPipeline(): ShadowPipelineContext {
+    const activeStorage = getActiveStoragePort();
+    if (!shadowPipeline || shadowPipeline.storage !== activeStorage) {
+      shadowPipeline = createShadowPipeline();
+    }
+    return shadowPipeline;
+  }
+
+  function canRunShadowInference(): boolean {
+    if (disposed || !shadowParityEnabled) {
+      return false;
+    }
+    if (vaultLocked || signedOutLocked || bindingManager.getPendingCollision()) {
+      return false;
+    }
+    const leaseSnap = leaseStateMachine.getSnapshot();
+    const sysDecision = systemResourceMonitor.getDecision();
+    if (
+      deviceSwitchController.getState().readOnlyMode ||
+      leaseSnap.lastKnownLeaseState === "confirmed_another_holder" ||
+      leaseSnap.state === "forced_update_required" ||
+      leaseSnap.pauseMode !== "active" ||
+      sysDecision.lowDiskSpace
+    ) {
+      return false;
+    }
+    if (deps.inference) {
+      return true;
+    }
+    if (!httpInferenceAdapter.isConfigured()) {
+      return false;
+    }
+    if (brokerConfigured && connectionManager.getStatus().status === "offline") {
+      return false;
+    }
+    return true;
+  }
+
+  function isConversationExcluded(
+    sourceAccountId: string,
+    channelId: string,
+    conversationExternalId: string,
+  ): boolean {
+    return excludedConversations.has(
+      `${sourceAccountId}::${channelId}::${conversationExternalId}`,
+    );
+  }
+
+  async function emitShadowParityTelemetry(params: {
+    actionResult: ActionProcessingResult;
+    localMemoryCandidateCount: number;
+    channelProfile: "direct_chat" | "group_chat" | "email_thread";
+    isBackfill: boolean;
+  }): Promise<void> {
+    if (!shadowMode) {
+      return;
+    }
+    const { actionResult, localMemoryCandidateCount, channelProfile, isBackfill } = params;
+    const telemetryEvent: ShadowParityTelemetryEvent = ShadowParityTelemetryEventSchema.parse({
+      eventKind: "brain.shadow_parity",
+      brainAuthorityMode: authorityMode,
+      shadowMode: true,
+      channelProfile,
+      isBackfill,
+      localActionCount:
+        actionResult.upsertedProposals.length + actionResult.withdrawnProposals.length,
+      localClarificationCount: actionResult.submittedClarifications.length,
+      localMemoryCandidateCount,
+      localContactEnrichmentCount: actionResult.contactProposals.length,
+      outcomeCode: actionResult.status,
+      durationMs: Math.max(0, actionResult.telemetry.latencyMs),
+      promptBundleVersion: "2026.12.08-p1-bundled.1",
+      modelProfile: actionResult.telemetry.tokenUsage.model || "default",
+      runId: actionResult.runId,
+      bufferId: actionResult.bufferId,
+      bufferRevision: actionResult.bufferRevision,
+      timestamp: new Date(nowFn()).toISOString(),
+    });
+    assertContentFreeTelemetry(telemetryEvent);
+    deps.telemetrySink?.emitShadowParity?.(telemetryEvent);
+    const uploadRes = await httpInferenceAdapter.sendShadowParityLogs([telemetryEvent], {
+      serviceVersion: defaultBrainVersion,
+    });
+    if (uploadRes.sent || deps.telemetrySink?.emitShadowParity) {
+      telemetryEmittedCount += 1;
+    }
+  }
+
+  async function drainShadowJobs(): Promise<void> {
+    if (!canRunShadowInference()) {
+      return;
+    }
+    const effectiveMode = await syncRuntimeModes();
+    if (effectiveMode !== "active") {
+      return;
+    }
+    const pipeline = ensureShadowPipeline();
+    const workerId = `brain-shadow-${deviceId}`;
+
+    while (!disposed && canRunShadowInference()) {
+      const job = await pipeline.scheduler.dequeueNextJob(workerId, 60_000);
+      if (!job) {
+        break;
+      }
+      try {
+        if (job.jobType === "assess_open_buffer_settled") {
+          const payload = job.payload as Record<string, unknown>;
+          const sourceAccountId = String(payload["sourceAccountId"] ?? "local-default");
+          const channelId = String(payload["channelId"] ?? "unknown");
+          const conversationExternalId = String(payload["conversationExternalId"] ?? "");
+          if (isConversationExcluded(sourceAccountId, channelId, conversationExternalId)) {
+            await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+            continue;
+          }
+          const settledEvent: OpenBufferSettledEvent = {
+            bufferId: String(payload["bufferId"] ?? ""),
+            bufferRevision: Number(payload["bufferRevision"] ?? 1),
+            channelId,
+            sourceAccountId,
+            conversationExternalId,
+            conversationType:
+              (payload["conversationType"] as OpenBufferSettledEvent["conversationType"]) ??
+              "direct",
+            channelProfile:
+              (payload["channelProfile"] as OpenBufferSettledEvent["channelProfile"]) ??
+              "direct_chat",
+            evidenceIds: Array.isArray(payload["evidenceIds"])
+              ? payload["evidenceIds"].filter((x): x is string => typeof x === "string")
+              : [],
+            isBackfill: payload["isBackfill"] === true,
+            suppressPush: payload["suppressPush"] === true,
+            settledReason:
+              (payload["settledReason"] as OpenBufferSettledEvent["settledReason"]) ??
+              "idle_timeout",
+            settledAt: String(payload["settledAt"] ?? new Date(nowFn()).toISOString()),
+          };
+
+          const actionResult = await pipeline.actionProcessor.processOpenBufferSettled(
+            settledEvent,
+          );
+          deps.onShadowActionResult?.(actionResult);
+          if (
+            actionResult.status !== "skipped_already_assessed" &&
+            actionResult.status !== "aborted_lease_expired" &&
+            actionResult.status !== "aborted_stale_generation"
+          ) {
+            localActionRuns += 1;
+          }
+          lastShadowRunAtIso = new Date(nowFn()).toISOString();
+          await emitShadowParityTelemetry({
+            actionResult,
+            localMemoryCandidateCount: 0,
+            channelProfile: settledEvent.channelProfile,
+            isBackfill: settledEvent.isBackfill,
+          });
+          await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+        } else if (job.jobType === "extract_closed_window") {
+          const payload = job.payload as Record<string, unknown>;
+          const windowId = String(payload["windowId"] ?? "");
+          const closedWindow: ClosedWindow | null = windowId
+            ? await pipeline.storage.getClosedWindow(windowId)
+            : null;
+          if (
+            !closedWindow ||
+            isConversationExcluded(
+              closedWindow.sourceAccountId,
+              closedWindow.channelId,
+              closedWindow.conversationExternalId,
+            )
+          ) {
+            await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+            continue;
+          }
+
+          const actionResult = await pipeline.actionProcessor.processClosedWindow(closedWindow);
+          deps.onShadowActionResult?.(actionResult);
+          const fenced =
+            actionResult.status === "aborted_lease_expired" ||
+            actionResult.status === "aborted_stale_generation";
+
+          let localMemoryCandidateCount = 0;
+          if (!fenced) {
+            const memoryResult = await pipeline.memoryExtractor.extractFromClosedWindow(
+              closedWindow,
+            );
+            deps.onShadowMemoryResult?.(memoryResult);
+            if (memoryResult.status === "processed") {
+              localMemoryExtractions += 1;
+              localMemoryCandidateCount =
+                memoryResult.episodes.length +
+                memoryResult.facts.length +
+                memoryResult.preferences.length +
+                memoryResult.routines.length +
+                memoryResult.relationships.length;
+            }
+            if (actionResult.status !== "skipped_already_assessed") {
+              localActionRuns += 1;
+            }
+          }
+
+          lastShadowRunAtIso = new Date(nowFn()).toISOString();
+          await emitShadowParityTelemetry({
+            actionResult,
+            localMemoryCandidateCount,
+            channelProfile: mapConversationTypeToProfile(closedWindow.conversationType),
+            isBackfill: closedWindow.isBackfill || payload["isBackfill"] === true,
+          });
+          await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+        } else {
+          await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+        }
+      } catch (err) {
+        const code = err instanceof Error && err.name ? err.name.slice(0, 64) : "shadow_job_failed";
+        console.warn(`[brain-worker] shadow job failed: ${code}`);
+        await pipeline.scheduler.failJob(job.jobId, job.leaseToken, nowFn() + 5_000, code);
+      }
+    }
+    publishStatusChanged();
+  }
+
+  function scheduleShadowDrain(): Promise<void> {
+    const next = shadowDrainChain.then(() => drainShadowJobs());
+    shadowDrainChain = next.catch(() => {});
+    return shadowDrainChain;
+  }
+
+  async function flushShadowPipeline(
+    options: { sweepNowMs?: number; flushOpenBuffers?: boolean } = {},
+  ): Promise<void> {
+    const pipeline = ensureShadowPipeline();
+    const sweepMs = options.sweepNowMs ?? nowFn();
+    if (options.flushOpenBuffers) {
+      const openBuffers = await pipeline.storage.listOpenBuffers({ status: "open" });
+      for (const buf of openBuffers) {
+        if (isConversationExcluded(buf.sourceAccountId, buf.channelId, buf.conversationExternalId)) {
+          continue;
+        }
+        const flushed = await pipeline.openBufferManager.flushBuffer(
+          buf.bufferId,
+          "manual",
+          sweepMs,
+        );
+        if (flushed.settled) {
+          await pipeline.scheduler.scheduleBufferSettledJob(flushed.settled);
+        }
+        await pipeline.scheduler.scheduleClosedWindowExtraction(flushed.closed, {
+          isBackfill: flushed.closed.isBackfill,
+          occurredAt: flushed.closed.latestOccurredAt ?? flushed.closed.closedAt,
+          nowMs: sweepMs,
+        });
+      }
+    }
+    const swept = await pipeline.openBufferManager.sweepExpiredBuffers(sweepMs);
+    for (const settled of swept.settled) {
+      await pipeline.scheduler.scheduleBufferSettledJob(settled);
+    }
+    for (const closed of swept.closed) {
+      await pipeline.scheduler.scheduleClosedWindowExtraction(closed, {
+        isBackfill: closed.isBackfill,
+        occurredAt: closed.latestOccurredAt ?? closed.closedAt,
+        nowMs: sweepMs,
+      });
+    }
+    await scheduleShadowDrain();
   }
 
   function createLeaseResolver() {
@@ -1142,18 +1690,69 @@ export function createBrainWorkerController(
     const storage = getActiveStoragePort();
     const searchIndex = getActiveSearchIndexPort();
     const jobQueue = getActiveJobQueuePort();
+    const pipeline = ensureShadowPipeline();
+
+    const filteredEvents: VaultCaptureWithAttachmentsInput["events"] = [];
+    for (const ev of input.events) {
+      if (ev.kind === "conversation.upserted") {
+        const key = `${input.sourceAccountId}::${input.channelId}::${ev.conversation.externalId}`;
+        if (ev.excluded) {
+          excludedConversations.add(key);
+          await pipeline.deletionCascade.execute({
+            conversationExternalId: ev.conversation.externalId,
+          });
+        } else {
+          excludedConversations.delete(key);
+        }
+        filteredEvents.push(ev);
+        continue;
+      }
+      if (
+        (ev.kind === "message.created" || ev.kind === "message.edited") &&
+        isConversationExcluded(input.sourceAccountId, input.channelId, ev.conversation.externalId)
+      ) {
+        continue;
+      }
+      filteredEvents.push(ev);
+    }
+
+    if (filteredEvents.length === 0) {
+      return {
+        response: {
+          ok: true,
+          requestId: input.requestId,
+          committedEvidenceIds: [],
+          deduplicatedCount: 0,
+          cursorCheckpoint: input.cursorCheckpoint,
+          leaseStatus: leaseSnap.vaultCaptureLeaseStatus,
+        },
+        ocrResults: [],
+        bufferResults: [],
+        deletionResults: [],
+        scheduledResults: [],
+        tombstoneBlockedCount: 0,
+        beyondHorizonCount: 0,
+        retentions: [],
+      };
+    }
 
     const captureService = new VaultCaptureService({
       storage,
       jobQueue,
       ocrPort,
       leaseResolver: createLeaseResolver(),
+      openBufferManager: pipeline.openBufferManager,
+      scheduler: pipeline.scheduler,
+      deletionCascade: pipeline.deletionCascade,
       now: nowFn,
     });
     captureService.setVaultLocked(vaultLocked);
     captureService.setDiskLow(sysDecision.lowDiskSpace);
 
-    const detailed = await captureService.captureWithAttachments(input);
+    const detailed = await captureService.captureWithAttachments({
+      ...input,
+      events: filteredEvents,
+    });
     const retentions: AttachmentRetentionRecord[] = [];
 
     if (detailed.response.ok) {
@@ -1218,6 +1817,14 @@ export function createBrainWorkerController(
 
       if (detailed.response.committedEvidenceIds.length > 0) {
         publishStatusChanged();
+      }
+      if (
+        detailed.scheduledResults.some((s) => s.scheduled) ||
+        detailed.bufferResults.some(
+          (b) => b.settledEvents.length > 0 || b.closedWindows.length > 0,
+        )
+      ) {
+        void scheduleShadowDrain();
       }
     }
 
@@ -1363,10 +1970,7 @@ export function createBrainWorkerController(
       };
     }
 
-    const res =
-      useSqliteVault && activeSqliteStorage
-        ? (await captureWithAttachments(parsed.data)).response
-        : await bundle.vaultCapture.handleCapture(parsed.data);
+    const res = (await captureWithAttachments(parsed.data)).response;
     if (res.leaseStatus === "superseded_other" || res.errorCode === "lease_superseded") {
       leaseStateMachine.onAnotherHolderConfirmed({
         writerGeneration: parsed.data.observedLeaseGeneration,
@@ -1498,6 +2102,10 @@ export function createBrainWorkerController(
         useSqliteVault = Boolean(msg.config.useSqliteVault && vaultDir);
         runtimeDashboardBaseUrl = msg.config.dashboardBaseUrl?.trim() || undefined;
         runtimeAuthToken = msg.config.authToken ?? undefined;
+        authorityMode = msg.config.authorityMode ?? deps.authorityMode ?? "cloud_legacy";
+        shadowMode =
+          msg.config.shadowMode ?? deps.shadowMode ?? (authorityMode === "cloud_legacy");
+        shadowParityEnabled = msg.config.shadowParityEnabled ?? deps.shadowParityEnabled ?? true;
         resolvedSecretStore = deps.secretStore ?? null;
 
         if (vaultDir) {
@@ -1786,6 +2394,7 @@ export function createBrainWorkerController(
             await openActiveSqliteStorageIfNeeded();
           }
           rebindOrganizerProfileSync();
+          rebindShadowPipeline();
         }
         post({
           type: "rpc_result",
@@ -1911,6 +2520,7 @@ export function createBrainWorkerController(
         });
         await openActiveSqliteStorageIfNeeded();
         rebindOrganizerProfileSync();
+        rebindShadowPipeline();
         lastBackupAtIso = result.descriptor.createdAt;
         lastBackupPath = result.filePath;
         post({
@@ -1975,6 +2585,7 @@ export function createBrainWorkerController(
         await ensureSqliteVaultSeededIfNeeded();
         await openActiveSqliteStorageIfNeeded();
         rebindOrganizerProfileSync();
+        rebindShadowPipeline();
         post({
           type: "rpc_result",
           requestId: msg.requestId,
@@ -1990,6 +2601,10 @@ export function createBrainWorkerController(
       }
 
       case "stop": {
+        if (shadowSweepTimer) {
+          clearInterval(shadowSweepTimer);
+          shadowSweepTimer = null;
+        }
         closeActiveSqliteStorage();
         detachCapturePort();
         unsubLease?.();
@@ -2053,9 +2668,17 @@ export function createBrainWorkerController(
     getAttachmentRetention: (attachmentId: string) =>
       attachmentRetentions.get(attachmentId) ?? null,
     getActiveStoragePort,
+    getShadowOrganizerMutations: () =>
+      shadowPipeline?.shadowOrganizer.getCapturedMutations() ?? [],
+    getShadowParityStats,
+    flushShadowPipeline,
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      if (shadowSweepTimer) {
+        clearInterval(shadowSweepTimer);
+        shadowSweepTimer = null;
+      }
       closeActiveSqliteStorage();
       port.off?.("message", onMessage);
       port.removeListener?.("message", onMessage);

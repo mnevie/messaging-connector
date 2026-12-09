@@ -80,6 +80,7 @@ import type {
   EmailForwardingUpdateInput,
   ExportDesktopDiagnosticsResult,
   LocalAiAppGrantView,
+  ShadowParityDiagnosticsView,
   VaultAccountDeletionInput,
   VaultBackupExportInput,
   VaultBackupInspectInput,
@@ -747,6 +748,7 @@ export async function startDesktopHostService(
       ...brainStatus,
       forcedUpdate: brainStatus.forcedUpdate ? { ...brainStatus.forcedUpdate } : null,
       emailQuota: brainStatus.emailQuota ? { ...brainStatus.emailQuota } : null,
+      ...(brainStatus.shadowParity ? { shadowParity: { ...brainStatus.shadowParity } } : {}),
     },
     vaultLifecycle: cachedVaultLifecycle,
   });
@@ -1416,6 +1418,13 @@ export async function startDesktopHostService(
           pauseMode: nextStatus.pauseMode,
           leaseState: nextStatus.leaseState,
           lowDiskSpace: nextStatus.lowDiskSpace,
+          ...(nextStatus.shadowParity
+            ? {
+                shadowMode: nextStatus.shadowParity.shadowMode,
+                shadowParityEnabled: nextStatus.shadowParity.shadowParityEnabled,
+                authorityMode: nextStatus.shadowParity.authorityMode,
+              }
+            : {}),
         })
         .catch(() => {});
     }
@@ -2236,6 +2245,11 @@ export async function startDesktopHostService(
             : brainStatus.emailQuota
               ? { ...brainStatus.emailQuota }
               : null,
+          ...(nextStatus.shadowParity
+            ? { shadowParity: { ...nextStatus.shadowParity } }
+            : brainStatus.shadowParity
+              ? { shadowParity: { ...brainStatus.shadowParity } }
+              : {}),
         };
         await enqueueCapturePauseSync(brainStatus);
         emitState();
@@ -2313,6 +2327,52 @@ export async function startDesktopHostService(
         throw new Error(`Unsupported diagnostics scope "${scope}".`);
       }
 
+      const localBrain = outgoingInstances.get("local-brain") as
+        | (OutgoingConnectorInstance & {
+            getShadowParityStatus?: () => Pick<
+              ShadowParityDiagnosticsView,
+              | "shadowMode"
+              | "shadowParityEnabled"
+              | "authorityMode"
+              | "liveCloudWriter"
+              | "suppressesLiveCloudWriter"
+            >;
+          })
+        | undefined;
+      const localShadowStatus = localBrain?.getShadowParityStatus?.();
+      const shadowParity: ShadowParityDiagnosticsView | undefined =
+        localShadowStatus || brainStatus.shadowParity
+          ? {
+              shadowMode:
+                localShadowStatus?.shadowMode ?? brainStatus.shadowParity?.shadowMode ?? true,
+              shadowParityEnabled:
+                localShadowStatus?.shadowParityEnabled ??
+                brainStatus.shadowParity?.shadowParityEnabled ??
+                true,
+              authorityMode:
+                localShadowStatus?.authorityMode ??
+                brainStatus.shadowParity?.authorityMode ??
+                "cloud_legacy",
+              liveCloudWriter: "outgoing-mnevie",
+              suppressesLiveCloudWriter: false,
+              ...(brainStatus.shadowParity?.localActionRuns !== undefined
+                ? { localActionRuns: brainStatus.shadowParity.localActionRuns }
+                : {}),
+              ...(brainStatus.shadowParity?.localShadowMutations !== undefined
+                ? { localShadowMutations: brainStatus.shadowParity.localShadowMutations }
+                : {}),
+              ...(brainStatus.shadowParity?.localMemoryExtractions !== undefined
+                ? { localMemoryExtractions: brainStatus.shadowParity.localMemoryExtractions }
+                : {}),
+              ...(brainStatus.shadowParity?.telemetryEmittedCount !== undefined
+                ? { telemetryEmittedCount: brainStatus.shadowParity.telemetryEmittedCount }
+                : {}),
+              ...(brainStatus.shadowParity?.lastShadowRunAtIso !== undefined
+                ? { lastShadowRunAtIso: brainStatus.shadowParity.lastShadowRunAtIso }
+                : {}),
+            }
+          : undefined;
+
       const snapshot: ExportDesktopDiagnosticsResult["snapshot"] = {
         appName,
         appVersion,
@@ -2320,6 +2380,7 @@ export async function startDesktopHostService(
         exportedAtIso,
         incoming,
         outgoing,
+        ...(shadowParity ? { shadowParity } : {}),
       };
       const safeScope = scope.replace(/[^a-zA-Z0-9_-]/g, "-") || "all";
       const fileName = `diagnostics-${safeScope}-${Date.now()}.json`;

@@ -305,7 +305,7 @@ test("checkBoundaries allows @mnevie/incoming-google-messages and enforces isola
   });
 });
 
-test("checkBoundaries allows @mnevie/brain-ports and @mnevie/outgoing-local-brain while forbidding Vault SQLite in incoming/outgoing/connector-worker", () => {
+test("checkBoundaries allows @mnevie/brain-ports, @mnevie/brain-agent-core, @mnevie/brain-actions, and @mnevie/outgoing-local-brain while forbidding Vault SQLite in incoming/outgoing/connector-worker", () => {
   withTempWorkspace((dir) => {
     fs.mkdirSync(path.join(dir, "packages/outgoing-local-brain/src"), { recursive: true });
     fs.mkdirSync(path.join(dir, "packages/incoming-whatsapp/src"), { recursive: true });
@@ -329,7 +329,7 @@ test("checkBoundaries allows @mnevie/brain-ports and @mnevie/outgoing-local-brai
     );
     fs.writeFileSync(
       path.join(dir, "apps/desktop/src/runtime/brain-worker.ts"),
-      'import "@mnevie/brain-ports/stubs";\nexport const bw = true;\n',
+      'import "@mnevie/brain-ports/stubs";\nimport "@mnevie/brain-agent-core";\nimport "@mnevie/brain-actions";\nexport const bw = true;\n',
     );
     assert.equal(checkBoundaries(dir).sourceFilesChecked, 2);
 
