@@ -362,4 +362,80 @@ describe("Split Brain & Connector process isolation (pure-TS)", () => {
       await runtime.stop();
     }
   });
+
+  it("forwards rpcTimeoutMs and initTimeoutMs to BrainWorkerHost and ConnectorWorkerHost", async () => {
+    const userDataDir = makeTempDir();
+    const slowConfig: ConnectorAppConfig = {
+      incoming: [],
+      outgoing: [{ id: "local-brain", package: "@mnevie/outgoing-local-brain", enabled: true, config: {} }],
+      routes: [],
+    };
+    const channels: Array<ReturnType<typeof createNodeMessageChannelPair>> = [];
+
+    const createSlowInitConnectorTransport = (initDelayMs: number) => {
+      const pair = createInMemoryWorkerTransportPair();
+      const ctrl = createConnectorWorkerController(pair.workerPort, {
+        hostServiceStarter: async (opts) => {
+          await new Promise((resolve) => setTimeout(resolve, initDelayMs));
+          return await startDesktopHostService(opts);
+        },
+      });
+      const origKill = pair.hostTransport.kill.bind(pair.hostTransport);
+      pair.hostTransport.kill = () => {
+        ctrl.dispose();
+        return origKill();
+      };
+      return pair.hostTransport;
+    };
+
+    const createFastBrainTransport = () => {
+      const pair = createInMemoryWorkerTransportPair();
+      const ctrl = createBrainWorkerController(pair.workerPort);
+      const origKill = pair.hostTransport.kill.bind(pair.hostTransport);
+      pair.hostTransport.kill = () => {
+        ctrl.dispose();
+        return origKill();
+      };
+      return pair.hostTransport;
+    };
+
+    // 1. Short rpcTimeoutMs without separate initTimeoutMs rejects slow init cleanly.
+    await expect(
+      startSplitDesktopRuntime({
+        rpcTimeoutMs: 40,
+        connectorInit: { userDataDir, connectorsConfig: slowConfig },
+        brainTransportFactory: createFastBrainTransport,
+        connectorTransportFactory: () => createSlowInitConnectorTransport(150),
+        channelPairFactory: () => {
+          const ch = createNodeMessageChannelPair();
+          channels.push(ch);
+          return { rawPort1: ch.rawPort1, rawPort2: ch.rawPort2 };
+        },
+      }),
+    ).rejects.toMatchObject({ code: "connector_worker_rpc_timeout" });
+
+    // 2. Generous initTimeoutMs allows slow cold plugin init while keeping rpcTimeoutMs intact.
+    const runtime = await startSplitDesktopRuntime({
+      rpcTimeoutMs: 2_000,
+      initTimeoutMs: 2_000,
+      connectorInit: { userDataDir, connectorsConfig: slowConfig },
+      brainTransportFactory: createFastBrainTransport,
+      connectorTransportFactory: () => createSlowInitConnectorTransport(150),
+      channelPairFactory: () => {
+        const ch = createNodeMessageChannelPair();
+        channels.push(ch);
+        return { rawPort1: ch.rawPort1, rawPort2: ch.rawPort2 };
+      },
+    });
+    try {
+      expect(await runtime.brain.ping()).toBe(true);
+      expect(await runtime.connector.ping()).toBe(true);
+    } finally {
+      for (const ch of channels) {
+        ch.port1.close();
+        ch.port2.close();
+      }
+      await runtime.stop();
+    }
+  });
 });

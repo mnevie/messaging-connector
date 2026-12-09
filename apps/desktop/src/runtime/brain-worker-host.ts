@@ -41,12 +41,17 @@ export interface BrainWorkerHostOptions {
   transport: WorkerProcessTransport;
   handlers?: BrainWorkerHostHandlers;
   rpcTimeoutMs?: number;
+  initTimeoutMs?: number;
 }
+
+const DEFAULT_BRAIN_RPC_TIMEOUT_MS = 30_000;
+const DEFAULT_BRAIN_INIT_TIMEOUT_MS = 90_000;
 
 export class BrainWorkerHost {
   private readonly transport: WorkerProcessTransport;
   private readonly handlers: BrainWorkerHostHandlers;
   private readonly rpcTimeoutMs: number;
+  private readonly initTimeoutMs: number;
   private readonly pendingRpcs = new Map<
     string,
     {
@@ -70,7 +75,9 @@ export class BrainWorkerHost {
   constructor(options: BrainWorkerHostOptions) {
     this.transport = options.transport;
     this.handlers = options.handlers ?? {};
-    this.rpcTimeoutMs = options.rpcTimeoutMs ?? 30_000;
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_BRAIN_RPC_TIMEOUT_MS;
+    this.initTimeoutMs =
+      options.initTimeoutMs ?? options.rpcTimeoutMs ?? DEFAULT_BRAIN_INIT_TIMEOUT_MS;
     this.workerPid = options.transport.pid;
 
     this.readyPromise = new Promise((resolve, reject) => {
@@ -199,7 +206,7 @@ export class BrainWorkerHost {
     }
   }
 
-  async waitUntilReady(timeoutMs = this.rpcTimeoutMs): Promise<{ pid: number }> {
+  async waitUntilReady(timeoutMs = this.initTimeoutMs): Promise<{ pid: number }> {
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       return await Promise.race([
@@ -222,11 +229,15 @@ export class BrainWorkerHost {
   }
 
   async init(config: BrainInitConfig = {}): Promise<BrainVaultStatsSnapshot> {
-    return await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
-      type: "init",
-      requestId,
-      config,
-    }));
+    return await this.callRpc<BrainVaultStatsSnapshot>(
+      (requestId) => ({
+        type: "init",
+        requestId,
+        config,
+      }),
+      undefined,
+      this.initTimeoutMs,
+    );
   }
 
   async attachVaultCapturePort(port1: RawMessagePortLike): Promise<void> {
