@@ -10,6 +10,7 @@ export const ALLOWED_MNEVIE_PACKAGES = new Set([
   "@mnevie/connector-kit",
   "@mnevie/connector-core",
   "@mnevie/brain-ports",
+  "@mnevie/brain-storage-sqlite",
   "@mnevie/outgoing-mnevie",
   "@mnevie/outgoing-local-brain",
   "@mnevie/incoming-apple-messages",
@@ -234,6 +235,22 @@ function isVaultSqliteIsolationTarget(relFile) {
   );
 }
 
+function isAllowedBrainStorageSqliteFile(relFile) {
+  if (relFile === "apps/desktop/package.json") {
+    return true;
+  }
+  if (
+    relFile.startsWith("apps/desktop/src/runtime/brain-worker") &&
+    !relFile.startsWith("apps/desktop/src/runtime/brain-worker-host")
+  ) {
+    return true;
+  }
+  if (relFile.startsWith("apps/desktop/src/runtime/vault-backup-manager")) {
+    return true;
+  }
+  return false;
+}
+
 function checkPackageNameAllowed(pkgName, relFile) {
   if (!pkgName) return;
   if (FORBIDDEN_APP_NAMES.has(pkgName)) {
@@ -303,6 +320,12 @@ function checkPackageNameAllowed(pkgName, relFile) {
     FORBIDDEN_VAULT_SQLITE_PACKAGES.has(pkgName)
   ) {
     throw new Error(`Forbidden direct Vault SQLite import in ${relFile}: ${pkgName}`);
+  }
+
+  if (pkgName === "@mnevie/brain-storage-sqlite" && !isAllowedBrainStorageSqliteFile(relFile)) {
+    throw new Error(
+      `Forbidden direct Vault SQLite import in ${relFile}: @mnevie/brain-storage-sqlite is permitted only in apps/desktop/src/runtime/brain-worker* and apps/desktop/src/runtime/vault-backup-manager*`,
+    );
   }
 
   const inDesktopRuntimeOrUi =
@@ -427,6 +450,17 @@ export function checkBoundaries(root = ROOT) {
       }
       if (isVaultSqliteIsolationTarget(relFile)) {
         for (const { label, regex } of VAULT_SQLITE_REFERENCE_PATTERNS) {
+          const hit = content.match(regex);
+          if (hit) {
+            throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);
+          }
+        }
+      } else if (
+        SOURCE_EXTENSIONS.has(ext) &&
+        (relFile.startsWith("apps/") || relFile.startsWith("packages/")) &&
+        !isAllowedBrainStorageSqliteFile(relFile)
+      ) {
+        for (const { label, regex } of VAULT_SQLITE_REFERENCE_PATTERNS.slice(0, 2)) {
           const hit = content.match(regex);
           if (hit) {
             throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);

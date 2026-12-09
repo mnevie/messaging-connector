@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, powerMonitor } from "electron";
+import { app, BrowserWindow, dialog, powerMonitor } from "electron";
 import {
   VAULT_CAPTURE_IPC_CHANNEL,
   type VaultCaptureRequest,
@@ -28,6 +28,7 @@ import {
   createDirectoryAppPaths,
   createElectronAppPaths,
   createInMemorySecretStore,
+  ensureAppDirectories,
   getPlatformKind,
 } from "@mnevie/connector-kit/platform";
 import { EncryptedConnectorStore } from "@mnevie/connector-kit/storage";
@@ -531,11 +532,18 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     typeof powerMonitor.isOnBatteryPower === "function"
       ? powerMonitor.isOnBatteryPower()
       : false;
-  const vaultDir = createElectronAppPaths(undefined, "messaging-connector").baseDir;
 
   // Launch isolated Brain utilityProcess #1 as the sole holder of Vault DEK & Vault writes.
+  const appPaths = ensureAppDirectories(createElectronAppPaths(app, "messaging-connector"));
+  const vaultDir = path.join(appPaths.baseDir, "vault");
+  const skipKeychain = process.env.MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN === "1";
+  const vaultSecretStore = skipKeychain
+    ? createInMemorySecretStore()
+    : new ElectronSafeStorageSecretStore({ secretsDir: path.join(vaultDir, "secrets") });
+
   brainHost = new BrainWorkerHost({
     transport: createElectronBrainWorkerTransport(),
+    secretStore: vaultSecretStore,
     handlers: {
       onBrainStatusChanged: (stats) => {
         if (serviceHandle) {
@@ -549,6 +557,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     vaultDir,
     brainVersion: DESKTOP_CONNECTOR_VERSION,
     initialOnBattery,
+    useSqliteVault: true,
   });
   const { rawPort1, rawPort2 } = createElectronMessageChannelPair();
   await brainHost.attachVaultCapturePort(rawPort1);
@@ -609,6 +618,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     });
   };
 
+  const activeBrainHost = brainHost;
   serviceHandle = await startDesktopHostService({
     pluginConfigOverrides: {
       "local-brain": {
@@ -619,6 +629,35 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       if (brainHost?.isAlive()) {
         await brainHost.setPauseMode(pauseMode);
       }
+    },
+    vaultLifecycleBridge: {
+      getState: () => activeBrainHost.getVaultLifecycleState(),
+      evaluateSignIn: (input) => activeBrainHost.evaluateSignInBinding(input),
+      resolveCollision: (choice) => activeBrainHost.resolveVaultCollision(choice),
+      signOut: (input) => activeBrainHost.executeSignOut(input),
+      deleteAccount: (input) => activeBrainHost.executeAccountDeletion(input),
+      evaluateDeviceSwitch: (input) => activeBrainHost.evaluateDeviceSwitch(input),
+      confirmDeviceSwitch: (confirm) => activeBrainHost.confirmDeviceSwitch(confirm),
+      acknowledgeReadOnlyMode: () => activeBrainHost.acknowledgeReadOnlyMode(),
+      exportBackup: (input) => activeBrainHost.exportVaultBackup(input),
+      inspectBackup: (input) => activeBrainHost.inspectVaultBackup(input),
+      restoreBackup: (input) => activeBrainHost.restoreVaultBackup(input),
+      pickBackupSavePath: async () => {
+        const res = await dialog.showSaveDialog({
+          title: "Export Encrypted Mnevie Vault Backup",
+          defaultPath: "mnevie-vault-backup.mnevie-vault",
+          filters: [{ name: "Mnevie Vault Archive", extensions: ["mnevie-vault"] }],
+        });
+        return res.canceled ? null : (res.filePath ?? null);
+      },
+      pickBackupOpenPath: async () => {
+        const res = await dialog.showOpenDialog({
+          title: "Select Encrypted Mnevie Vault Backup",
+          properties: ["openFile"],
+          filters: [{ name: "Mnevie Vault Archive", extensions: ["mnevie-vault"] }],
+        });
+        return res.canceled ? null : (res.filePaths[0] ?? null);
+      },
     },
     onError: (err) => {
       void crashReporter.captureException(err).catch(() => {});

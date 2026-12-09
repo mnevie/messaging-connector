@@ -68,8 +68,22 @@ import type {
   DesktopNavView,
   DestinationCatalogItem,
   ExportDesktopDiagnosticsResult,
+  VaultAccountDeletionInput,
+  VaultBackupExportInput,
+  VaultBackupInspectInput,
+  VaultBackupInspectionView,
+  VaultBackupRestoreInput,
+  VaultCollisionChoice,
+  VaultDeviceSwitchEvaluateInput,
+  VaultLifecycleActionResult,
+  VaultLifecycleUiState,
+  VaultSignInEvaluateInput,
+  VaultSignOutInput,
 } from "../ui/ipc-types.js";
+import { DeviceSwitchController } from "./device-switch-controller.js";
+import { SignOutLifecycleController } from "./sign-out-lifecycle.js";
 import { migrateLegacyChannelStorage } from "./storage-migration.js";
+import { VaultBindingManager } from "./vault-binding-manager.js";
 
 export const DESKTOP_CONNECTOR_APP_NAME = "Messaging Connector" as const;
 export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as const;
@@ -83,6 +97,22 @@ export function getDestinationConfigSecretKey(fieldName: string): string {
 }
 
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+
+export interface VaultLifecycleBridge {
+  getState(): Promise<VaultLifecycleUiState>;
+  evaluateSignIn(input: VaultSignInEvaluateInput): Promise<{ lifecycle: VaultLifecycleUiState }>;
+  resolveCollision(choice: VaultCollisionChoice): Promise<{ lifecycle: VaultLifecycleUiState }>;
+  signOut(input: VaultSignOutInput): Promise<{ lifecycle: VaultLifecycleUiState }>;
+  deleteAccount(input: VaultAccountDeletionInput): Promise<{ lifecycle: VaultLifecycleUiState }>;
+  evaluateDeviceSwitch(input: VaultDeviceSwitchEvaluateInput): Promise<{ lifecycle: VaultLifecycleUiState }>;
+  confirmDeviceSwitch(confirmStrandedEvidenceWarning: boolean): Promise<{ lifecycle: VaultLifecycleUiState }>;
+  acknowledgeReadOnlyMode(): Promise<{ lifecycle: VaultLifecycleUiState }>;
+  exportBackup(input: VaultBackupExportInput): Promise<{ lifecycle: VaultLifecycleUiState; data?: unknown }>;
+  inspectBackup(input: VaultBackupInspectInput): Promise<VaultBackupInspectionView>;
+  restoreBackup(input: VaultBackupRestoreInput): Promise<{ lifecycle: VaultLifecycleUiState; data?: unknown }>;
+  pickBackupSavePath?: () => Promise<string | null>;
+  pickBackupOpenPath?: () => Promise<string | null>;
+}
 
 export interface DesktopHostServiceOptions {
   appName?: string;
@@ -109,6 +139,8 @@ export interface DesktopHostServiceOptions {
   onError?: (err: unknown) => void;
   shutdownTimeoutMs?: number;
   enableTestDispatch?: boolean;
+  vaultLifecycleBridge?: VaultLifecycleBridge;
+  deleteCloudAccount?: (params: { confirmationPhrase: string }) => Promise<void>;
 }
 
 export interface DesktopHostServiceHandle {
@@ -154,6 +186,20 @@ export interface DesktopHostServiceHandle {
   downloadAndInstallUpdate(): Promise<AppUiState>;
   quitAndInstallUpdate(): void;
   exportDiagnostics(scope?: DesktopDiagnosticsScope): Promise<ExportDesktopDiagnosticsResult>;
+  vaultLifecycle: {
+    evaluateSignIn(input: VaultSignInEvaluateInput): Promise<VaultLifecycleActionResult>;
+    resolveCollision(choice: VaultCollisionChoice): Promise<VaultLifecycleActionResult>;
+    signOut(input: VaultSignOutInput): Promise<VaultLifecycleActionResult>;
+    deleteAccount(input: VaultAccountDeletionInput): Promise<VaultLifecycleActionResult>;
+    evaluateDeviceSwitch(input: VaultDeviceSwitchEvaluateInput): Promise<VaultLifecycleActionResult>;
+    confirmDeviceSwitch(confirmStrandedEvidenceWarning: boolean): Promise<VaultLifecycleActionResult>;
+    acknowledgeReadOnlyMode(): Promise<VaultLifecycleActionResult>;
+    exportBackup(input: VaultBackupExportInput): Promise<VaultLifecycleActionResult>;
+    inspectBackup(input: VaultBackupInspectInput): Promise<VaultLifecycleActionResult<VaultBackupInspectionView>>;
+    restoreBackup(input: VaultBackupRestoreInput): Promise<VaultLifecycleActionResult>;
+    pickBackupSavePath(): Promise<string | null>;
+    pickBackupOpenPath(): Promise<string | null>;
+  };
   dispatchTestEvents?: (incomingId: string, events: readonly NormalizedIncomingEvent[]) => void;
   stop(): Promise<void>;
 }
@@ -545,6 +591,51 @@ export async function startDesktopHostService(
   const autoPausedIncomingIds = new Set<string>();
   let pauseSyncChain: Promise<void> = Promise.resolve();
 
+  const fallbackBindingManager = new VaultBindingManager({
+    bindingFilePath: path.join(hostPaths.baseDir, "vault", "vault-binding.json"),
+  });
+  const initialFallbackRec = fallbackBindingManager.getRecord();
+  let fallbackVaultLocked = initialFallbackRec.vaultLocked;
+  let fallbackSignedOutLocked = initialFallbackRec.signedOutLocked;
+  let fallbackLeaseMode: VaultLifecycleUiState["leaseMode"] = "unleased";
+  const fallbackDeviceSwitch = new DeviceSwitchController({
+    acquireCloudAuthorityAndLease: async ({ expectedMinGeneration }) => ({
+      writerGeneration: expectedMinGeneration,
+    }),
+  });
+  const buildFallbackVaultLifecycle = (): VaultLifecycleUiState => {
+    const rec = fallbackBindingManager.getRecord();
+    return {
+      vaultId: rec.vaultId,
+      boundUserId: rec.boundUserId,
+      boundUserLabel: rec.boundUserLabel,
+      hasVaultDek: true,
+      hasInboxKeypair: true,
+      vaultLocked: fallbackVaultLocked,
+      leaseMode: fallbackLeaseMode,
+      writerGeneration: rec.writerGeneration,
+      lastOrganizerEventSeq: rec.lastOrganizerEventSeq,
+      committedEvidenceCount: 0,
+      archivedProfilesCount: rec.archivedProfiles.length,
+      pendingMergeUpload: rec.pendingMergeUpload,
+      signedOutLocked: fallbackSignedOutLocked,
+      pendingCollision: fallbackBindingManager.getPendingCollision(),
+      deviceSwitch: fallbackDeviceSwitch.getState(),
+      lastBackupAtIso: null,
+      lastBackupPath: null,
+    };
+  };
+  let cachedVaultLifecycle: VaultLifecycleUiState = buildFallbackVaultLifecycle();
+  if (options.vaultLifecycleBridge) {
+    void options.vaultLifecycleBridge
+      .getState()
+      .then((s) => {
+        cachedVaultLifecycle = s;
+        emitState();
+      })
+      .catch(() => {});
+  }
+
   const incomingDescriptors: LoadedIncomingPluginDescriptor[] = [];
   const outgoingDescriptors: LoadedOutgoingPluginDescriptor[] = [];
   const incomingInstances = new Map<string, IncomingConnectorInstance>();
@@ -627,6 +718,7 @@ export async function startDesktopHostService(
       forcedUpdate: brainStatus.forcedUpdate ? { ...brainStatus.forcedUpdate } : null,
       emailQuota: brainStatus.emailQuota ? { ...brainStatus.emailQuota } : null,
     },
+    vaultLifecycle: cachedVaultLifecycle,
   });
 
   const emitState = (): void => {
@@ -861,6 +953,70 @@ export async function startDesktopHostService(
       quitAndInstallUpdate: () => {},
       exportDiagnostics: async () => {
         throw new Error("Messaging Connector instance lock not acquired.");
+      },
+      vaultLifecycle: {
+        evaluateSignIn: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        resolveCollision: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        signOut: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        deleteAccount: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        evaluateDeviceSwitch: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        confirmDeviceSwitch: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        acknowledgeReadOnlyMode: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        exportBackup: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        inspectBackup: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        restoreBackup: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        pickBackupSavePath: async () => null,
+        pickBackupOpenPath: async () => null,
       },
       stop: async () => {
         shell?.dispose();
@@ -1695,6 +1851,195 @@ export async function startDesktopHostService(
         snapshot,
       };
     },
+    vaultLifecycle: (() => {
+      const clearMnevieCloudSession = async (): Promise<void> => {
+        const mnevieOut = outgoingInstances.get("mnevie");
+        if (mnevieOut) {
+          await mnevieOut.invokeAction("sign_out").catch(() => {});
+        }
+      };
+
+      const fallbackSignOutController = new SignOutLifecycleController({
+        clearOAuthTokens: clearMnevieCloudSession,
+        disconnectSessionBroker: async () => {
+          fallbackLeaseMode = "unleased";
+        },
+        pauseBrain: async () => {
+          fallbackVaultLocked = true;
+        },
+        lockVault: async () => {
+          fallbackVaultLocked = true;
+          fallbackSignedOutLocked = true;
+          fallbackBindingManager.setLockState({ vaultLocked: true, signedOutLocked: true });
+        },
+        wipeLocalVaultAndDek: async () => {
+          fallbackVaultLocked = true;
+          fallbackSignedOutLocked = true;
+          fallbackBindingManager.resetForLocalWipe({ lockAfterWipe: true });
+        },
+        deleteCloudAccount: async () => {
+          if (!options.deleteCloudAccount) {
+            throw Object.assign(
+              new Error("Cloud account deletion endpoint is unavailable; cannot delete cloud account."),
+              { code: "cloud_account_deletion_unavailable" },
+            );
+          }
+          await options.deleteCloudAccount({ confirmationPhrase: "DELETE" });
+        },
+      });
+
+      const runLifecycleAction = async <T = unknown>(
+        fn: () => Promise<{ lifecycle: VaultLifecycleUiState; data?: T }>,
+      ): Promise<VaultLifecycleActionResult<T>> => {
+        try {
+          const out = await fn();
+          cachedVaultLifecycle = out.lifecycle;
+          lastError = null;
+          emitState();
+          return { ok: true, state: getUiState(), ...(out.data !== undefined ? { data: out.data } : {}) };
+        } catch (err) {
+          const code = sanitizeErrorCode(err);
+          return {
+            ok: false,
+            state: getUiState(),
+            errorCode: code,
+            errorMessage: err instanceof Error ? err.message : code,
+          };
+        }
+      };
+
+      return {
+        evaluateSignIn: (input) =>
+          runLifecycleAction(async () => {
+            if (options.vaultLifecycleBridge) {
+              return await options.vaultLifecycleBridge.evaluateSignIn(input);
+            }
+            const res = fallbackBindingManager.evaluateSignIn(input);
+            if (res.status === "bound") {
+              fallbackSignedOutLocked = false;
+              fallbackVaultLocked = false;
+            } else {
+              fallbackVaultLocked = true;
+            }
+            return { lifecycle: buildFallbackVaultLifecycle() };
+          }),
+        resolveCollision: (choice) =>
+          runLifecycleAction(async () => {
+            if (options.vaultLifecycleBridge) {
+              return await options.vaultLifecycleBridge.resolveCollision(choice);
+            }
+            const res = await fallbackBindingManager.resolveCollision(choice);
+            fallbackVaultLocked = res.record.vaultLocked;
+            fallbackSignedOutLocked = res.record.signedOutLocked;
+            return { lifecycle: buildFallbackVaultLifecycle() };
+          }),
+        signOut: (input) =>
+          runLifecycleAction(async () => {
+            if (options.vaultLifecycleBridge) {
+              const out = await options.vaultLifecycleBridge.signOut(input);
+              await clearMnevieCloudSession();
+              return out;
+            }
+            await fallbackSignOutController.executeSignOut(input);
+            return { lifecycle: buildFallbackVaultLifecycle() };
+          }),
+        deleteAccount: (input) =>
+          runLifecycleAction(async () => {
+            if (options.vaultLifecycleBridge) {
+              const out = await options.vaultLifecycleBridge.deleteAccount(input);
+              await clearMnevieCloudSession();
+              return out;
+            }
+            await fallbackSignOutController.executeAccountDeletion(input);
+            return { lifecycle: buildFallbackVaultLifecycle() };
+          }),
+        evaluateDeviceSwitch: (input) =>
+          runLifecycleAction(async () => {
+            if (options.vaultLifecycleBridge) {
+              return await options.vaultLifecycleBridge.evaluateDeviceSwitch(input);
+            }
+            const rec = fallbackBindingManager.getRecord();
+            const st = fallbackDeviceSwitch.evaluate({
+              leaseStatus: input.leaseStatus,
+              localVaultId: rec.vaultId,
+              localWriterGeneration: rec.writerGeneration,
+              cloudActiveVaultId: input.cloudActiveVaultId,
+              cloudWriterGeneration: input.cloudWriterGeneration,
+              currentHolderDeviceLabel: input.currentHolderDeviceLabel,
+              currentHolderLastActiveAtIso: input.currentHolderLastActiveAtIso,
+              strandedOfflineEvidenceCount: input.strandedOfflineEvidenceCount,
+            });
+            if (st.readOnlyMode) {
+              fallbackLeaseMode = "superseded_other";
+            }
+            return { lifecycle: buildFallbackVaultLifecycle() };
+          }),
+        confirmDeviceSwitch: (confirmStrandedEvidenceWarning) =>
+          runLifecycleAction(async () => {
+            if (options.vaultLifecycleBridge) {
+              return await options.vaultLifecycleBridge.confirmDeviceSwitch(
+                confirmStrandedEvidenceWarning,
+              );
+            }
+            const rec = fallbackBindingManager.getRecord();
+            const res = await fallbackDeviceSwitch.confirmSwitchToThisDevice({
+              localVaultId: rec.vaultId,
+              confirmStrandedEvidenceWarning,
+            });
+            fallbackBindingManager.setWriterGeneration(res.newWriterGeneration);
+            fallbackLeaseMode = "active_self";
+            fallbackVaultLocked = false;
+            return { lifecycle: buildFallbackVaultLifecycle() };
+          }),
+        acknowledgeReadOnlyMode: () =>
+          runLifecycleAction(async () => {
+            if (options.vaultLifecycleBridge) {
+              return await options.vaultLifecycleBridge.acknowledgeReadOnlyMode();
+            }
+            fallbackDeviceSwitch.acknowledgeReadOnlyMode();
+            return { lifecycle: buildFallbackVaultLifecycle() };
+          }),
+        exportBackup: (input) =>
+          runLifecycleAction(async () => {
+            if (!options.vaultLifecycleBridge) {
+              throw new Error("Brain worker backup bridge is unavailable.");
+            }
+            return await options.vaultLifecycleBridge.exportBackup(input);
+          }),
+        inspectBackup: async (input) => {
+          try {
+            if (!options.vaultLifecycleBridge) {
+              throw new Error("Brain worker backup bridge is unavailable.");
+            }
+            const data = await options.vaultLifecycleBridge.inspectBackup(input);
+            return { ok: true, state: getUiState(), data };
+          } catch (err) {
+            const code = sanitizeErrorCode(err);
+            return {
+              ok: false,
+              state: getUiState(),
+              errorCode: code,
+              errorMessage: err instanceof Error ? err.message : code,
+            };
+          }
+        },
+        restoreBackup: (input) =>
+          runLifecycleAction(async () => {
+            if (!options.vaultLifecycleBridge) {
+              throw new Error("Brain worker backup bridge is unavailable.");
+            }
+            return await options.vaultLifecycleBridge.restoreBackup(input);
+          }),
+        pickBackupSavePath: async () =>
+          options.vaultLifecycleBridge?.pickBackupSavePath
+            ? await options.vaultLifecycleBridge.pickBackupSavePath()
+            : null,
+        pickBackupOpenPath: async () =>
+          options.vaultLifecycleBridge?.pickBackupOpenPath
+            ? await options.vaultLifecycleBridge.pickBackupOpenPath()
+            : null,
+      };
+    })(),
     ...(options.enableTestDispatch
       ? {
           dispatchTestEvents: (incomingId: string, events: readonly NormalizedIncomingEvent[]) => {

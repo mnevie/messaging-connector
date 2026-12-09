@@ -376,3 +376,45 @@ test("checkBoundaries allows @mnevie/brain-ports and @mnevie/outgoing-local-brai
     assert.throws(() => checkBoundaries(dir), /Forbidden direct Vault SQLite import/);
   });
 });
+
+test("checkBoundaries allows @mnevie/brain-storage-sqlite ONLY in brain-worker* and vault-backup-manager*", () => {
+  withTempWorkspace((dir) => {
+    const brainStoragePkg = ["@mnevie", "brain-storage-sqlite"].join("/");
+    fs.mkdirSync(path.join(dir, "apps/desktop/src/runtime"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "apps/desktop/src/ui"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "packages/connector-core/src"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/package.json"),
+      JSON.stringify({
+        name: "@mnevie/messaging-connector",
+        dependencies: { [brainStoragePkg]: "0.1.0" },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/runtime/brain-worker.ts"),
+      `export async function open() { return await import("${brainStoragePkg}"); }\n`,
+    );
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/runtime/vault-backup-manager.ts"),
+      `export async function backup() { return await import("${brainStoragePkg}"); }\n`,
+    );
+    assert.equal(checkBoundaries(dir).sourceFilesChecked, 2);
+
+    const forbiddenTargets = [
+      "apps/desktop/src/main.ts",
+      "apps/desktop/src/runtime/desktop-host-service.ts",
+      "apps/desktop/src/runtime/brain-worker-host.ts",
+      "apps/desktop/src/runtime/connector-worker.ts",
+      "apps/desktop/src/ui/renderer.ts",
+      "packages/connector-core/src/bad.ts",
+    ];
+
+    for (const relTarget of forbiddenTargets) {
+      const absTarget = path.join(dir, relTarget);
+      fs.writeFileSync(absTarget, `import "${brainStoragePkg}";\n`);
+      assert.throws(() => checkBoundaries(dir), /Forbidden direct Vault SQLite import/);
+      fs.rmSync(absTarget);
+    }
+  });
+});

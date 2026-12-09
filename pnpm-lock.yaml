@@ -6,6 +6,7 @@ settings:
 
 overrides:
   '@mnevie/brain-ports': file:vendor/mnevie-brain-ports-0.1.0.tgz
+  '@mnevie/brain-storage-sqlite': file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz
   '@mnevie/connector-kit': file:vendor/mnevie-connector-kit-0.1.0.tgz
   '@mnevie/ingestion-protocol': file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
   '@mnevie/ingestion-client': file:vendor/mnevie-ingestion-client-0.2.0.tgz
@@ -47,6 +48,9 @@ importers:
       '@mnevie/brain-ports':
         specifier: file:../../vendor/mnevie-brain-ports-0.1.0.tgz
         version: file:vendor/mnevie-brain-ports-0.1.0.tgz
+      '@mnevie/brain-storage-sqlite':
+        specifier: file:../../vendor/mnevie-brain-storage-sqlite-0.1.0.tgz
+        version: file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz
       '@mnevie/connector-core':
         specifier: workspace:*
         version: link:../../packages/connector-core
@@ -670,6 +674,10 @@ packages:
 
   '@mnevie/brain-ports@file:vendor/mnevie-brain-ports-0.1.0.tgz':
     resolution: {integrity: sha512-WBF6T3a8fJeXtebnav1q+xRE0M+CDG2HGDN/NWjWUrGptLqEKw9+ts9gZ0uS7Fqg2PNgIakN4q/dtFDR9x8erQ==, tarball: file:vendor/mnevie-brain-ports-0.1.0.tgz}
+    version: 0.1.0
+
+  '@mnevie/brain-storage-sqlite@file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz':
+    resolution: {integrity: sha512-dNDdti1jGzs15uIxXe8nv5i4Oa4gtHEpPt/Ukzmh3AYdCglUDm2Qr3/K6DZWTTZB8V/3oRFX7+5ODKpmxDCKLg==, tarball: file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz}
     version: 0.1.0
 
   '@mnevie/connector-kit@file:vendor/mnevie-connector-kit-0.1.0.tgz':
@@ -2992,6 +3000,13 @@ snapshots:
   '@mnevie/brain-ports@file:vendor/mnevie-brain-ports-0.1.0.tgz':
     dependencies:
       '@mnevie/ingestion-protocol': file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
+      zod: 3.25.76
+
+  '@mnevie/brain-storage-sqlite@file:vendor/mnevie-brain-storage-sqlite-0.1.0.tgz':
+    dependencies:
+      '@mnevie/brain-ports': file:vendor/mnevie-brain-ports-0.1.0.tgz
+      '@mnevie/ingestion-protocol': file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
+      better-sqlite3-multiple-ciphers: 13.2.0
       zod: 3.25.76
 
   '@mnevie/connector-kit@file:vendor/mnevie-connector-kit-0.1.0.tgz(supports-color@7.2.0)':
