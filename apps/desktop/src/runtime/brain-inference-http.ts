@@ -191,6 +191,7 @@ export interface BrainInferenceHttpAdapterOptions {
   stage?: BrainInferenceStage;
   connector?: BrainInferenceConnector;
   defaultModelProfile?: string;
+  provider?: "vertex" | "openai";
   embeddingModel?: string;
   embeddingDimensions?: 768 | 1536;
   timeoutMs?: number;
@@ -199,6 +200,7 @@ export interface BrainInferenceHttpAdapterOptions {
 }
 
 export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
+  readonly provider: "vertex" | "openai";
   readonly model: string;
   readonly dimensions: number;
 
@@ -221,6 +223,7 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
     this.defaultStage = options.stage ?? "extraction";
     this.defaultConnector = options.connector ?? "system";
     this.defaultModelProfile = options.defaultModelProfile;
+    this.provider = options.provider ?? "vertex";
     this.model = options.embeddingModel ?? "text-embedding-004";
     this.dimensions = options.embeddingDimensions ?? 768;
     this.timeoutMs = options.timeoutMs ?? 60_000;
@@ -356,6 +359,8 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
       text?: string;
       toolCalls?: Array<{ callId: string; toolName: string; arguments: Record<string, unknown> }>;
       finishReason?: "stop" | "tool_calls" | "length" | "error";
+      structuredPlanningError?: string;
+      toolCallRejection?: string;
       usage: InferenceUsage;
     }>(
       "/api/mobile/brain/inference",
@@ -395,6 +400,12 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
       ...(typeof body?.text === "string" ? { text: body.text } : {}),
       toolCalls: Array.isArray(body?.toolCalls) ? body.toolCalls : [],
       finishReason: body?.finishReason ?? "stop",
+      ...(typeof body?.structuredPlanningError === "string"
+        ? { structuredPlanningError: body.structuredPlanningError }
+        : {}),
+      ...(typeof body?.toolCallRejection === "string"
+        ? { toolCallRejection: body.toolCallRejection }
+        : {}),
       usage: InferenceUsageSchema.parse(body?.usage),
     };
   }
