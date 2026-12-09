@@ -436,6 +436,7 @@ export class BrainWorkerHost {
   async configureBrokerSession(input: {
     signedInUserId?: string | null;
     brokerBaseUrl?: string | null;
+    dashboardBaseUrl?: string | null;
     authToken?: string | null;
     connect?: boolean;
     takeover?: boolean;

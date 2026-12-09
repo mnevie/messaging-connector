@@ -558,6 +558,12 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     brainVersion: DESKTOP_CONNECTOR_VERSION,
     initialOnBattery,
     useSqliteVault: true,
+    brokerBaseUrl: process.env.MNEVIE_BROKER_URL?.trim() || undefined,
+    dashboardBaseUrl:
+      process.env.MNEVIE_API_URL?.trim() ||
+      process.env.MNEVIE_DASHBOARD_URL?.trim() ||
+      undefined,
+    authToken: process.env.MNEVIE_AUTH_TOKEN?.trim() || undefined,
   });
   const { rawPort1, rawPort2 } = createElectronMessageChannelPair();
   await brainHost.attachVaultCapturePort(rawPort1);

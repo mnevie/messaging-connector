@@ -11,10 +11,12 @@ import {
   type KeyObject,
 } from "node:crypto";
 import {
+  AckPendingInboxRequestSchema,
   BoundedPersonPreferenceSchema,
   DerivedProfileSnapshotSchema,
   FORBIDDEN_ORGANIZER_PROFILE_FIELDS,
   OrganizerProfileStateSchema,
+  PendingInboxBatchSchema,
   ProfileCorrectionPayloadSchema,
   findForbiddenOrganizerProfileField,
   type BoundedPersonPreferenceOutput,
@@ -75,6 +77,9 @@ export interface OrganizerProfileSyncDeps {
   getAuthToken?: () => string | null | undefined;
   getWriterGeneration?: () => number | undefined;
   getInboxPrivateKeyPem?: () => string | null | undefined;
+  getVaultId?: () => string;
+  getLastInboxSeq?: () => number;
+  onInboxSeqAcked?: (seq: number) => void;
   now?: () => number;
   onError?: (err: unknown) => void;
   onProfileSynced?: (state: OrganizerProfileStateOutput) => void;
@@ -353,7 +358,7 @@ export function decryptSealedPendingInboxPayload(params: {
 }
 
 export class OrganizerProfileSyncManager {
-  private readonly config: Required<Pick<OrganizerProfileSyncConfig, "deviceId" | "debounceMs">> & {
+  private config: Required<Pick<OrganizerProfileSyncConfig, "deviceId" | "debounceMs">> & {
     apiBaseUrl?: string;
   };
   private readonly deps: OrganizerProfileSyncDeps;
@@ -361,8 +366,15 @@ export class OrganizerProfileSyncManager {
   private readonly fetchFn: typeof fetch;
   private readonly nowFn: () => number;
 
+  private authTokenOverride: string | null | undefined = undefined;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private flushingPromise: Promise<OrganizerProfilePutApiResponse | null> | null = null;
+  private drainingPromise: Promise<{
+    fetchedCount: number;
+    consumedCount: number;
+    highestSeq: number;
+    acked: boolean;
+  }> | null = null;
   private dirtyAfterFlush = false;
   private disposed = false;
 
@@ -385,6 +397,31 @@ export class OrganizerProfileSyncManager {
         organizer: deps.organizerPort,
         now: this.nowFn,
       });
+  }
+
+  updateConfig(update: {
+    apiBaseUrl?: string | null;
+    authToken?: string | null;
+    deviceId?: string;
+  }): void {
+    if (update.apiBaseUrl !== undefined) {
+      this.config.apiBaseUrl = update.apiBaseUrl
+        ? update.apiBaseUrl.trim().replace(/\/+$/, "") || undefined
+        : undefined;
+    }
+    if (update.authToken !== undefined) {
+      this.authTokenOverride = update.authToken;
+    }
+    if (update.deviceId !== undefined && update.deviceId.trim()) {
+      this.config.deviceId = update.deviceId.trim();
+    }
+  }
+
+  private resolveAuthToken(): string | null | undefined {
+    if (this.authTokenOverride !== undefined) {
+      return this.authTokenOverride;
+    }
+    return this.deps.getAuthToken?.();
   }
 
   schedulePush(): void {
@@ -454,7 +491,7 @@ export class OrganizerProfileSyncManager {
 
         let apiRes: OrganizerProfilePutApiResponse;
         if (this.config.apiBaseUrl) {
-          const token = this.deps.getAuthToken?.();
+          const token = this.resolveAuthToken();
           const headers: Record<string, string> = {
             "content-type": "application/json",
           };
@@ -517,6 +554,7 @@ export class OrganizerProfileSyncManager {
           lastPushedProfileRevision: acceptedProfileRev,
           lastKnownSettingsRevision: watermark?.lastKnownSettingsRevision ?? 0,
           suppressedKeys: [...suppressedSet],
+          userOverrides: watermark?.userOverrides ?? {},
           lastPushedAt: nowIso,
           updatedAt: nowIso,
         });
@@ -570,13 +608,110 @@ export class OrganizerProfileSyncManager {
       );
     }
     const watermarkNowIso = new Date(this.nowFn()).toISOString();
+    const nextOverrides: Record<string, string | boolean | null> = {
+      ...(watermark?.userOverrides ?? {}),
+    };
+    if (
+      parsed.preferenceKey &&
+      parsed.preferenceValue &&
+      (parsed.reason === "incorrect" || parsed.reason === "no_longer_true")
+    ) {
+      nextOverrides[parsed.preferenceKey] = parsed.preferenceValue;
+    }
     await this.deps.storage.upsertOrganizerProfileWatermark?.({
       lastPushedProfileRevision: watermark?.lastPushedProfileRevision ?? 0,
       lastKnownSettingsRevision: watermark?.lastKnownSettingsRevision ?? 0,
       suppressedKeys: [...existingSuppressed],
+      userOverrides: nextOverrides,
       lastPushedAt: watermark?.lastPushedAt,
       updatedAt: watermarkNowIso,
     });
+  }
+
+  async drainPendingInbox(params?: {
+    afterSeq?: number;
+    vaultId?: string;
+    limit?: number;
+  }): Promise<{
+    fetchedCount: number;
+    consumedCount: number;
+    highestSeq: number;
+    acked: boolean;
+  }> {
+    if (this.disposed || !this.config.apiBaseUrl) {
+      return {
+        fetchedCount: 0,
+        consumedCount: 0,
+        highestSeq: params?.afterSeq ?? 0,
+        acked: false,
+      };
+    }
+    if (this.drainingPromise) {
+      return this.drainingPromise;
+    }
+
+    const run = async () => {
+      const baseSeq = params?.afterSeq ?? this.deps.getLastInboxSeq?.() ?? 0;
+      const limit = params?.limit ?? 50;
+      const token = this.resolveAuthToken();
+      const headers: Record<string, string> = {};
+      if (token) {
+        headers.authorization = `Bearer ${token}`;
+      }
+      const res = await this.fetchFn(
+        `${this.config.apiBaseUrl}/api/mobile/brain/inbox?afterSeq=${baseSeq}&limit=${limit}`,
+        { method: "GET", headers },
+      );
+      if (!res.ok) {
+        throw new Error(`GET /api/mobile/brain/inbox failed (${res.status})`);
+      }
+      const batch = PendingInboxBatchSchema.parse(await res.json());
+      const { consumedCount } = await this.consumePendingInboxItems(batch.items);
+
+      let maxSeq = baseSeq;
+      for (const item of batch.items) {
+        if (typeof item.organizerEventSeq === "number" && item.organizerEventSeq > maxSeq) {
+          maxSeq = item.organizerEventSeq;
+        }
+      }
+
+      let acked = false;
+      if (batch.items.length > 0 && maxSeq > baseSeq) {
+        const ackPayload = AckPendingInboxRequestSchema.parse({
+          deviceId: this.config.deviceId,
+          vaultId: params?.vaultId ?? this.deps.getVaultId?.() ?? "default-vault",
+          writerGeneration: this.deps.getWriterGeneration?.() ?? 1,
+          upToSeq: maxSeq,
+        });
+        const ackHeaders: Record<string, string> = {
+          "content-type": "application/json",
+        };
+        if (token) {
+          ackHeaders.authorization = `Bearer ${token}`;
+        }
+        const ackRes = await this.fetchFn(`${this.config.apiBaseUrl}/api/mobile/brain/inbox/ack`, {
+          method: "POST",
+          headers: ackHeaders,
+          body: JSON.stringify(ackPayload),
+        });
+        if (ackRes.ok) {
+          acked = true;
+          this.deps.onInboxSeqAcked?.(maxSeq);
+        }
+      }
+
+      return {
+        fetchedCount: batch.items.length,
+        consumedCount,
+        highestSeq: maxSeq,
+        acked,
+      };
+    };
+
+    this.drainingPromise = run().finally(() => {
+      this.drainingPromise = null;
+    });
+    return this.drainingPromise;
   }
 
   async consumePendingInboxItems(
@@ -617,7 +752,7 @@ export class OrganizerProfileSyncManager {
     let cloudState: OrganizerProfileStateOutput | null = null;
 
     if (this.config.apiBaseUrl) {
-      const token = this.deps.getAuthToken?.();
+      const token = this.resolveAuthToken();
       const headers: Record<string, string> = {};
       if (token) {
         headers.authorization = `Bearer ${token}`;
@@ -733,7 +868,10 @@ export class OrganizerProfileSyncManager {
         cloudState.explicitSettings.settingsRevision,
       ),
       suppressedKeys: [...knownSuppressed],
-      userOverrides: cloudState.explicitSettings.userOverrides,
+      userOverrides: {
+        ...(watermark?.userOverrides ?? {}),
+        ...cloudState.explicitSettings.userOverrides,
+      },
       lastPushedAt: watermark?.lastPushedAt ?? nowIso,
       updatedAt: nowIso,
     });

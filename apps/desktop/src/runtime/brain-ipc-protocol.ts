@@ -389,6 +389,7 @@ export type MainToBrainMessage =
       requestId: string;
       signedInUserId?: string | null;
       brokerBaseUrl?: string | null;
+      dashboardBaseUrl?: string | null;
       authToken?: string | null;
       connect?: boolean;
       takeover?: boolean;

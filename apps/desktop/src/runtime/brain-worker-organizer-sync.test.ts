@@ -11,6 +11,11 @@ import {
 import { MemoryGuardPipeline } from "@mnevie/brain-memory";
 import { StubInferencePort } from "@mnevie/brain-ports/stubs";
 import { SqliteBrainStorage } from "@mnevie/brain-storage-sqlite";
+import { createInMemorySecretStore } from "@mnevie/connector-kit/platform";
+import type { ParentPortLike, WorkerProcessTransport } from "./brain-ipc-protocol.js";
+import type { BrokerStreamConnector } from "./brain-connection-manager.js";
+import { BrainWorkerHost } from "./brain-worker-host.js";
+import { createBrainWorkerController } from "./brain-worker.js";
 import {
   OrganizerProfileSyncManager,
   type OrganizerProfilePutApiResponse,
@@ -40,6 +45,58 @@ function sealForPendingInbox(publicKeyPem: string, payload: Record<string, unkno
     nonce: nonce.toString("base64"),
     payloadSha256: crypto.createHash("sha256").update(combined).digest("hex"),
   };
+}
+
+function createInMemoryWorkerTransportPair() {
+  const hostListeners = new Set<(message: unknown) => void>();
+  const exitListeners = new Set<(code: number) => void>();
+  const workerListeners = new Set<(ev: { data: unknown; ports?: unknown[] }) => void>();
+  let closed = false;
+
+  const workerPort: ParentPortLike = {
+    postMessage(message: unknown) {
+      if (closed) return;
+      queueMicrotask(() => {
+        if (closed) return;
+        for (const l of hostListeners) l(message);
+      });
+    },
+    on(_event, listener) {
+      workerListeners.add(listener);
+    },
+    off(_event, listener) {
+      workerListeners.delete(listener);
+    },
+  };
+
+  const hostTransport: WorkerProcessTransport = {
+    pid: process.pid,
+    postMessage(message: unknown, transferPorts?: readonly unknown[]) {
+      if (closed) return;
+      const ports = transferPorts ? [...transferPorts] : undefined;
+      queueMicrotask(() => {
+        if (closed) return;
+        for (const l of workerListeners) l({ data: message, ports });
+      });
+    },
+    onMessage(listener) {
+      hostListeners.add(listener);
+      return () => hostListeners.delete(listener);
+    },
+    onExit(listener) {
+      exitListeners.add(listener);
+      return () => exitListeners.delete(listener);
+    },
+    kill() {
+      if (!closed) {
+        closed = true;
+        for (const l of exitListeners) l(0);
+      }
+      return true;
+    },
+  };
+
+  return { hostTransport, workerPort };
 }
 
 describe("OrganizerProfileSyncManager & Encrypted SQLite Vault Reconciliation (O1 / MNE-679)", () => {
@@ -336,6 +393,338 @@ describe("OrganizerProfileSyncManager & Encrypted SQLite Vault Reconciliation (O
       sync.dispose();
     } finally {
       storage.close();
+    }
+  });
+
+  it("preserves userOverrides across flushPush & consumeProfileCorrectionPayload and drains + ACKs sealed inbox batches", async () => {
+    const storage = await openTempVault();
+    try {
+      const nowIso = "2026-12-09T12:20:00.000Z";
+      const personAlice = crypto.randomUUID();
+      const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+
+      await storage.facts.upsert({
+        id: "fact-alice-diet",
+        subjectId: personAlice,
+        predicate: "dietary_preference",
+        objectValue: "vegetarian",
+        confidence: 0.9,
+        evidenceIds: ["ev-1"],
+        status: "active",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      await storage.upsertOrganizerProfileWatermark({
+        lastPushedProfileRevision: 1,
+        lastKnownSettingsRevision: 2,
+        suppressedKeys: [],
+        userOverrides: { morningFocus: "10:00-12:00" },
+        updatedAt: nowIso,
+      });
+
+      const sealedPersonForget = sealForPendingInbox(publicKey, {
+        kind: "profile_correction",
+        itemId: "corr-person-1",
+        occurredAt: nowIso,
+        reason: "forgotten",
+        targetKind: "preference",
+        subjectId: personAlice,
+        preferenceKey: "vegetarian",
+      });
+
+      const ackedSeqs: number[] = [];
+      const ackPayloads: Array<Record<string, unknown>> = [];
+
+      const sync = new OrganizerProfileSyncManager(
+        {
+          deviceId: "mac-1",
+          apiBaseUrl: "http://localhost:3000",
+          debounceMs: 50,
+        },
+        {
+          storage,
+          getAuthToken: () => "tok-1",
+          getWriterGeneration: () => 2,
+          getVaultId: () => "vault-1",
+          getInboxPrivateKeyPem: () => privateKey,
+          onInboxSeqAcked: (seq) => ackedSeqs.push(seq),
+          fetchImpl: async (input, init) => {
+            const url = String(input);
+            if (url.includes("/api/mobile/brain/inbox?afterSeq=") && init?.method === "GET") {
+              return new Response(
+                JSON.stringify({
+                  items: [
+                    {
+                      itemId: "corr-person-1",
+                      organizerEventSeq: 4,
+                      kind: "profile_correction",
+                      sourceDomain: "Actions & Coordination",
+                      ...sealedPersonForget,
+                      attachmentBlobRefs: [],
+                      occurredAt: nowIso,
+                      receivedAt: nowIso,
+                    },
+                  ],
+                  nextCursor: null,
+                  hasMore: false,
+                  latestSeq: 4,
+                  highestAckedSeq: 0,
+                }),
+                { status: 200 },
+              );
+            }
+            if (url.endsWith("/api/mobile/brain/inbox/ack") && init?.method === "POST") {
+              ackPayloads.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+              return new Response(
+                JSON.stringify({
+                  acknowledgedItemIds: ["corr-person-1"],
+                  rejectedStaleGeneration: false,
+                  currentWriterGeneration: 2,
+                  highestAckedSeq: 4,
+                }),
+                { status: 200 },
+              );
+            }
+            if (url.endsWith("/api/mobile/brain/organizer-profile") && init?.method === "PUT") {
+              return new Response(
+                JSON.stringify({
+                  accepted: true,
+                  currentRevision: 2,
+                  currentDerivedRevision: 2,
+                  personResults: [],
+                }),
+                { status: 200 },
+              );
+            }
+            return new Response("Not Found", { status: 404 });
+          },
+        },
+      );
+
+      const drained = await sync.drainPendingInbox({ afterSeq: 0 });
+      expect(drained).toEqual({
+        fetchedCount: 1,
+        consumedCount: 1,
+        highestSeq: 4,
+        acked: true,
+      });
+      expect(ackedSeqs).toEqual([4]);
+      expect(ackPayloads[0]?.upToSeq).toBe(4);
+      expect(await storage.facts.get("fact-alice-diet")).toBeNull();
+
+      // Prior userOverrides must survive both drainPendingInbox AND flushPush!
+      await sync.flushPush();
+      const wm = await storage.getOrganizerProfileWatermark();
+      expect(wm?.userOverrides).toEqual({ morningFocus: "10:00-12:00" });
+      expect(wm?.suppressedKeys).toContain(`${personAlice}:vegetarian`);
+
+      sync.dispose();
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("wires live BrainWorker with useSqliteVault=true, configure_broker_session, and SSE pending_inbox_available into persistent vault.sqlite", async () => {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-worker-o1-"));
+    tmpDirs.push(dir);
+    const dek = Buffer.alloc(32, 0x5c);
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+
+    const secretStore = createInMemorySecretStore();
+    await secretStore.setSecret("vault_dek_v1", dek.toString("hex"));
+    await secretStore.setSecret(
+      "vault_inbox_keys_v1",
+      JSON.stringify({ publicKeyPem: publicKey, privateKeyPem: privateKey }),
+    );
+
+    const nowIso = "2026-12-09T12:30:00.000Z";
+    const personBob = crypto.randomUUID();
+    const sealed = sealForPendingInbox(publicKey, {
+      kind: "profile_correction",
+      itemId: "corr-live-1",
+      occurredAt: nowIso,
+      reason: "incorrect",
+      targetKind: "preference",
+      category: "scheduling",
+      preferenceKey: "lateCalls",
+      preferenceValue: "before_17_00",
+      claimText: "User prefers scheduling lateCalls after 19:00",
+    });
+
+    let emitSseEvent: ((evt: { event: string; data: unknown }) => void) | undefined;
+    const requestedUrls: string[] = [];
+
+    const streamConnector: BrokerStreamConnector = async ({ onEvent }) => {
+      emitSseEvent = onEvent;
+      onEvent({ event: "connected", data: { sessionId: "sess-1" } });
+      return { close: () => {} };
+    };
+    const triggerSseEvent = (evt: { event: string; data: unknown }) => {
+      emitSseEvent?.(evt);
+    };
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      requestedUrls.push(`${init?.method ?? "GET"} ${url}`);
+      if (url.endsWith("/v1/brain/handshake")) {
+        return new Response(
+          JSON.stringify({ ok: true, upgradeRequired: false, minSupportedBrainVersion: "0.1.0" }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/v1/brain/lease/acquire")) {
+        return new Response(
+          JSON.stringify({
+            leaseId: "lease-1",
+            brainDeviceId: "mac-live-1",
+            writerGeneration: 2,
+            acquiredAt: nowIso,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            status: "active",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/v1/sessions/register")) {
+        return new Response(JSON.stringify({ sessionId: "sess-1" }), { status: 200 });
+      }
+      if (url.includes("/api/mobile/brain/inbox?afterSeq=")) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                itemId: "corr-live-1",
+                organizerEventSeq: 2,
+                kind: "profile_correction",
+                sourceDomain: "Actions & Coordination",
+                ...sealed,
+                attachmentBlobRefs: [],
+                occurredAt: nowIso,
+                receivedAt: nowIso,
+              },
+            ],
+            nextCursor: null,
+            hasMore: false,
+            latestSeq: 2,
+            highestAckedSeq: 0,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/mobile/brain/inbox/ack")) {
+        return new Response(
+          JSON.stringify({
+            acknowledgedItemIds: ["corr-live-1"],
+            rejectedStaleGeneration: false,
+            currentWriterGeneration: 2,
+            highestAckedSeq: 2,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/mobile/brain/organizer-profile") && init?.method === "GET") {
+        const state: OrganizerProfileStateOutput = {
+          explicitSettings: {
+            timeZone: "America/Chicago",
+            notificationsEnabled: true,
+            userOverrides: { lateCalls: "before_17_00" },
+            settingsRevision: 4,
+            updatedAt: nowIso,
+          },
+          derivedSnapshot: {
+            profileRevision: 3,
+            schedulingPreferences: {},
+            suppressedPreferenceKeys: ["noFridays", "lateCalls"],
+            updatedAt: nowIso,
+          },
+          personPreferences: [
+            {
+              personId: personBob,
+              relationshipLabel: "partner",
+              dietaryPreferences: [],
+              schedulingPreferences: [],
+              logisticsPreferences: [],
+              suppressedKeys: ["nut_free"],
+              projectionRevision: 2,
+              updatedAt: nowIso,
+            },
+          ],
+        };
+        return new Response(JSON.stringify(state), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const { hostTransport, workerPort } = createInMemoryWorkerTransportPair();
+    const controller = createBrainWorkerController(workerPort, {
+      secretStore,
+      fetchImpl,
+      streamConnector,
+    });
+    const host = new BrainWorkerHost({
+      transport: hostTransport,
+      secretStore,
+    });
+
+    try {
+      await host.waitUntilReady();
+      await host.init({
+        deviceId: "mac-live-1",
+        vaultDir: dir,
+        vaultId: "vault-live-1",
+        useSqliteVault: true,
+      });
+
+      await host.configureBrokerSession({
+        signedInUserId: "user-1",
+        brokerBaseUrl: "http://broker.local",
+        dashboardBaseUrl: "http://cloud.local",
+        authToken: "tok-live",
+        connect: true,
+      });
+
+      // Wait for initial connect drain+reconcile, then also emit pending_inbox_available SSE wakeup
+      await new Promise((r) => setTimeout(r, 120));
+      triggerSseEvent({ event: "pending_inbox_available", data: { latestSeq: 2 } });
+      await new Promise((r) => setTimeout(r, 120));
+
+      expect(requestedUrls.some((u) => u.includes("GET http://cloud.local/api/mobile/brain/inbox"))).toBe(true);
+      expect(requestedUrls.some((u) => u.includes("POST http://cloud.local/api/mobile/brain/inbox/ack"))).toBe(true);
+      expect(requestedUrls.some((u) => u.includes("GET http://cloud.local/api/mobile/brain/organizer-profile"))).toBe(true);
+    } finally {
+      await host.stop().catch(() => {});
+      controller.dispose();
+    }
+
+    // Reopen vault.sqlite from disk and assert tombstones + v3 watermarks + userOverrides survived stop()!
+    const reopened = await SqliteBrainStorage.open({
+      dbPath: path.join(dir, "vault.sqlite"),
+      encryptionKeyHexOrBuffer: dek,
+    });
+    try {
+      const tombstones = await reopened.tombstones.list();
+      expect(tombstones.some((t) => t.claimText.includes("noFridays"))).toBe(true);
+      expect(tombstones.some((t) => t.claimText.includes("lateCalls"))).toBe(true);
+
+      const wm = await reopened.getOrganizerProfileWatermark();
+      expect(wm?.lastKnownSettingsRevision).toBe(4);
+      expect(wm?.suppressedKeys).toContain("noFridays");
+      expect(wm?.suppressedKeys).toContain("lateCalls");
+      expect(wm?.userOverrides).toEqual({ lateCalls: "before_17_00" });
+
+      const pwms = await reopened.listPersonPreferenceWatermarks();
+      expect(pwms.find((p) => p.personId === personBob)?.lastPushedRevision).toBe(2);
+    } finally {
+      reopened.close();
     }
   });
 });
