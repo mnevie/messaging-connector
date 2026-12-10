@@ -41,8 +41,14 @@ import type {
   VaultCollisionChoice,
   VaultDeviceSwitchEvaluateInput,
   VaultLifecycleUiState,
+  VaultOpenExportInput,
   VaultSignInEvaluateInput,
   VaultSignOutInput,
+  CloudBackupDownloadInput,
+  CloudBackupRestoreInput,
+  CloudBackupRotatePasswordInput,
+  CloudBackupRunInput,
+  CloudBackupScheduleInput,
 } from "../ui/ipc-types.js";
 import type { SystemResourceSample } from "./system-resource-monitor.js";
 
@@ -443,6 +449,53 @@ export type MainToBrainMessage =
   | { type: "export_vault_backup"; requestId: string; input: VaultBackupExportInput }
   | { type: "inspect_vault_backup"; requestId: string; input: VaultBackupInspectInput }
   | { type: "restore_vault_backup"; requestId: string; input: VaultBackupRestoreInput }
+  | { type: "export_open_vault"; requestId: string; input: VaultOpenExportInput }
+  | {
+      type: "list_cloud_backups";
+      requestId: string;
+      dashboardBaseUrl?: string;
+      authToken?: string;
+    }
+  | {
+      type: "run_cloud_backup";
+      requestId: string;
+      input: CloudBackupRunInput;
+      dashboardBaseUrl?: string;
+      authToken?: string;
+    }
+  | {
+      type: "rotate_cloud_backup_password";
+      requestId: string;
+      input: CloudBackupRotatePasswordInput;
+      dashboardBaseUrl?: string;
+      authToken?: string;
+    }
+  | {
+      type: "restore_cloud_backup";
+      requestId: string;
+      input: CloudBackupRestoreInput;
+      dashboardBaseUrl?: string;
+      authToken?: string;
+    }
+  | {
+      type: "download_cloud_backup";
+      requestId: string;
+      input: CloudBackupDownloadInput;
+      dashboardBaseUrl?: string;
+      authToken?: string;
+    }
+  | {
+      type: "delete_cloud_backup";
+      requestId: string;
+      backupId: string;
+      dashboardBaseUrl?: string;
+      authToken?: string;
+    }
+  | {
+      type: "configure_cloud_backup_schedule";
+      requestId: string;
+      input: CloudBackupScheduleInput;
+    }
   | {
       type: "import_legacy_cloud_snapshot";
       requestId: string;

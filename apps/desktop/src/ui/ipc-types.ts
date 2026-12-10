@@ -617,6 +617,102 @@ export interface VaultBackupInspectionView {
   pointInTimeWarning: string;
 }
 
+export interface VaultOpenExportInput {
+  outputDir: string;
+  includeAttachments?: boolean;
+}
+
+export interface VaultOpenExportResultView {
+  ok: true;
+  outputDir: string;
+  manifestPath: string;
+  readmePath: string;
+  schemaPath: string;
+  verifiedFileCount: number;
+  createdAt: string;
+  counts: {
+    evidence: number;
+    attachments: number;
+    episodes: number;
+    facts: number;
+    preferences: number;
+    routines: number;
+    people: number;
+    relationships: number;
+    summaries: number;
+    tombstones: number;
+    checkpoints: number;
+    calendarEvents: number;
+  };
+}
+
+export interface CloudBackupVersionView {
+  backupId: string;
+  vaultId: string;
+  deviceId: string;
+  parentBackupId: string | null;
+  sequenceNumber: number;
+  isIncremental: boolean;
+  status: "uploading" | "verified" | "superseded" | "deleted";
+  backupWatermarkSeq: number;
+  payloadSha256: string;
+  payloadByteLength: number;
+  totalVaultBytes: number;
+  evidenceCount: number;
+  attachmentCount: number;
+  createdAt: string;
+  verifiedAt: string | null;
+}
+
+export interface CloudBackupHealthView {
+  healthStatus: "healthy" | "stale" | "missing";
+  lastVerifiedAt: string | null;
+  latestSequenceNumber: number;
+  latestBackupWatermarkSeq: number;
+  totalStoredBytes: number;
+  versionCount: number;
+  lastBackupId: string | null;
+}
+
+export interface CloudBackupScheduleView {
+  enabled: boolean;
+  intervalMs: number;
+  lastScheduledRunAt: string | null;
+  nextScheduledRunAt: string | null;
+  lastError: string | null;
+}
+
+export interface CloudBackupListResultView {
+  backups: CloudBackupVersionView[];
+  health: CloudBackupHealthView;
+  schedule: CloudBackupScheduleView;
+}
+
+export interface CloudBackupRunInput {
+  password: string;
+}
+
+export interface CloudBackupRotatePasswordInput {
+  oldPassword: string;
+  newPassword: string;
+}
+
+export interface CloudBackupRestoreInput {
+  backupId: string;
+  password: string;
+  confirmPointInTimeOverwrite: boolean;
+}
+
+export interface CloudBackupDownloadInput {
+  backupId: string;
+  destPath: string;
+}
+
+export interface CloudBackupScheduleInput {
+  enabled: boolean;
+  intervalMs?: number;
+}
+
 export interface VaultLifecycleActionResult<T = unknown> {
   ok: boolean;
   state: AppUiState;
@@ -841,6 +937,18 @@ export interface MessagingConnectorBridge {
     exportBackup(input: VaultBackupExportInput): Promise<VaultLifecycleActionResult>;
     inspectBackup(input: VaultBackupInspectInput): Promise<VaultLifecycleActionResult<VaultBackupInspectionView>>;
     restoreBackup(input: VaultBackupRestoreInput): Promise<VaultLifecycleActionResult>;
+    exportOpenBundle(input: VaultOpenExportInput): Promise<VaultLifecycleActionResult<VaultOpenExportResultView>>;
+    pickOpenExportDir(): Promise<string | null>;
+    listCloudBackups(): Promise<VaultLifecycleActionResult<CloudBackupListResultView>>;
+    runCloudBackup(input: CloudBackupRunInput): Promise<VaultLifecycleActionResult>;
+    rotateCloudBackupPassword(input: CloudBackupRotatePasswordInput): Promise<VaultLifecycleActionResult>;
+    restoreCloudBackup(input: CloudBackupRestoreInput): Promise<VaultLifecycleActionResult>;
+    downloadCloudBackup(input: CloudBackupDownloadInput): Promise<VaultLifecycleActionResult>;
+    deleteCloudBackup(backupId: string): Promise<VaultLifecycleActionResult>;
+    configureCloudBackupSchedule(
+      input: CloudBackupScheduleInput,
+    ): Promise<VaultLifecycleActionResult<CloudBackupScheduleView>>;
+    pickCloudBackupDownloadPath(defaultFilename?: string): Promise<string | null>;
     pickBackupSavePath(): Promise<string | null>;
     pickBackupOpenPath(): Promise<string | null>;
   };

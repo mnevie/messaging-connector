@@ -666,6 +666,44 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       exportBackup: (input) => activeBrainHost.exportVaultBackup(input),
       inspectBackup: (input) => activeBrainHost.inspectVaultBackup(input),
       restoreBackup: (input) => activeBrainHost.restoreVaultBackup(input),
+      exportOpenBundle: (input) => activeBrainHost.exportOpenVault(input),
+      listCloudBackups: (auth) => activeBrainHost.listCloudBackups(auth),
+      runCloudBackup: async (input, auth) => {
+        const res = await activeBrainHost.runCloudBackup(input, auth);
+        return { lifecycle: res.lifecycle, data: res.result };
+      },
+      rotateCloudBackupPassword: async (input, auth) => {
+        const res = await activeBrainHost.rotateCloudBackupPassword(input, auth);
+        return { lifecycle: res.lifecycle, data: res.result };
+      },
+      restoreCloudBackup: async (input, auth) => {
+        const res = await activeBrainHost.restoreCloudBackup(input, auth);
+        return { lifecycle: res.lifecycle, data: res.result };
+      },
+      downloadCloudBackup: async (input, auth) => {
+        const res = await activeBrainHost.downloadCloudBackup(input, auth);
+        return { lifecycle: res.lifecycle, data: res.result };
+      },
+      deleteCloudBackup: async (backupId, auth) => {
+        const res = await activeBrainHost.deleteCloudBackup(backupId, auth);
+        return { lifecycle: res.lifecycle, data: res.result };
+      },
+      configureCloudBackupSchedule: (input) => activeBrainHost.configureCloudBackupSchedule(input),
+      pickOpenExportDir: async () => {
+        const res = await dialog.showOpenDialog({
+          title: "Choose Folder for Open Standard Vault Export",
+          properties: ["openDirectory", "createDirectory"],
+        });
+        return res.canceled ? null : (res.filePaths[0] ?? null);
+      },
+      pickCloudBackupDownloadPath: async (defaultFilename) => {
+        const res = await dialog.showSaveDialog({
+          title: "Save Cloud Vault Backup Bundle",
+          defaultPath: defaultFilename?.trim() || "mnevie-cloud-backup.json",
+          filters: [{ name: "Mnevie Cloud Backup Bundle", extensions: ["json"] }],
+        });
+        return res.canceled ? null : (res.filePath ?? null);
+      },
       importLegacyCloudSnapshot: async (snapshot) => {
         const res = await activeBrainHost.importLegacyCloudSnapshot(snapshot);
         return res.proof;

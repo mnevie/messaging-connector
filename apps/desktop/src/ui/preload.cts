@@ -39,8 +39,17 @@ import type {
   VaultCollisionChoice,
   VaultDeviceSwitchEvaluateInput,
   VaultLifecycleActionResult,
+  VaultOpenExportInput,
+  VaultOpenExportResultView,
   VaultSignInEvaluateInput,
   VaultSignOutInput,
+  CloudBackupDownloadInput,
+  CloudBackupListResultView,
+  CloudBackupRestoreInput,
+  CloudBackupRotatePasswordInput,
+  CloudBackupRunInput,
+  CloudBackupScheduleInput,
+  CloudBackupScheduleView,
 } from "./ipc-types.js";
 
 const bridge: MessagingConnectorBridge = {
@@ -146,6 +155,45 @@ const bridge: MessagingConnectorBridge = {
       ipcRenderer.invoke("mc:vault:pick-backup-save-path") as Promise<string | null>,
     pickBackupOpenPath: () =>
       ipcRenderer.invoke("mc:vault:pick-backup-open-path") as Promise<string | null>,
+    exportOpenBundle: (input: VaultOpenExportInput) =>
+      ipcRenderer.invoke(
+        "mc:vault:export-open-bundle",
+        input,
+      ) as Promise<VaultLifecycleActionResult<VaultOpenExportResultView>>,
+    pickOpenExportDir: () =>
+      ipcRenderer.invoke("mc:vault:pick-open-export-dir") as Promise<string | null>,
+    listCloudBackups: () =>
+      ipcRenderer.invoke(
+        "mc:vault:list-cloud-backups",
+      ) as Promise<VaultLifecycleActionResult<CloudBackupListResultView>>,
+    runCloudBackup: (input: CloudBackupRunInput) =>
+      ipcRenderer.invoke("mc:vault:run-cloud-backup", input) as Promise<VaultLifecycleActionResult>,
+    rotateCloudBackupPassword: (input: CloudBackupRotatePasswordInput) =>
+      ipcRenderer.invoke(
+        "mc:vault:rotate-cloud-backup-password",
+        input,
+      ) as Promise<VaultLifecycleActionResult>,
+    restoreCloudBackup: (input: CloudBackupRestoreInput) =>
+      ipcRenderer.invoke(
+        "mc:vault:restore-cloud-backup",
+        input,
+      ) as Promise<VaultLifecycleActionResult>,
+    downloadCloudBackup: (input: CloudBackupDownloadInput) =>
+      ipcRenderer.invoke(
+        "mc:vault:download-cloud-backup",
+        input,
+      ) as Promise<VaultLifecycleActionResult>,
+    deleteCloudBackup: (backupId: string) =>
+      ipcRenderer.invoke("mc:vault:delete-cloud-backup", backupId) as Promise<VaultLifecycleActionResult>,
+    configureCloudBackupSchedule: (input: CloudBackupScheduleInput) =>
+      ipcRenderer.invoke(
+        "mc:vault:configure-cloud-backup-schedule",
+        input,
+      ) as Promise<VaultLifecycleActionResult<CloudBackupScheduleView>>,
+    pickCloudBackupDownloadPath: (defaultFilename?: string) =>
+      ipcRenderer.invoke("mc:vault:pick-cloud-backup-download-path", defaultFilename) as Promise<
+        string | null
+      >,
   },
 
   emailForwarding: {

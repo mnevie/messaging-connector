@@ -109,6 +109,12 @@ import {
   BrainWorkerContext,
   createBrainWorkerContext,
 } from "./brain-worker-context.js";
+import {
+  VaultCloudBackupManager,
+  createCloudBackupHttpClient,
+  type CloudBackupClient,
+} from "./vault-backup-manager-cloud.js";
+import { exportOpenVaultFromWorker } from "./brain-worker-open-export.js";
 import { importAndVerifyLegacyCloudSnapshot } from "./brain-worker-migration.js";
 import {
   BrainWorkerMemoryExplorerService,
@@ -181,6 +187,7 @@ export interface BrainWorkerControllerDeps {
   openBufferProfileOverrides?: OpenBufferManagerOptions["profileOverrides"];
   onShadowActionResult?: (result: ActionProcessingResult) => void;
   onShadowMemoryResult?: (result: ClosedWindowExtractionResult) => void;
+  cloudBackupClient?: CloudBackupClient;
 }
 
 export interface BrainWorkerCaptureWithAttachmentsResult extends VaultCaptureDetailedResult {
@@ -510,6 +517,29 @@ export function createBrainWorkerController(
     sqliteLoader: deps.sqliteLoader,
     now: nowFn,
   });
+
+  const cloudBackupManager = new VaultCloudBackupManager({
+    sqliteLoader: deps.sqliteLoader,
+    now: nowFn,
+  });
+
+  const resolveCloudBackupClient = (overrides?: {
+    dashboardBaseUrl?: string;
+    authToken?: string;
+  }): CloudBackupClient => {
+    if (deps.cloudBackupClient) {
+      return deps.cloudBackupClient;
+    }
+    const baseUrl = overrides?.dashboardBaseUrl?.trim() || runtimeDashboardBaseUrl;
+    if (!baseUrl) {
+      throw new Error("Mnevie Cloud URL is not configured for managed backups.");
+    }
+    return createCloudBackupHttpClient({
+      apiBaseUrl: baseUrl,
+      getAuthToken: () => overrides?.authToken?.trim() || runtimeAuthToken,
+      fetchImpl: deps.fetchImpl,
+    });
+  };
 
   let bundle: InMemoryBrainPortsBundle = createFreshBundle({ deviceId });
 
@@ -2827,6 +2857,229 @@ export function createBrainWorkerController(
         return;
       }
 
+      case "export_open_vault": {
+        const wasOpen = Boolean(activeSqliteStorage);
+        closeActiveSqliteStorage();
+        const dbPath = await ensureSqliteVaultSeededIfNeeded();
+        if (!vaultDek) {
+          throw new Error("Vault DEK is unavailable for open export.");
+        }
+        try {
+          const result = await exportOpenVaultFromWorker({
+            dbPath,
+            encryptionKeyHexOrBuffer: vaultDek,
+            vaultId,
+            snapshotDir: vaultDir ? path.join(vaultDir, "snapshots") : undefined,
+            outputDir: msg.input.outputDir,
+            includeAttachments: msg.input.includeAttachments,
+            sqliteLoader: deps.sqliteLoader,
+          });
+          post({
+            type: "rpc_result",
+            requestId: msg.requestId,
+            data: { result, lifecycle: buildLifecycleState() },
+          });
+        } finally {
+          if (wasOpen) {
+            await openActiveSqliteStorageIfNeeded();
+            rebindOrganizerProfileSync();
+            rebindShadowPipeline();
+          }
+        }
+        return;
+      }
+
+      case "list_cloud_backups": {
+        const client = resolveCloudBackupClient({
+          dashboardBaseUrl: msg.dashboardBaseUrl,
+          authToken: msg.authToken,
+        });
+        const list = await client.listBackups();
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: {
+            backups: list.backups,
+            health: list.health,
+            schedule: cloudBackupManager.getScheduleState(),
+          },
+        });
+        return;
+      }
+
+      case "run_cloud_backup": {
+        const wasOpen = Boolean(activeSqliteStorage);
+        closeActiveSqliteStorage();
+        const dbPath = await ensureSqliteVaultSeededIfNeeded();
+        if (!vaultDek) {
+          throw new Error("Vault DEK is unavailable for cloud backup.");
+        }
+        const client = resolveCloudBackupClient({
+          dashboardBaseUrl: msg.dashboardBaseUrl,
+          authToken: msg.authToken,
+        });
+        try {
+          const result = await cloudBackupManager.runCloudBackup({
+            dbPath,
+            encryptionKeyHexOrBuffer: vaultDek,
+            vaultId,
+            deviceId,
+            snapshotDir: vaultDir ? path.join(vaultDir, "snapshots") : undefined,
+            password: msg.input.password,
+            cloudClient: client,
+            manifestCachePath: vaultDir
+              ? path.join(vaultDir, "cloud-backup-manifest-cache.json")
+              : undefined,
+          });
+          lastBackupAtIso = result.backup.verifiedAt ?? result.backup.createdAt;
+          post({
+            type: "rpc_result",
+            requestId: msg.requestId,
+            data: { result, lifecycle: buildLifecycleState() },
+          });
+        } finally {
+          if (wasOpen) {
+            await openActiveSqliteStorageIfNeeded();
+            rebindOrganizerProfileSync();
+            rebindShadowPipeline();
+          }
+        }
+        return;
+      }
+
+      case "rotate_cloud_backup_password": {
+        const client = resolveCloudBackupClient({
+          dashboardBaseUrl: msg.dashboardBaseUrl,
+          authToken: msg.authToken,
+        });
+        const result = await cloudBackupManager.rotateCloudBackupPassword({
+          vaultId,
+          deviceId,
+          oldPassword: msg.input.oldPassword,
+          newPassword: msg.input.newPassword,
+          cloudClient: client,
+          manifestCachePath: vaultDir
+            ? path.join(vaultDir, "cloud-backup-manifest-cache.json")
+            : undefined,
+        });
+        lastBackupAtIso = result.backup.verifiedAt ?? result.backup.createdAt;
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { result, lifecycle: buildLifecycleState() },
+        });
+        return;
+      }
+
+      case "restore_cloud_backup": {
+        closeActiveSqliteStorage();
+        const dbPath = getVaultSqlitePath();
+        if (!vaultDek) {
+          await loadOrProvisionVaultSecrets();
+        }
+        if (!vaultDek) {
+          throw new Error("Vault DEK is unavailable for cloud backup restore.");
+        }
+        const client = resolveCloudBackupClient({
+          dashboardBaseUrl: msg.dashboardBaseUrl,
+          authToken: msg.authToken,
+        });
+        const rec = bindingManager.getRecord();
+        const isSignedIn = rec.boundUserId !== null && !signedOutLocked;
+        const result = await cloudBackupManager.restoreCloudBackup({
+          backupId: msg.input.backupId,
+          password: msg.input.password,
+          confirmPointInTimeOverwrite: msg.input.confirmPointInTimeOverwrite,
+          dbPath,
+          encryptionKeyHexOrBuffer: vaultDek,
+          snapshotDir: vaultDir ? path.join(vaultDir, "snapshots") : undefined,
+          cloudClient: client,
+          signedIn: isSignedIn,
+          onReplayPendingInbox:
+            deps.replayPendingInbox ??
+            (brokerConfigured
+              ? async () => {
+                  await connectionManager.start({ takeover: true });
+                }
+              : undefined),
+          onBumpWriterGeneration: async () => {
+            const nextGen = rec.writerGeneration + 1;
+            bindingManager.setWriterGeneration(nextGen);
+            return nextGen;
+          },
+        });
+        bindingManager.adoptRestoredVault({
+          vaultId: result.verification.vaultId,
+          lastOrganizerEventSeq: result.verification.backupWatermarkSeq,
+          writerGeneration: result.bumpedWriterGeneration ?? undefined,
+        });
+        vaultId = result.verification.vaultId;
+        await ensureSqliteVaultSeededIfNeeded();
+        await openActiveSqliteStorageIfNeeded();
+        seenEvidenceIds.clear();
+        if (activeSqliteStorage) {
+          const restoredEvidenceRows = activeSqliteStorage.db
+            .prepare("SELECT evidence_id FROM evidence")
+            .all() as Array<{ evidence_id: string }>;
+          for (const row of restoredEvidenceRows) {
+            seenEvidenceIds.add(row.evidence_id);
+          }
+        }
+        rebindOrganizerProfileSync();
+        rebindShadowPipeline();
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { result, lifecycle: buildLifecycleState() },
+        });
+        return;
+      }
+
+      case "download_cloud_backup": {
+        const client = resolveCloudBackupClient({
+          dashboardBaseUrl: msg.dashboardBaseUrl,
+          authToken: msg.authToken,
+        });
+        const result = await cloudBackupManager.downloadCloudBackupToFile({
+          backupId: msg.input.backupId,
+          destPath: msg.input.destPath,
+          cloudClient: client,
+        });
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { result, lifecycle: buildLifecycleState() },
+        });
+        return;
+      }
+
+      case "delete_cloud_backup": {
+        const client = resolveCloudBackupClient({
+          dashboardBaseUrl: msg.dashboardBaseUrl,
+          authToken: msg.authToken,
+        });
+        const result = await client.deleteBackup(msg.backupId);
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { result, lifecycle: buildLifecycleState() },
+        });
+        return;
+      }
+
+      case "configure_cloud_backup_schedule": {
+        const schedule = cloudBackupManager.configureSchedule({
+          enabled: msg.input.enabled,
+          intervalMs: msg.input.intervalMs,
+        });
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: schedule,
+        });
+        return;
+      }
+
       case "import_legacy_cloud_snapshot": {
         let proof: RestoreVerificationProof;
         if (deps.importLegacyCloudSnapshot) {
@@ -3110,6 +3363,7 @@ export function createBrainWorkerController(
       unsubConn?.();
       contactsSyncManager?.dispose();
       organizerProfileSync?.dispose();
+      cloudBackupManager.dispose();
       connectionManager.dispose();
       systemResourceMonitor.stop();
       for (const [id, p] of pendingSecretStoreRpcs) {
