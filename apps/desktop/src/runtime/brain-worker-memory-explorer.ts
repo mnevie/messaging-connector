@@ -1170,15 +1170,19 @@ export class BrainWorkerMemoryExplorerService {
             updatedAt: nowIso,
           });
 
+          const themeSuffix =
+            input.patch.themes && input.patch.themes.length > 0
+              ? ` [themes: ${input.patch.themes.join(", ")}]`
+              : "";
           await searchIndex.upsertDocument({
             docId: updated.id,
             kind: "episode",
             title: updated.title,
-            text: `${updated.title}. ${updated.summary}`,
+            text: `${updated.title}. ${updated.summary}${themeSuffix}`,
             entityIds: ["self", ...updated.participantIds],
             provenanceIds: updated.evidenceIds,
             occurredAt: updated.occurredAt,
-            embedding: await this.embedSafe(`${updated.title} ${updated.summary}`),
+            embedding: await this.embedSafe(`${updated.title} ${updated.summary}${themeSuffix}`),
           });
 
           this.deps.onProfileMutated?.();

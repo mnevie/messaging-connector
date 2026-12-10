@@ -308,6 +308,18 @@ export class BrainConnectionManager {
     };
   }
 
+  getConnectionCredentials(): {
+    brokerBaseUrl: string | null;
+    authToken: string | null;
+    sessionId: string | null;
+  } {
+    return {
+      brokerBaseUrl: this.brokerBaseUrl,
+      authToken: this.authToken,
+      sessionId: this.sessionId,
+    };
+  }
+
   /**
    * Applies an authoritative Brain mode (from handshake or post-activation),
    * strictly enforcing the one-way `cloud_legacy -> desktop_primary` invariant.
