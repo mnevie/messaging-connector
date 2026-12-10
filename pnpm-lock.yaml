@@ -693,11 +693,11 @@ packages:
     engines: {node: '>= 10.0.0'}
 
   '@mnevie/brain-actions@file:vendor/mnevie-brain-actions-0.1.0.tgz':
-    resolution: {integrity: sha512-1Pa2HxA6rB16sj/iUUDerDKq/g3MRD3yT57RwPSOM2/j7jqc01z5arDR+ZsJB9oj/zecWCOqVf8urbYTmRtX0g==, tarball: file:vendor/mnevie-brain-actions-0.1.0.tgz}
+    resolution: {integrity: sha512-6/C0m3q8SHcWUhSl9f7KuHZcXDmqRKIBPLe4MkBfmp6ldqx/ukPbFu3IOMqtU0B8syBUlt/1vU3Xcp+Rh5yBBg==, tarball: file:vendor/mnevie-brain-actions-0.1.0.tgz}
     version: 0.1.0
 
   '@mnevie/brain-agent-core@file:vendor/mnevie-brain-agent-core-0.1.0.tgz':
-    resolution: {integrity: sha512-F7Sk8Di3C6v+9hjEs6gq/MCQ3E3+5e935tEWUOUj4WvK2JKNZ+hGAzevN31Ed745truZPoDUa4lQSZTvgDA6iw==, tarball: file:vendor/mnevie-brain-agent-core-0.1.0.tgz}
+    resolution: {integrity: sha512-VQT4KrQ1zPnSM2ojd1EiqwrAYA0PgVbYejHOOcLSga8q9GutrvIR2JwH2VCchzgSkZxEDGOGOU/9XhquGdkh/w==, tarball: file:vendor/mnevie-brain-agent-core-0.1.0.tgz}
     version: 0.1.0
 
   '@mnevie/brain-context@file:vendor/mnevie-brain-context-0.1.0.tgz':
