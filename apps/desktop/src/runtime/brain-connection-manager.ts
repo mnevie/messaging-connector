@@ -394,9 +394,11 @@ export class BrainConnectionManager {
   }
 
   private authHeaders(): Record<string, string> {
+    const version = this.brainVersion.trim();
     return {
       Authorization: `Bearer ${this.authToken ?? ""}`,
       "Content-Type": "application/json",
+      ...(version ? { "x-mnevie-brain-version": version } : {}),
     };
   }
 
@@ -421,6 +423,14 @@ export class BrainConnectionManager {
     return { ok: res.ok, status: res.status, data };
   }
 
+  /**
+   * Allows external HTTP adapters (e.g. `BrainInferenceHttpAdapter.fetchPromptBundle` or inference proxy)
+   * to notify the connection manager when the Cloud kill switch returns `426 Upgrade Required`.
+   */
+  notifyUpgradeRequired(payload: unknown): void {
+    this.handle426UpgradeRequired(payload);
+  }
+
   private handle426UpgradeRequired(payload: unknown): void {
     this.running = false;
     this.clearAllTimers();
@@ -432,13 +442,17 @@ export class BrainConnectionManager {
     const minSupportedVersion =
       typeof record["minSupportedBrainVersion"] === "string"
         ? record["minSupportedBrainVersion"]
-        : null;
+        : typeof record["minSupportedVersion"] === "string"
+          ? record["minSupportedVersion"]
+          : null;
     const reason =
       typeof record["killSwitchReason"] === "string"
         ? record["killSwitchReason"]
-        : typeof record["message"] === "string"
-          ? record["message"]
-          : "Desktop Brain upgrade required to connect to Mnevie.";
+        : typeof record["reason"] === "string"
+          ? record["reason"]
+          : typeof record["message"] === "string"
+            ? record["message"]
+            : "Desktop Brain upgrade required to connect to Mnevie.";
     const upgradeUrl =
       typeof record["upgradeUrl"] === "string" ? record["upgradeUrl"] : this.upgradeUrl;
 
@@ -942,6 +956,9 @@ export class BrainConnectionManager {
           url: streamUrl,
           headers: {
             Authorization: `Bearer ${this.authToken}`,
+            ...(this.brainVersion.trim()
+              ? { "x-mnevie-brain-version": this.brainVersion.trim() }
+              : {}),
           },
           onEvent: (evt) => {
             if (evt.event === "request") {

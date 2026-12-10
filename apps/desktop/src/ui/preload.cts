@@ -19,6 +19,7 @@ import type {
   EmailForwardingActionResult,
   EmailForwardingEnableInput,
   EmailForwardingUpdateInput,
+  EvalParticipationActionResult,
   ExportDesktopDiagnosticsResult,
   MemoryExplorerActionResult,
   MemoryExplorerBrowseInput,
@@ -288,6 +289,18 @@ const bridge: MessagingConnectorBridge = {
       ipcRenderer.invoke("mc:memory-explorer:mutate", input) as Promise<
         MemoryExplorerActionResult<MemoryExplorerMutateResult>
       >,
+  },
+
+  evalParticipation: {
+    getState: () =>
+      ipcRenderer.invoke(
+        "mc:eval-participation:get-state",
+      ) as Promise<EvalParticipationActionResult>,
+    setEnabled: (enabled: boolean) =>
+      ipcRenderer.invoke(
+        "mc:eval-participation:set-enabled",
+        enabled,
+      ) as Promise<EvalParticipationActionResult>,
   },
 
   checkForUpdates: () =>

@@ -1117,6 +1117,15 @@ export function registerControlWindowIpcHandlers(
     throw new TypeError(`Invalid IPC argument "action": unsupported mutation action.`);
   });
 
+  handle("mc:eval-participation:get-state", () => service.evalParticipation.getState());
+
+  handle("mc:eval-participation:set-enabled", (rawEnabled) => {
+    if (typeof rawEnabled !== "boolean") {
+      throw new TypeError(`Invalid IPC argument "enabled": expected boolean.`);
+    }
+    return service.evalParticipation.setEnabled(rawEnabled);
+  });
+
   return () => {
     for (const ch of registeredChannels) {
       ipc.removeHandler(ch);

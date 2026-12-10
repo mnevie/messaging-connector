@@ -35,6 +35,8 @@ import {
   assertContentFreeTelemetry,
   type ActionProcessingResult,
   type BrainActionsTelemetrySink,
+  type EvalUploadHandler,
+  type EvalUploadPolicy,
   type ShadowCapturedMutation,
   type ShadowOrganizerPortOptions,
   type ShadowParityTelemetryEvent,
@@ -138,6 +140,7 @@ import {
 } from "./contacts-sync-manager.js";
 import { OrganizerProfileSyncManager } from "./organizer-profile-sync.js";
 import { WindowsOcrAdapter } from "./windows-ocr-adapter.js";
+import { EvalConsentStore } from "./eval-consent-store.js";
 
 const VAULT_DEK_SECRET_KEY = "vault_dek_v1";
 const VAULT_INBOX_KEYS_SECRET_KEY = "vault_inbox_keys_v1";
@@ -191,6 +194,10 @@ export interface BrainWorkerControllerDeps {
     verifiedAt?: string;
   }) => Promise<RestoreVerificationProof>;
   telemetrySink?: BrainActionsTelemetrySink;
+  trustedPromptBundlePublicKeys?: Readonly<Record<string, string>>;
+  evalConsentStore?: EvalConsentStore;
+  evalPolicyResolver?: () => EvalUploadPolicy;
+  evalUploader?: EvalUploadHandler;
   authorityMode?: BrainAuthorityMode;
   shadowMode?: boolean;
   shadowParityEnabled?: boolean;
@@ -235,6 +242,7 @@ export interface BrainWorkerController {
   getAttachmentRetention(attachmentId: string): AttachmentRetentionRecord | null;
   getActiveStoragePort(): BrainStoragePort;
   getBrainWorkerContext(): BrainWorkerContext;
+  getEvalConsentStore(): EvalConsentStore;
   getShadowOrganizerMutations(): ShadowCapturedMutation[];
   getShadowParityStats(): ShadowParityDiagnosticsView;
   flushShadowPipeline(options?: {
@@ -401,12 +409,48 @@ function createNodeTestFileSecretStore(filePath: string): SecretStore {
   };
 }
 
+function resolveTrustedPromptBundlePublicKeys(
+  explicit?: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const keys: Record<string, string> = {};
+  const rawJson = process.env.MNEVIE_PROMPT_BUNDLE_TRUSTED_PUBLIC_KEYS_JSON?.trim();
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof v === "string" && k.trim() && v.trim()) {
+            keys[k.trim()] = v.trim();
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed env JSON so provider stays fail-closed unless valid keys are configured
+    }
+  }
+  const singlePub = process.env.MNEVIE_PROMPT_BUNDLE_PUBLIC_KEY?.trim();
+  if (singlePub) {
+    const singleKeyId =
+      process.env.MNEVIE_PROMPT_BUNDLE_KEY_ID?.trim() || "mnevie-brain-prompts-v1";
+    keys[singleKeyId] = singlePub;
+  }
+  if (explicit) {
+    for (const [k, v] of Object.entries(explicit)) {
+      if (typeof v === "string" && k.trim() && v.trim()) {
+        keys[k.trim()] = v.trim();
+      }
+    }
+  }
+  return keys;
+}
+
 export function createBrainWorkerController(
   port: ParentPortLike,
   deps: BrainWorkerControllerDeps = {},
 ): BrainWorkerController {
   const nowFn = deps.now ?? (() => Date.now());
   const defaultBrainVersion = deps.brainVersion ?? "0.1.1";
+  let runtimeBrainVersion = defaultBrainVersion;
   const ocrPort: OcrPort =
     deps.ocrPort ??
     (getPlatformKind() === "macos"
@@ -528,6 +572,22 @@ export function createBrainWorkerController(
   });
 
   let vaultId = bindingManager.getRecord().vaultId;
+
+  const evalConsentStore =
+    deps.evalConsentStore ??
+    new EvalConsentStore({
+      getVaultDir: () => vaultDir,
+      getEncryptionKey: () => vaultDek,
+      getVaultId: () => vaultId,
+      getUserId: () => {
+        const rec = bindingManager.getRecord();
+        return rec.boundUserId !== null && !signedOutLocked ? rec.boundUserId : null;
+      },
+      getDashboardBaseUrl: () => runtimeDashboardBaseUrl,
+      getAuthToken: () => runtimeAuthToken,
+      fetchImpl: deps.fetchImpl,
+      now: nowFn,
+    });
 
   const backupManager = new VaultBackupManager({
     sqliteLoader: deps.sqliteLoader,
@@ -821,6 +881,7 @@ export function createBrainWorkerController(
     }
 
     const brainVersion = cfg.brainVersion?.trim() || defaultBrainVersion;
+    runtimeBrainVersion = brainVersion;
     const persistPath = resolvePersistStatePath(cfg);
 
     leaseStateMachine = new LeaseStateMachine({
@@ -1197,12 +1258,14 @@ export function createBrainWorkerController(
     lockVault: async () => {
       vaultLocked = true;
       signedOutLocked = true;
+      evalConsentStore.abortQueuedUploads();
       bundle.vaultCapture.setVaultLocked(true);
       bindingManager.setLockState({ vaultLocked: true, signedOutLocked: true });
     },
     wipeLocalVaultAndDek: async () => {
       vaultLocked = true;
       signedOutLocked = true;
+      evalConsentStore.abortQueuedUploads();
       await wipePersistedVaultSecretsAndFiles(pendingWipeClearArchives);
       bundle.vaultCapture.setVaultLocked(true);
       const nextRec = bindingManager.resetForLocalWipe({
@@ -1596,22 +1659,11 @@ export function createBrainWorkerController(
     getDashboardBaseUrl: () => runtimeDashboardBaseUrl,
     getAuthToken: () => runtimeAuthToken,
     getVaultId: () => vaultId,
+    getBrainVersion: () => runtimeBrainVersion,
     fetchImpl: deps.fetchImpl,
     onHttpStatus: (status, body) => {
       if (status === 426) {
-        const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
-        leaseStateMachine.onForcedUpdateRequired({
-          minSupportedVersion:
-            typeof rec["minSupportedBrainVersion"] === "string"
-              ? rec["minSupportedBrainVersion"]
-              : null,
-          detectedAtBrainVersion: defaultBrainVersion,
-          reason:
-            typeof rec["message"] === "string"
-              ? rec["message"]
-              : "Desktop Brain upgrade required (426).",
-          ...(typeof rec["upgradeUrl"] === "string" ? { upgradeUrl: rec["upgradeUrl"] } : {}),
-        });
+        connectionManager.notifyUpgradeRequired(body);
         publishStatusChanged();
       }
     },
@@ -1758,15 +1810,28 @@ export function createBrainWorkerController(
 
     const activeInference: InferencePort = deps.inference ?? httpInferenceAdapter;
     const activeEmbedding: EmbeddingPort = deps.embedding ?? httpInferenceAdapter;
+    const trustedPublicKeysById = resolveTrustedPromptBundlePublicKeys(
+      deps.trustedPromptBundlePublicKeys,
+    );
+    const hasConfiguredTrustedCloudKeys = Object.keys(trustedPublicKeysById).length > 0;
     const promptBundleProvider: PromptBundleProvider =
       deps.promptBundleProvider ??
       new PortablePromptBundleProvider({
+        trustedPublicKeysById,
         fetchCloudBundle: httpInferenceAdapter.isConfigured()
           ? (agentId, signal) => httpInferenceAdapter.fetchPromptBundle({ agentId, signal })
           : undefined,
-        preferCloud: false,
+        preferCloud: Boolean(hasConfiguredTrustedCloudKeys && httpInferenceAdapter.isConfigured()),
         now: nowFn,
       });
+
+    const evalPolicyResolver =
+      deps.evalPolicyResolver ?? (() => evalConsentStore.resolveUploadPolicy());
+    const evalController = deps.evalUploader
+      ? evalConsentStore.bindUploadController(deps.evalUploader, {
+          policyResolver: evalPolicyResolver,
+        })
+      : undefined;
 
     const actionProcessor = new OpenBufferActionProcessor({
       storage,
@@ -1779,6 +1844,9 @@ export function createBrainWorkerController(
       promptBundleProvider,
       searchIndex,
       telemetrySink: deps.telemetrySink,
+      evalPolicyResolver,
+      ...(evalController ? { evalController } : {}),
+      ...(deps.evalUploader ? { evalUploader: deps.evalUploader } : {}),
       now: nowFn,
     });
 
@@ -2658,6 +2726,7 @@ export function createBrainWorkerController(
       }
 
       case "init": {
+        evalConsentStore.abortQueuedUploads();
         closeActiveSqliteStorage();
         deviceId = msg.config.deviceId?.trim() || deviceId;
         vaultDir = msg.config.vaultDir?.trim() || null;
@@ -2743,6 +2812,14 @@ export function createBrainWorkerController(
         }
 
         initialized = true;
+        if (
+          loadedRec.boundUserId !== null &&
+          !signedOutLocked &&
+          runtimeDashboardBaseUrl &&
+          runtimeAuthToken
+        ) {
+          void evalConsentStore.syncFromCloud().catch(() => {});
+        }
         const stats = await buildStats();
         post({ type: "rpc_result", requestId: msg.requestId, data: stats });
         post({ type: "brain_status_changed", stats });
@@ -2777,6 +2854,9 @@ export function createBrainWorkerController(
 
       case "set_vault_locked": {
         vaultLocked = msg.locked;
+        if (msg.locked) {
+          evalConsentStore.abortQueuedUploads();
+        }
         bindingManager.setLockState({ vaultLocked: msg.locked });
         bundle.vaultCapture.setVaultLocked(msg.locked);
         const stats = await buildStats();
@@ -2841,6 +2921,7 @@ export function createBrainWorkerController(
 
       case "configure_broker_session": {
         if (msg.signedInUserId === null) {
+          evalConsentStore.abortQueuedUploads();
           brokerConfigured = false;
           contactsSyncManager?.stop();
           runtimeAuthToken = undefined;
@@ -2849,6 +2930,12 @@ export function createBrainWorkerController(
           leaseStateMachine.onSignedOut();
         } else {
           if (msg.signedInUserId) {
+            if (
+              bindingManager.getRecord().boundUserId !== null &&
+              bindingManager.getRecord().boundUserId !== msg.signedInUserId
+            ) {
+              evalConsentStore.abortQueuedUploads();
+            }
             leaseStateMachine.onSignedIn({ userId: msg.signedInUserId });
           }
           if (msg.dashboardBaseUrl !== undefined) {
@@ -2892,6 +2979,15 @@ export function createBrainWorkerController(
             contactsSyncManager?.stop();
             await connectionManager.disconnect({ releaseLease: Boolean(msg.releaseLease) });
           }
+          if (
+            msg.signedInUserId &&
+            bindingManager.getRecord().boundUserId === msg.signedInUserId &&
+            !signedOutLocked &&
+            runtimeDashboardBaseUrl &&
+            runtimeAuthToken
+          ) {
+            void evalConsentStore.syncFromCloud().catch(() => {});
+          }
         }
         const stats = await buildStats();
         post({ type: "rpc_result", requestId: msg.requestId, data: stats });
@@ -2922,15 +3018,22 @@ export function createBrainWorkerController(
       }
 
       case "evaluate_sign_in_binding": {
+        const prevUserId = bindingManager.getRecord().boundUserId;
         const evaluation = bindingManager.evaluateSignIn(msg.input);
         vaultId = evaluation.record.vaultId;
         vaultLocked = evaluation.record.vaultLocked;
         signedOutLocked = evaluation.record.signedOutLocked;
         bundle.vaultCapture.setVaultLocked(vaultLocked);
+        if (evaluation.status !== "bound" || prevUserId !== evaluation.record.boundUserId) {
+          evalConsentStore.abortQueuedUploads();
+        }
         if (evaluation.status === "bound") {
           leaseStateMachine.onSignedIn({ userId: msg.input.userId });
           if (!vaultDek) {
             await loadOrProvisionVaultSecrets();
+          }
+          if (!signedOutLocked && runtimeDashboardBaseUrl && runtimeAuthToken) {
+            void evalConsentStore.syncFromCloud().catch(() => {});
           }
         }
         post({
@@ -2944,12 +3047,19 @@ export function createBrainWorkerController(
 
       case "resolve_vault_collision": {
         const prevVaultId = bindingManager.getRecord().vaultId;
+        const prevUserId = bindingManager.getRecord().boundUserId;
         const result = await bindingManager.resolveCollision(msg.choice);
         vaultId = result.record.vaultId;
         vaultLocked = result.record.vaultLocked;
         signedOutLocked = result.record.signedOutLocked;
         bundle.vaultCapture.setVaultLocked(vaultLocked);
 
+        if (
+          result.resolved &&
+          (result.record.vaultId !== prevVaultId || result.record.boundUserId !== prevUserId)
+        ) {
+          evalConsentStore.abortQueuedUploads();
+        }
         if (result.resolved && result.record.boundUserId) {
           leaseStateMachine.onSignedIn({ userId: result.record.boundUserId });
         }
@@ -2967,6 +3077,15 @@ export function createBrainWorkerController(
           }
           rebindOrganizerProfileSync();
           rebindShadowPipeline();
+        }
+        if (
+          result.resolved &&
+          result.record.boundUserId &&
+          !signedOutLocked &&
+          runtimeDashboardBaseUrl &&
+          runtimeAuthToken
+        ) {
+          void evalConsentStore.syncFromCloud().catch(() => {});
         }
         post({
           type: "rpc_result",
@@ -3590,7 +3709,28 @@ export function createBrainWorkerController(
         return;
       }
 
+      case "eval_participation_get_state": {
+        const snapshot =
+          msg.syncFromCloud !== false &&
+          bindingManager.getRecord().boundUserId !== null &&
+          !signedOutLocked &&
+          runtimeDashboardBaseUrl &&
+          runtimeAuthToken
+            ? await evalConsentStore.syncFromCloud()
+            : evalConsentStore.getUiSnapshot();
+        post({ type: "rpc_result", requestId: msg.requestId, data: snapshot });
+        return;
+      }
+
+      case "eval_participation_set_enabled": {
+        const result = await evalConsentStore.setOptInConsent(msg.enabled);
+        post({ type: "rpc_result", requestId: msg.requestId, data: result });
+        publishStatusChanged();
+        return;
+      }
+
       case "stop": {
+        evalConsentStore.abortQueuedUploads();
         if (shadowSweepTimer) {
           clearInterval(shadowSweepTimer);
           shadowSweepTimer = null;
@@ -3663,6 +3803,7 @@ export function createBrainWorkerController(
       attachmentRetentions.get(attachmentId) ?? null,
     getActiveStoragePort,
     getBrainWorkerContext: () => brainContext,
+    getEvalConsentStore: () => evalConsentStore,
     getShadowOrganizerMutations: () =>
       shadowPipeline?.shadowOrganizer?.getCapturedMutations() ?? [],
     getShadowParityStats,
@@ -3670,6 +3811,7 @@ export function createBrainWorkerController(
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      evalConsentStore.abortQueuedUploads();
       if (shadowSweepTimer) {
         clearInterval(shadowSweepTimer);
         shadowSweepTimer = null;

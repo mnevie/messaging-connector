@@ -635,6 +635,33 @@ export interface MemoryExplorerMutateResult {
   profileSyncTriggered?: boolean;
 }
 
+export interface DesktopEvalParticipationUiState {
+  vaultId: string;
+  userId: string | null;
+  accountMode: "accountless" | "signed_in";
+  explicitUserChoice: boolean | null;
+  inheritedDefault: false;
+  effectiveOptIn: boolean;
+  blockedReason: "accountless_mode_forbidden" | "eval_consent_not_granted" | null;
+  policyVersion: string;
+  cohortAllowed: boolean;
+  retentionDays: number;
+  retentionExplanation: string;
+  redactionExplanation: string;
+  deletionProcedure: string;
+  lastSyncedAtIso: string | null;
+  lastSyncError: string | null;
+  pendingUploadCount: number;
+}
+
+export interface EvalParticipationActionResult {
+  ok: boolean;
+  data?: DesktopEvalParticipationUiState;
+  reason?: "accountless_mode_forbidden" | "cloud_sync_failed";
+  errorCode?: string;
+  errorMessage?: string;
+}
+
 export interface MemoryExplorerActionResult<T = unknown> {
   ok: boolean;
   data?: T;
@@ -1269,6 +1296,11 @@ export interface MessagingConnectorBridge {
     listRevisions?(
       limit?: number,
     ): Promise<MemoryExplorerActionResult<MemoryExplorerRevisionView[]>>;
+  };
+
+  evalParticipation?: {
+    getState(): Promise<EvalParticipationActionResult>;
+    setEnabled(enabled: boolean): Promise<EvalParticipationActionResult>;
   };
 
   checkForUpdates(): Promise<AppUiState>;

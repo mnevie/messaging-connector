@@ -79,6 +79,7 @@ import type {
   ConnectorSlotState,
   DesktopAppCapability,
   DesktopDiagnosticsScope,
+  DesktopEvalParticipationUiState,
   DesktopNavView,
   DestinationCatalogItem,
   EmailForwardingActionResult,
@@ -86,6 +87,7 @@ import type {
   EmailForwardingQuarantineSummary,
   EmailForwardingUiState,
   EmailForwardingUpdateInput,
+  EvalParticipationActionResult,
   ExportDesktopDiagnosticsResult,
   IssuedLocalAppTokenView,
   LocalAiAppGrantView,
@@ -216,6 +218,15 @@ export interface MemoryExplorerHostBridge {
   mutate(input: MemoryExplorerMutateInput): Promise<MemoryExplorerMutateResult>;
 }
 
+export interface EvalParticipationHostBridge {
+  getState(): Promise<DesktopEvalParticipationUiState>;
+  setEnabled(enabled: boolean): Promise<{
+    ok: boolean;
+    reason?: "accountless_mode_forbidden" | "cloud_sync_failed";
+    snapshot: DesktopEvalParticipationUiState;
+  }>;
+}
+
 export interface DesktopHostServiceOptions {
   appName?: string;
   appId?: string;
@@ -244,6 +255,7 @@ export interface DesktopHostServiceOptions {
   vaultLifecycleBridge?: VaultLifecycleBridge;
   brainMigrationBridge?: BrainMigrationHostBridge;
   memoryExplorerBridge?: MemoryExplorerHostBridge;
+  evalParticipationBridge?: EvalParticipationHostBridge;
   initialAuthorityMode?: BrainAuthorityMode;
   deleteCloudAccount?: (params: { confirmationPhrase: string }) => Promise<void>;
   fetchImpl?: typeof fetch;
@@ -364,6 +376,10 @@ export interface DesktopHostServiceHandle {
     mutate(
       input: MemoryExplorerMutateInput,
     ): Promise<MemoryExplorerActionResult<MemoryExplorerMutateResult>>;
+  };
+  evalParticipation: {
+    getState(): Promise<EvalParticipationActionResult>;
+    setEnabled(enabled: boolean): Promise<EvalParticipationActionResult>;
   };
   dispatchTestEvents?: (incomingId: string, events: readonly NormalizedIncomingEvent[]) => void;
   stop(): Promise<void>;
@@ -1468,6 +1484,18 @@ export async function startDesktopHostService(
           errorMessage: "Messaging Connector instance lock not acquired.",
         }),
         mutate: async () => ({
+          ok: false,
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+      },
+      evalParticipation: {
+        getState: async () => ({
+          ok: false,
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        setEnabled: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
           errorMessage: "Messaging Connector instance lock not acquired.",
@@ -3498,6 +3526,52 @@ export async function startDesktopHostService(
         mutate: (input) => runMemoryExplorer((b) => b.mutate(input)),
       };
     })(),
+    evalParticipation: {
+      getState: async (): Promise<EvalParticipationActionResult> => {
+        if (!options.evalParticipationBridge) {
+          return {
+            ok: false,
+            errorCode: "eval_participation_unavailable",
+            errorMessage: "Brain worker evaluation participation bridge is unavailable.",
+          };
+        }
+        try {
+          const data = await options.evalParticipationBridge.getState();
+          return { ok: true, data };
+        } catch (err) {
+          const rawCode = sanitizeErrorCode(err);
+          return {
+            ok: false,
+            errorCode: rawCode,
+            errorMessage: err instanceof Error ? err.message : rawCode,
+          };
+        }
+      },
+      setEnabled: async (enabled: boolean): Promise<EvalParticipationActionResult> => {
+        if (!options.evalParticipationBridge) {
+          return {
+            ok: false,
+            errorCode: "eval_participation_unavailable",
+            errorMessage: "Brain worker evaluation participation bridge is unavailable.",
+          };
+        }
+        try {
+          const res = await options.evalParticipationBridge.setEnabled(enabled);
+          return {
+            ok: res.ok,
+            data: res.snapshot,
+            ...(res.reason ? { reason: res.reason, errorCode: res.reason } : {}),
+          };
+        } catch (err) {
+          const rawCode = sanitizeErrorCode(err);
+          return {
+            ok: false,
+            errorCode: rawCode,
+            errorMessage: err instanceof Error ? err.message : rawCode,
+          };
+        }
+      },
+    },
     ...(options.enableTestDispatch
       ? {
           dispatchTestEvents: (incomingId: string, events: readonly NormalizedIncomingEvent[]) => {

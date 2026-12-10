@@ -745,6 +745,10 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       getProvenance: (input) => activeBrainHost.memoryExplorerGetProvenance(input),
       mutate: (input) => activeBrainHost.memoryExplorerMutate(input),
     },
+    evalParticipationBridge: {
+      getState: () => activeBrainHost.evalParticipationGetState(),
+      setEnabled: (enabled) => activeBrainHost.evalParticipationSetEnabled(enabled),
+    },
     onError: (err) => {
       void crashReporter.captureException(err).catch(() => {});
     },

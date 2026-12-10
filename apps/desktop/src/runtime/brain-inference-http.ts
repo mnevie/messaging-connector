@@ -22,6 +22,208 @@ import {
 } from "@mnevie/brain-actions";
 import type { z } from "zod";
 
+const OTLP_FORBIDDEN_KEY_SEGMENTS = new Set([
+  "prompt",
+  "prompts",
+  "systemprompt",
+  "userprompt",
+  "messages",
+  "message",
+  "messagetext",
+  "text",
+  "excerpt",
+  "evidenceexcerpt",
+  "transcript",
+  "utterance",
+  "description",
+  "snippet",
+  "subject",
+  "summary",
+  "notes",
+  "preview",
+  "body",
+  "email",
+  "phone",
+  "displayname",
+  "sendername",
+  "recipient",
+  "conversationtitle",
+  "evidencesnippet",
+  "questiontext",
+  "rawtext",
+  "content",
+  "payload",
+  "title",
+  "arguments",
+  "result",
+  "attachment",
+  "attachments",
+  "filename",
+  "originalname",
+  "attachmentname",
+  "attachmenttext",
+  "toolarguments",
+  "toolargs",
+  "toolresults",
+  "toolresult",
+  "toolcalls",
+  "toolcall",
+  "rawinput",
+  "rawoutput",
+  "userinput",
+  "assistantoutput",
+  "errorstack",
+  "stack",
+  "authorization",
+  "token",
+  "cookie",
+  "apikey",
+  "secret",
+  "password",
+]);
+
+const OTLP_ALLOWLISTED_KEYS = new Set([
+  "promptbundleversion",
+  "promptversion",
+]);
+
+const OTLP_ANY_VALUE_KEYS = new Set([
+  "stringValue",
+  "boolValue",
+  "intValue",
+  "doubleValue",
+  "arrayValue",
+  "kvlistValue",
+  "bytesValue",
+]);
+
+function normalizeOtlpKey(rawKey: string): string {
+  return rawKey.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function isOtlpAnyValueObject(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const keys = Object.keys(val);
+  return keys.length > 0 && keys.every((k) => OTLP_ANY_VALUE_KEYS.has(k));
+}
+
+function isForbiddenOtlpKey(rawKey: string): boolean {
+  const whole = normalizeOtlpKey(rawKey);
+  if (OTLP_ALLOWLISTED_KEYS.has(whole)) {
+    return false;
+  }
+  if (OTLP_FORBIDDEN_KEY_SEGMENTS.has(whole)) {
+    return true;
+  }
+  for (const dotSeg of rawKey.split(".")) {
+    const normDot = normalizeOtlpKey(dotSeg);
+    if (!normDot || OTLP_ALLOWLISTED_KEYS.has(normDot)) {
+      continue;
+    }
+    if (OTLP_FORBIDDEN_KEY_SEGMENTS.has(normDot)) {
+      return true;
+    }
+    for (const subSeg of dotSeg.split(/[_-]+/)) {
+      const normSub = normalizeOtlpKey(subSeg);
+      if (normSub && OTLP_FORBIDDEN_KEY_SEGMENTS.has(normSub)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const OTLP_SECRET_PATTERNS = [
+  /\bBearer\s+[A-Za-z0-9_.-]{12,}/i,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+  /\bsk-[A-Za-z0-9_-]{20,}\b/,
+  /\bAIza[0-9A-Za-z_-]{30,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bre_[A-Za-z0-9_]{20,}\b/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+];
+
+function assertNoOtlpContentOrSecretLeaks(value: unknown, path = "$"): void {
+  if (value === null || value === undefined) return;
+  if (typeof value === "string") {
+    for (const pattern of OTLP_SECRET_PATTERNS) {
+      if (pattern.test(value)) {
+        throw new Error(`OTLP telemetry privacy violation at ${path}: secret/credential detected`);
+      }
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertNoOtlpContentOrSecretLeaks(value[i], `${path}[${i}]`);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    if (typeof rec["key"] === "string" && isForbiddenOtlpKey(rec["key"])) {
+      throw new Error(
+        `OTLP telemetry privacy violation at ${path}.key: forbidden attribute "${rec["key"]}"`,
+      );
+    }
+    if (
+      typeof rec["name"] === "string" &&
+      /\.(scope|spans\[\d+\]|events\[\d+\])$/.test(path) &&
+      isForbiddenOtlpKey(rec["name"])
+    ) {
+      throw new Error(
+        `OTLP telemetry privacy violation at ${path}.name: forbidden name "${rec["name"]}"`,
+      );
+    }
+    for (const [k, v] of Object.entries(rec)) {
+      const norm = normalizeOtlpKey(k);
+      const isStructuralOtlpLogRecordBody =
+        norm === "body" && /\.logRecords\[\d+\]$/.test(path) && isOtlpAnyValueObject(v);
+      if (!isStructuralOtlpLogRecordBody && isForbiddenOtlpKey(k)) {
+        throw new Error(`OTLP telemetry privacy violation at ${path}.${k}: forbidden key "${k}"`);
+      }
+      assertNoOtlpContentOrSecretLeaks(v, `${path}.${k}`);
+      if (k === "bytesValue" && typeof v === "string" && v.trim().length > 0) {
+        let decodedBytesText: string | null = null;
+        try {
+          const normalizedB64 = v.trim().replace(/-/g, "+").replace(/_/g, "/");
+          const padded = normalizedB64.padEnd(Math.ceil(normalizedB64.length / 4) * 4, "=");
+          const buf = Buffer.from(padded, "base64");
+          if (buf.byteLength > 0) {
+            decodedBytesText = buf.toString("utf8");
+          }
+        } catch {
+          // Ignore invalid base64 decode errors ONLY; never swallow privacy leak assertions below.
+        }
+        if (decodedBytesText !== null) {
+          assertContentFreeTelemetry(decodedBytesText, `${path}.bytesValue[decoded]`);
+          assertNoOtlpContentOrSecretLeaks(decodedBytesText, `${path}.bytesValue[decoded]`);
+          let decodedJson: unknown = null;
+          let hasDecodedJson = false;
+          try {
+            const parsed = JSON.parse(decodedBytesText) as unknown;
+            if (parsed && typeof parsed === "object") {
+              decodedJson = parsed;
+              hasDecodedJson = true;
+            }
+          } catch {
+            // Non-JSON payload; plain decoded string was already checked above.
+          }
+          if (hasDecodedJson) {
+            assertContentFreeTelemetry(decodedJson, `${path}.bytesValue[decodedJson]`);
+            assertNoOtlpContentOrSecretLeaks(decodedJson, `${path}.bytesValue[decodedJson]`);
+          }
+        }
+      }
+    }
+  }
+}
+
+export function assertOtlpPayloadContentFree(otlpPayload: unknown): void {
+  assertContentFreeTelemetry(otlpPayload);
+  assertNoOtlpContentOrSecretLeaks(otlpPayload);
+}
+
 export type BrainInferenceStage =
   | "extraction"
   | "consolidation"
@@ -187,6 +389,8 @@ export interface BrainInferenceHttpAdapterOptions {
   getDashboardBaseUrl: () => string | undefined;
   getAuthToken: () => string | undefined;
   getVaultId: () => string;
+  getBrainVersion?: () => string | undefined;
+  brainVersion?: string;
   fetchImpl?: typeof fetch;
   stage?: BrainInferenceStage;
   connector?: BrainInferenceConnector;
@@ -207,6 +411,7 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
   private readonly getDashboardBaseUrl: () => string | undefined;
   private readonly getAuthToken: () => string | undefined;
   private readonly getVaultId: () => string;
+  private readonly getBrainVersion?: () => string | undefined;
   private readonly fetchImpl: typeof fetch;
   private readonly defaultStage: BrainInferenceStage;
   private readonly defaultConnector: BrainInferenceConnector;
@@ -219,6 +424,9 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
     this.getDashboardBaseUrl = options.getDashboardBaseUrl;
     this.getAuthToken = options.getAuthToken;
     this.getVaultId = options.getVaultId;
+    this.getBrainVersion =
+      options.getBrainVersion ??
+      (options.brainVersion !== undefined ? () => options.brainVersion : undefined);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.defaultStage = options.stage ?? "extraction";
     this.defaultConnector = options.connector ?? "system";
@@ -235,6 +443,18 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
     const base = this.getDashboardBaseUrl()?.trim();
     const token = this.getAuthToken()?.trim();
     return Boolean(base && token);
+  }
+
+  private buildHeaders(
+    authToken: string,
+    extra: Record<string, string> = {},
+  ): Record<string, string> {
+    const brainVersion = this.getBrainVersion?.()?.trim();
+    return {
+      Authorization: `Bearer ${authToken}`,
+      ...(brainVersion ? { "x-mnevie-brain-version": brainVersion } : {}),
+      ...extra,
+    };
   }
 
   private requireAuth(): { baseUrl: string; authToken: string; vaultId: string } {
@@ -264,10 +484,9 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
     try {
       res = await this.fetchImpl(`${baseUrl}${apiPath}`, {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${authToken}`,
+        headers: this.buildHeaders(authToken, {
           "Content-Type": "application/json",
-        },
+        }),
         body: JSON.stringify(payload),
         signal: mergedSignal,
       });
@@ -541,9 +760,7 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
         `${baseUrl}/api/mobile/brain/prompt-bundle?agentId=${encodeURIComponent(req.agentId)}`,
         {
           method: "GET",
-          headers: {
-            Authorization: `Bearer ${authToken}`,
-          },
+          headers: this.buildHeaders(authToken),
           signal: mergedSignal,
         },
       );
@@ -686,21 +903,21 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
     };
 
     // Final defense-in-depth check on the full OTLP JSON payload before egress
-    assertContentFreeTelemetry(otlpBody);
+    assertOtlpPayloadContentFree(otlpBody);
 
     const baseUrl = rawBase.replace(/\/+$/, "");
     try {
       const res = await this.fetchImpl(`${baseUrl}/api/mobile/telemetry/v1/logs`, {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${authToken}`,
+        headers: this.buildHeaders(authToken, {
           "Content-Type": "application/json",
-        },
+        }),
         body: JSON.stringify(otlpBody),
         signal: combineSignals(options.signal, 10_000),
       });
       if (!res.ok) {
-        this.onHttpStatus?.(res.status, null);
+        const errBody = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        this.onHttpStatus?.(res.status, errBody);
         return { sent: false, count: 0 };
       }
       return { sent: true, count: validatedEvents.length };

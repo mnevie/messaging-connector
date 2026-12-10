@@ -14,6 +14,7 @@ import type {
 import type { SecretStore } from "@mnevie/connector-kit/platform";
 import type {
   BrainPauseMode,
+  DesktopEvalParticipationUiState,
   EmailDailyQuotaStatus,
   MemoryExplorerBrowseInput,
   MemoryExplorerBrowseResult,
@@ -812,6 +813,32 @@ export class BrainWorkerHost {
       type: "memory_explorer_mutate",
       requestId,
       input,
+    }));
+  }
+
+  async evalParticipationGetState(options?: {
+    syncFromCloud?: boolean;
+  }): Promise<DesktopEvalParticipationUiState> {
+    return await this.callRpc<DesktopEvalParticipationUiState>((requestId) => ({
+      type: "eval_participation_get_state",
+      requestId,
+      ...(options?.syncFromCloud !== undefined ? { syncFromCloud: options.syncFromCloud } : {}),
+    }));
+  }
+
+  async evalParticipationSetEnabled(enabled: boolean): Promise<{
+    ok: boolean;
+    reason?: "accountless_mode_forbidden" | "cloud_sync_failed";
+    snapshot: DesktopEvalParticipationUiState;
+  }> {
+    return await this.callRpc<{
+      ok: boolean;
+      reason?: "accountless_mode_forbidden" | "cloud_sync_failed";
+      snapshot: DesktopEvalParticipationUiState;
+    }>((requestId) => ({
+      type: "eval_participation_set_enabled",
+      requestId,
+      enabled,
     }));
   }
 
