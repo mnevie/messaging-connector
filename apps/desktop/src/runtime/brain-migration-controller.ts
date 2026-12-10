@@ -207,6 +207,11 @@ export class BrainMigrationController {
     this.now = deps.now ?? (() => Date.now());
   }
 
+  private finishOperation(): void {
+    this.inProgress = false;
+    this.currentStep = "idle";
+  }
+
   private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.operationChain.then(fn, fn);
     this.operationChain = next.then(
@@ -493,6 +498,7 @@ export class BrainMigrationController {
             if (latestRaw) {
               this.cachedMigration = normalizeMigrationStatus(latestRaw);
             }
+            this.finishOperation();
             return {
               ok: true,
               data: this.buildUiState({ signedIn: true, offline: false }),
@@ -507,6 +513,7 @@ export class BrainMigrationController {
           startedStatus.status === "activated"
         ) {
           await this.onCloudAuthorityObserved("desktop_primary");
+          this.finishOperation();
           return {
             ok: true,
             data: this.buildUiState({ signedIn: true, offline: false }),
@@ -638,6 +645,7 @@ export class BrainMigrationController {
           // Best-effort availability refresh after activation.
         }
 
+        this.finishOperation();
         return {
           ok: true,
           data: this.buildUiState({ signedIn: true, offline: false }),
@@ -676,6 +684,7 @@ export class BrainMigrationController {
 
         this.lastErrorCode = rawErrCode;
         this.lastErrorMessage = rawErrMsg;
+        this.finishOperation();
         return {
           ok: false,
           data: this.buildUiState({ signedIn: true, offline }),
@@ -683,8 +692,7 @@ export class BrainMigrationController {
           errorMessage: rawErrMsg,
         };
       } finally {
-        this.inProgress = false;
-        this.currentStep = "idle";
+        this.finishOperation();
       }
     });
   }
@@ -742,6 +750,7 @@ export class BrainMigrationController {
         const nextStatus = normalizeMigrationStatus(abortRaw);
         this.cachedMigration = nextStatus;
         await this.onCloudAuthorityObserved(nextStatus.brainAuthorityMode);
+        this.finishOperation();
         return {
           ok: true,
           data: this.buildUiState({ signedIn: true, offline: false }),
@@ -769,6 +778,7 @@ export class BrainMigrationController {
         }
         this.lastErrorCode = apiErr.errorCode;
         this.lastErrorMessage = apiErr.errorMessage;
+        this.finishOperation();
         return {
           ok: false,
           data: this.buildUiState({
@@ -779,8 +789,7 @@ export class BrainMigrationController {
           errorMessage: apiErr.errorMessage,
         };
       } finally {
-        this.inProgress = false;
-        this.currentStep = "idle";
+        this.finishOperation();
       }
     });
   }
@@ -871,6 +880,7 @@ export class BrainMigrationController {
           };
         }
 
+        this.finishOperation();
         return {
           ok: true,
           data: this.buildUiState({ signedIn: true, offline: false }),
@@ -887,6 +897,7 @@ export class BrainMigrationController {
               );
         this.lastErrorCode = apiErr.errorCode;
         this.lastErrorMessage = apiErr.errorMessage;
+        this.finishOperation();
         return {
           ok: false,
           data: this.buildUiState({
@@ -897,8 +908,7 @@ export class BrainMigrationController {
           errorMessage: apiErr.errorMessage,
         };
       } finally {
-        this.inProgress = false;
-        this.currentStep = "idle";
+        this.finishOperation();
       }
     });
   }
