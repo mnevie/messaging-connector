@@ -443,6 +443,9 @@ export function registerControlWindowIpcHandlers(
   handle("mc:ai-permissions:revoke-local", (clientId) => {
     return service.aiPermissions.revokeLocalApp(assertNonEmptyString(clientId, "clientId"));
   });
+  handle("mc:ai-permissions:rotate-local-token", (clientId) => {
+    return service.aiPermissions.rotateLocalAppToken(assertNonEmptyString(clientId, "clientId"));
+  });
   handle("mc:ai-permissions:revoke-cloud", (clientId) => {
     return service.aiPermissions.revokeCloudApp(assertNonEmptyString(clientId, "clientId"));
   });

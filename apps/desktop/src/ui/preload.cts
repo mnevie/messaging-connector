@@ -178,6 +178,11 @@ const bridge: MessagingConnectorBridge = {
         "mc:ai-permissions:toggle-local",
         input,
       ) as Promise<AiPermissionsActionResult>,
+    rotateLocalAppToken: (clientId: string) =>
+      ipcRenderer.invoke(
+        "mc:ai-permissions:rotate-local-token",
+        clientId,
+      ) as Promise<AiPermissionsActionResult>,
     revokeLocalApp: (clientId: string) =>
       ipcRenderer.invoke(
         "mc:ai-permissions:revoke-local",

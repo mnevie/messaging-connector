@@ -451,6 +451,25 @@ export interface LocalAiAppGrantView {
   revokedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  tokenPrefix?: string | null;
+  tokenRotatedAt?: string | null;
+  tokenRevokedAt?: string | null;
+}
+
+export interface LocalMcpEndpointUiInfo {
+  running: boolean;
+  host: string;
+  port: number | null;
+  mcpUrl: string | null;
+  stdioScriptPath: string;
+  nodeCommand: string;
+}
+
+export interface IssuedLocalAppTokenView {
+  clientId: string;
+  token: string;
+  tokenPrefix: string;
+  rotatedAt: string;
 }
 
 export interface CloudAiAppView {
@@ -466,6 +485,7 @@ export interface AiPermissionsUiState {
   signedIn: boolean;
   cloudUpdatedAtIso: string | null;
   cloudError?: string | null;
+  localMcp?: LocalMcpEndpointUiInfo;
 }
 
 export interface AiPermissionsGrantLocalInput {
@@ -484,6 +504,7 @@ export interface AiPermissionsToggleLocalInput {
 export interface AiPermissionsActionResult {
   ok: boolean;
   data: AiPermissionsUiState;
+  issuedToken?: IssuedLocalAppTokenView | null;
   errorCode?: string;
   errorMessage?: string;
 }
@@ -835,6 +856,7 @@ export interface MessagingConnectorBridge {
     getState(): Promise<AiPermissionsActionResult>;
     grantLocalApp(input: AiPermissionsGrantLocalInput): Promise<AiPermissionsActionResult>;
     toggleLocalCapability(input: AiPermissionsToggleLocalInput): Promise<AiPermissionsActionResult>;
+    rotateLocalAppToken(clientId: string): Promise<AiPermissionsActionResult>;
     revokeLocalApp(clientId: string): Promise<AiPermissionsActionResult>;
     revokeCloudApp(clientId: string): Promise<AiPermissionsActionResult>;
   };

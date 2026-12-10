@@ -11,7 +11,11 @@ import {
   type AuthorizationDecision,
   type VaultAccessStateResolver,
 } from "@mnevie/brain-context";
-import type { SecretStore } from "@mnevie/connector-kit/platform";
+import {
+  SecretStoreUnavailableError,
+  isElectronRuntime,
+  type SecretStore,
+} from "@mnevie/connector-kit/platform";
 
 export const AI_PERMISSIONS_ENC_FILE = "ai-permissions.enc.json" as const;
 const AI_PERMISSIONS_KEY_FILE = "ai-permissions.key" as const;
@@ -23,9 +27,28 @@ export interface CachedCloudAiClient {
   scopes: string[];
 }
 
+export interface LocalAppTokenRecord {
+  clientId: string;
+  tokenSha256: string;
+  tokenSalt: string;
+  tokenPrefix: string;
+  createdAt: string;
+  rotatedAt: string;
+  revokedAt: string | null;
+}
+
+export interface LocalAppTokenMetadata {
+  clientId: string;
+  tokenPrefix: string;
+  createdAt: string;
+  rotatedAt: string;
+  revokedAt: string | null;
+}
+
 interface PersistedAiPermissionsPayload {
   version: 1;
   grants: AppGrantRecord[];
+  localTokens: Record<string, LocalAppTokenRecord>;
   cloudClients: CachedCloudAiClient[];
   cloudUpdatedAtIso: string | null;
 }
@@ -43,18 +66,62 @@ export interface AiPermissionsStoreOptions {
   filePath?: string;
   secretStore?: SecretStore;
   encryptionKeyHex?: string;
+  isElectron?: () => boolean;
   loadPayload?: () => Promise<PersistedAiPermissionsPayload | null> | PersistedAiPermissionsPayload | null;
   savePayload?: (payload: PersistedAiPermissionsPayload) => Promise<void> | void;
   resolveAccessState?: VaultAccessStateResolver;
   now?: () => number;
 }
 
+export type LocalTokenVerificationResult =
+  | {
+      ok: true;
+      clientId: string;
+      grant: AppGrantRecord;
+    }
+  | {
+      ok: false;
+      status: 401 | 403;
+      code: string;
+      message: string;
+    };
+
 function createEmptyPayload(): PersistedAiPermissionsPayload {
   return {
     version: 1,
     grants: [],
+    localTokens: {},
     cloudClients: [],
     cloudUpdatedAtIso: null,
+  };
+}
+
+function normalizeLocalTokenRecord(raw: unknown): LocalAppTokenRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r["clientId"] !== "string" ||
+    !r["clientId"].trim() ||
+    typeof r["tokenSha256"] !== "string" ||
+    !/^[0-9a-f]{64}$/i.test(r["tokenSha256"]) ||
+    typeof r["tokenSalt"] !== "string" ||
+    !r["tokenSalt"] ||
+    typeof r["tokenPrefix"] !== "string" ||
+    !r["tokenPrefix"] ||
+    typeof r["createdAt"] !== "string" ||
+    typeof r["rotatedAt"] !== "string"
+  ) {
+    return null;
+  }
+  const revokedAt = typeof r["revokedAt"] === "string" ? r["revokedAt"] : null;
+  return {
+    clientId: r["clientId"].trim(),
+    tokenSha256: r["tokenSha256"].toLowerCase(),
+    tokenSalt: r["tokenSalt"],
+    tokenPrefix: r["tokenPrefix"],
+    createdAt: r["createdAt"],
+    rotatedAt: r["rotatedAt"],
+    revokedAt,
   };
 }
 
@@ -69,6 +136,15 @@ function normalizePayload(raw: unknown): PersistedAiPermissionsPayload {
       const parsed = AppGrantRecordSchema.safeParse(item);
       if (parsed.success) {
         grants.push(parsed.data);
+      }
+    }
+  }
+  const localTokens: Record<string, LocalAppTokenRecord> = {};
+  if (obj["localTokens"] && typeof obj["localTokens"] === "object" && !Array.isArray(obj["localTokens"])) {
+    for (const [key, val] of Object.entries(obj["localTokens"] as Record<string, unknown>)) {
+      const parsedTok = normalizeLocalTokenRecord(val);
+      if (parsedTok) {
+        localTokens[key] = parsedTok;
       }
     }
   }
@@ -93,8 +169,26 @@ function normalizePayload(raw: unknown): PersistedAiPermissionsPayload {
   return {
     version: 1,
     grants,
+    localTokens,
     cloudClients,
     cloudUpdatedAtIso,
+  };
+}
+
+function hashLocalBearerToken(rawToken: string, saltHex: string): string {
+  return crypto
+    .createHash("sha256")
+    .update(`${saltHex}:${rawToken}`, "utf8")
+    .digest("hex");
+}
+
+function toTokenMetadata(rec: LocalAppTokenRecord): LocalAppTokenMetadata {
+  return {
+    clientId: rec.clientId,
+    tokenPrefix: rec.tokenPrefix,
+    createdAt: rec.createdAt,
+    rotatedAt: rec.rotatedAt,
+    revokedAt: rec.revokedAt,
   };
 }
 
@@ -157,6 +251,8 @@ export class AiPermissionsStore {
   private readonly secretStore?: SecretStore;
   private readonly explicitKey: Buffer | null;
   private readonly keyFilePath: string | null;
+  private readonly checkElectronRuntime: () => boolean;
+  private readonly nowFn: () => number;
   private readonly customLoad?: AiPermissionsStoreOptions["loadPayload"];
   private readonly customSave?: AiPermissionsStoreOptions["savePayload"];
   private memoryFallbackPayload: PersistedAiPermissionsPayload = createEmptyPayload();
@@ -167,6 +263,8 @@ export class AiPermissionsStore {
     this.secretStore = options.secretStore;
     this.customLoad = options.loadPayload;
     this.customSave = options.savePayload;
+    this.checkElectronRuntime = options.isElectron ?? isElectronRuntime;
+    this.nowFn = options.now ?? (() => Date.now());
 
     if (options.encryptionKeyHex?.trim()) {
       const hex = options.encryptionKeyHex.trim();
@@ -191,7 +289,7 @@ export class AiPermissionsStore {
     }
 
     this.grantStore = new PersistentAppCapabilityGrantStore({
-      now: options.now,
+      now: this.nowFn,
       loadGrants: async () => {
         const payload = await this.readPayload();
         return payload.grants;
@@ -248,6 +346,14 @@ export class AiPermissionsStore {
       this.cachedKey = generated;
       return generated;
     }
+
+    // Fail closed inside Electron runtime: never fall back to plaintext ai-permissions.key!
+    if (this.checkElectronRuntime()) {
+      throw new SecretStoreUnavailableError(
+        "OS key protection (Electron safeStorage) is unavailable; refusing plaintext AI permissions key fallback.",
+      );
+    }
+
     if (this.keyFilePath) {
       if (fs.existsSync(this.keyFilePath)) {
         const raw = fs.readFileSync(this.keyFilePath, "utf8").trim();
@@ -354,7 +460,159 @@ export class AiPermissionsStore {
   }
 
   async revokeLocalApp(clientId: string): Promise<AppGrantRecord | null> {
-    return await this.grantStore.revokeClient(clientId);
+    const normalizedId = clientId.trim();
+    const revokedGrant = await this.grantStore.revokeClient(normalizedId);
+    await this.withIoLock(async () => {
+      const current = await this.readPayloadUnlocked();
+      const existingToken = current.localTokens[normalizedId];
+      if (existingToken && existingToken.revokedAt === null) {
+        const nowIso = new Date(this.nowFn()).toISOString();
+        current.localTokens[normalizedId] = {
+          ...existingToken,
+          revokedAt: nowIso,
+        };
+        await this.writePayloadUnlocked(current);
+      }
+    });
+    return revokedGrant;
+  }
+
+  /**
+   * Issues or rotates a one-time local MCP Bearer token for `clientId`.
+   * Only the salted SHA-256 digest and prefix are stored at rest; the plaintext
+   * token is returned once and never persisted.
+   */
+  async issueLocalAppToken(clientId: string): Promise<{
+    token: string;
+    metadata: LocalAppTokenMetadata;
+  }> {
+    const normalizedId = clientId.trim();
+    if (!normalizedId) {
+      throw new Error("clientId must be a non-empty string");
+    }
+
+    return await this.withIoLock(async () => {
+      const current = await this.readPayloadUnlocked();
+      const grant = current.grants.find((g) => g.clientId === normalizedId);
+      if (!grant) {
+        throw new Error(`Local AI app '${normalizedId}' is not registered`);
+      }
+      if (grant.revokedAt !== null) {
+        throw new Error(`Local AI app '${normalizedId}' is revoked`);
+      }
+
+      const rawToken = `mnevie_loc_${crypto.randomBytes(24).toString("base64url")}`;
+      const tokenSalt = crypto.randomBytes(16).toString("hex");
+      const tokenSha256 = hashLocalBearerToken(rawToken, tokenSalt);
+      const tokenPrefix = rawToken.slice(0, 18);
+      const nowIso = new Date(this.nowFn()).toISOString();
+      const prev = current.localTokens[normalizedId];
+
+      const nextRecord: LocalAppTokenRecord = {
+        clientId: normalizedId,
+        tokenSha256,
+        tokenSalt,
+        tokenPrefix,
+        createdAt: prev?.createdAt ?? nowIso,
+        rotatedAt: nowIso,
+        revokedAt: null,
+      };
+      current.localTokens[normalizedId] = nextRecord;
+      await this.writePayloadUnlocked(current);
+
+      return {
+        token: rawToken,
+        metadata: toTokenMetadata(nextRecord),
+      };
+    });
+  }
+
+  async getLocalTokenMetadata(clientId: string): Promise<LocalAppTokenMetadata | null> {
+    const payload = await this.readPayload();
+    const rec = payload.localTokens[clientId.trim()];
+    return rec ? toTokenMetadata(rec) : null;
+  }
+
+  async listLocalTokenMetadata(): Promise<Record<string, LocalAppTokenMetadata>> {
+    const payload = await this.readPayload();
+    const out: Record<string, LocalAppTokenMetadata> = {};
+    for (const [cid, rec] of Object.entries(payload.localTokens)) {
+      out[cid] = toTokenMetadata(rec);
+    }
+    return out;
+  }
+
+  /**
+   * Constant-time live verification of a Bearer token against encrypted disk state.
+   * Zero caching: any token rotation or revocation takes effect on the very next request.
+   */
+  async verifyLocalAppBearerToken(rawToken: string): Promise<LocalTokenVerificationResult> {
+    const trimmed = rawToken.trim();
+    if (!trimmed) {
+      return {
+        ok: false,
+        status: 401,
+        code: "invalid_token",
+        message: "Bearer token required",
+      };
+    }
+
+    const payload = await this.readPayload();
+    let matched: LocalAppTokenRecord | null = null;
+
+    for (const record of Object.values(payload.localTokens)) {
+      const candidateHex = hashLocalBearerToken(trimmed, record.tokenSalt);
+      const candidateBuf = Buffer.from(candidateHex, "hex");
+      const expectedBuf = Buffer.from(record.tokenSha256, "hex");
+      if (
+        candidateBuf.byteLength === expectedBuf.byteLength &&
+        crypto.timingSafeEqual(candidateBuf, expectedBuf)
+      ) {
+        matched = record;
+      }
+    }
+
+    if (!matched) {
+      return {
+        ok: false,
+        status: 401,
+        code: "invalid_token",
+        message: "Invalid local MCP Bearer token",
+      };
+    }
+
+    if (matched.revokedAt !== null) {
+      return {
+        ok: false,
+        status: 403,
+        code: "token_revoked",
+        message: `Local MCP token for '${matched.clientId}' was revoked`,
+      };
+    }
+
+    const grant = payload.grants.find((g) => g.clientId === matched.clientId);
+    if (!grant) {
+      return {
+        ok: false,
+        status: 403,
+        code: "capability_denied",
+        message: `Application '${matched.clientId}' has no capability grant`,
+      };
+    }
+    if (grant.revokedAt !== null) {
+      return {
+        ok: false,
+        status: 403,
+        code: "capability_revoked",
+        message: `Capability grant for application '${matched.clientId}' was revoked`,
+      };
+    }
+
+    return {
+      ok: true,
+      clientId: matched.clientId,
+      grant: structuredClone(grant),
+    };
   }
 
   async checkAuthorization(params: {

@@ -6,6 +6,11 @@ import type {
   RestoreVerificationProof,
 } from "@mnevie/brain-ports";
 import type { VaultCaptureLeaseStatus } from "@mnevie/brain-ports/ipc";
+import type {
+  AppGrantRecord,
+  LocalMcpCallToolResult,
+  LocalMcpToolName,
+} from "@mnevie/brain-context";
 import type { SecretStore } from "@mnevie/connector-kit/platform";
 import type {
   BrainPauseMode,
@@ -681,6 +686,42 @@ export class BrainWorkerHost {
       type: "memory_explorer_mutate",
       requestId,
       input,
+    }));
+  }
+
+  async syncLocalAppGrants(grants: readonly AppGrantRecord[]): Promise<void> {
+    await this.callRpc<{ synced: number }>((requestId) => ({
+      type: "sync_local_app_grants",
+      requestId,
+      grants: grants.map((g) => structuredClone(g)),
+    }));
+  }
+
+  async localMcpListTools(params: {
+    clientId: string;
+    grantSnapshot?: AppGrantRecord;
+  }): Promise<Array<{ name: LocalMcpToolName }>> {
+    return await this.callRpc<Array<{ name: LocalMcpToolName }>>((requestId) => ({
+      type: "local_mcp_list_tools",
+      requestId,
+      clientId: params.clientId,
+      ...(params.grantSnapshot ? { grantSnapshot: params.grantSnapshot } : {}),
+    }));
+  }
+
+  async localMcpCallTool(params: {
+    toolName: LocalMcpToolName;
+    args: unknown;
+    clientId: string;
+    grantSnapshot?: AppGrantRecord;
+  }): Promise<LocalMcpCallToolResult> {
+    return await this.callRpc<LocalMcpCallToolResult>((requestId) => ({
+      type: "local_mcp_call_tool",
+      requestId,
+      toolName: params.toolName,
+      args: params.args,
+      clientId: params.clientId,
+      ...(params.grantSnapshot ? { grantSnapshot: params.grantSnapshot } : {}),
     }));
   }
 

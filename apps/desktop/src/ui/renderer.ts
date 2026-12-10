@@ -20,6 +20,7 @@ import {
   type DesktopNavView,
   type DestinationCatalogItem,
   type EmailForwardingUiState,
+  type IssuedLocalAppTokenView,
   type MessagingConnectorBridge,
   type VaultBackupInspectionView,
   type VaultCollisionChoice,
@@ -99,6 +100,7 @@ let emailExcludedSendersDraft = "";
 let aiPermissionsState: AiPermissionsUiState | null = null;
 let aiPermissionsLoading = false;
 let aiPermissionsFeedback: { tone: "ok" | "error"; message: string } | null = null;
+let lastIssuedLocalToken: IssuedLocalAppTokenView | null = null;
 let newLocalAppClientIdDraft = "";
 let newLocalAppNameDraft = "";
 const newLocalAppCapsDraft = new Set<DesktopAppCapability>(["read_memories"]);
@@ -3320,6 +3322,119 @@ function renderSettingsView(_state: AppUiState): DocumentFragment {
     "Changes persist locally in encrypted storage and take effect on the very next request—even offline without a Cloud account.";
   localCard.appendChild(localSub);
 
+  const localMcpInfo = ap?.localMcp;
+  if (localMcpInfo) {
+    const endpointBanner = document.createElement("div");
+    endpointBanner.className = `banner ${localMcpInfo.running ? "ok" : "warn"}`;
+    endpointBanner.style.marginBottom = "10px";
+    endpointBanner.textContent = localMcpInfo.running && localMcpInfo.mcpUrl
+      ? `Local MCP Loopback Active: ${localMcpInfo.mcpUrl} (127.0.0.1 only, offline & accountless read-only supported)`
+      : "Local MCP Loopback server is currently inactive.";
+    localCard.appendChild(endpointBanner);
+  }
+
+  if (lastIssuedLocalToken) {
+    const issued = lastIssuedLocalToken;
+    const tokenBox = document.createElement("div");
+    tokenBox.className = "step-item";
+    tokenBox.style.marginBottom = "12px";
+
+    const tokHead = document.createElement("div");
+    tokHead.className = "step-head";
+    const tokTitle = document.createElement("div");
+    tokTitle.className = "step-title";
+    tokTitle.textContent = `One-Time Local MCP Token for ${issued.clientId} (copy now — not stored in plaintext)`;
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "btn";
+    dismissBtn.textContent = "Dismiss";
+    dismissBtn.addEventListener("click", () => {
+      lastIssuedLocalToken = null;
+      if (currentState) render(currentState);
+    });
+    tokHead.append(tokTitle, dismissBtn);
+    tokenBox.appendChild(tokHead);
+
+    const tokCode = document.createElement("pre");
+    tokCode.style.whiteSpace = "pre-wrap";
+    tokCode.style.wordBreak = "break-all";
+    tokCode.style.fontSize = "12px";
+    tokCode.style.margin = "8px 0";
+    tokCode.textContent = issued.token;
+    tokenBox.appendChild(tokCode);
+
+    const mcpUrl = localMcpInfo?.mcpUrl ?? "http://127.0.0.1:39175/mcp";
+    const portStr = String(localMcpInfo?.port ?? 39175);
+    const stdioScript = localMcpInfo?.stdioScriptPath ?? "dist/runtime/local-mcp-stdio.js";
+    const nodeCmd = localMcpInfo?.nodeCommand ?? "node";
+
+    const httpSnippet = JSON.stringify(
+      {
+        mcpServers: {
+          "mnevie-local": {
+            url: mcpUrl,
+            headers: {
+              Authorization: `Bearer ${issued.token}`,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+
+    const stdioSnippet = JSON.stringify(
+      {
+        mcpServers: {
+          "mnevie-local": {
+            command: nodeCmd,
+            args: [stdioScript, "--port", portStr, "--client-id", issued.clientId],
+            env: {
+              MNEVIE_LOCAL_MCP_TOKEN: issued.token,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+
+    const copyRow = document.createElement("div");
+    copyRow.className = "row";
+
+    const copyText = (label: string, value: string) => {
+      void navigator.clipboard?.writeText(value).then(() => {
+        aiPermissionsFeedback = { tone: "ok", message: `Copied ${label} to clipboard.` };
+        if (currentState) render(currentState);
+      });
+    };
+
+    const copyTokBtn = document.createElement("button");
+    copyTokBtn.type = "button";
+    copyTokBtn.className = "btn";
+    copyTokBtn.textContent = "Copy Token";
+    copyTokBtn.dataset["focusKey"] = `settings:copy-token:${issued.clientId}`;
+    copyTokBtn.addEventListener("click", () => copyText("Bearer token", issued.token));
+
+    const copyHttpBtn = document.createElement("button");
+    copyHttpBtn.type = "button";
+    copyHttpBtn.className = "btn";
+    copyHttpBtn.textContent = "Copy 127.0.0.1 Config";
+    copyHttpBtn.dataset["focusKey"] = `settings:copy-http-config:${issued.clientId}`;
+    copyHttpBtn.addEventListener("click", () => copyText("127.0.0.1 HTTP config", httpSnippet));
+
+    const copyStdioBtn = document.createElement("button");
+    copyStdioBtn.type = "button";
+    copyStdioBtn.className = "btn";
+    copyStdioBtn.textContent = "Copy stdio Config";
+    copyStdioBtn.dataset["focusKey"] = `settings:copy-stdio-config:${issued.clientId}`;
+    copyStdioBtn.addEventListener("click", () => copyText("stdio bridge config", stdioSnippet));
+
+    copyRow.append(copyTokBtn, copyHttpBtn, copyStdioBtn);
+    tokenBox.appendChild(copyRow);
+    localCard.appendChild(tokenBox);
+  }
+
   // Add/register local AI app form
   const addForm = document.createElement("div");
   addForm.className = "ui-form";
@@ -3391,6 +3506,9 @@ function renderSettingsView(_state: AppUiState): DocumentFragment {
       })
       .then((res) => {
         aiPermissionsState = res.data;
+        if (res.issuedToken) {
+          lastIssuedLocalToken = res.issuedToken;
+        }
         newLocalAppClientIdDraft = "";
         newLocalAppNameDraft = "";
         aiPermissionsFeedback = { tone: "ok", message: "Local AI app permissions saved." };
@@ -3428,6 +3546,12 @@ function renderSettingsView(_state: AppUiState): DocumentFragment {
 
       const rightControls = document.createElement("div");
       rightControls.className = "row";
+      if (appGrant.tokenPrefix) {
+        const tokMeta = document.createElement("span");
+        tokMeta.className = "sub";
+        tokMeta.textContent = `Token ${appGrant.tokenPrefix}…`;
+        rightControls.appendChild(tokMeta);
+      }
       const statusBadge = createBadge(
         appGrant.revokedAt ? "error" : "ok",
         appGrant.revokedAt ? "Revoked" : "Active",
@@ -3435,6 +3559,30 @@ function renderSettingsView(_state: AppUiState): DocumentFragment {
       rightControls.appendChild(statusBadge);
 
       if (!appGrant.revokedAt) {
+        const rotateBtn = document.createElement("button");
+        rotateBtn.type = "button";
+        rotateBtn.className = "btn";
+        rotateBtn.textContent = "Rotate Token";
+        rotateBtn.dataset["focusKey"] = `settings:rotate-local:${appGrant.clientId}`;
+        rotateBtn.addEventListener("click", () => {
+          if (!permsApi) return;
+          void permsApi
+            .rotateLocalAppToken(appGrant.clientId)
+            .then((res) => {
+              aiPermissionsState = res.data;
+              if (res.issuedToken) {
+                lastIssuedLocalToken = res.issuedToken;
+              }
+              aiPermissionsFeedback = {
+                tone: "ok",
+                message: `Rotated local MCP token for ${appGrant.appName}. Copy the new one-time token above.`,
+              };
+              if (currentState) render(currentState);
+            })
+            .catch(reportAsyncUiError);
+        });
+        rightControls.appendChild(rotateBtn);
+
         const revokeBtn = document.createElement("button");
         revokeBtn.type = "button";
         revokeBtn.className = "btn danger";
@@ -3446,6 +3594,9 @@ function renderSettingsView(_state: AppUiState): DocumentFragment {
             .revokeLocalApp(appGrant.clientId)
             .then((res) => {
               aiPermissionsState = res.data;
+              if (lastIssuedLocalToken?.clientId === appGrant.clientId) {
+                lastIssuedLocalToken = null;
+              }
               aiPermissionsFeedback = {
                 tone: "ok",
                 message: `Revoked ${appGrant.appName} immediately offline.`,
