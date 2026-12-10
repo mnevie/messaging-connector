@@ -16,19 +16,23 @@ import {
   BoundedPersonPreferenceSchema,
   DerivedProfileSnapshotSchema,
   FORBIDDEN_ORGANIZER_PROFILE_FIELDS,
+  MemoryCorrectionInboxPayloadSchema,
   OrganizerProfileStateSchema,
   PendingInboxBatchSchema,
   ProfileCorrectionPayloadSchema,
+  ResearchLinkInboxPayloadSchema,
   findForbiddenOrganizerProfileField,
   type BoundedPersonPreferenceOutput,
   type BrainStoragePort,
   type DerivedProfileSnapshotOutput,
   type EmbeddingPort,
   type InferencePort,
+  type MemoryCorrectionInboxPayloadOutput,
   type OrganizerPort,
   type OrganizerProfileStateOutput,
   type PendingInboxItemOutput,
   type ProfileCorrectionPayloadOutput,
+  type ResearchLinkInboxPayloadOutput,
   type SearchIndexPort,
   type VaultFact,
   type VaultPerson,
@@ -118,6 +122,11 @@ export interface OrganizerProfileSyncDeps {
   inference?: InferencePort;
   organizerPort?: OrganizerPort;
   learner?: MemoryOnlyInboxLearner;
+  onMemoryCorrection?: (payload: MemoryCorrectionInboxPayloadOutput) => Promise<void> | void;
+  onResearchLink?: (
+    payload: ResearchLinkInboxPayloadOutput,
+    itemMeta: { itemId: string; occurredAt: string },
+  ) => Promise<void> | void;
   fetchImpl?: typeof fetch;
   getAuthToken?: () => string | null | undefined;
   getWriterGeneration?: () => number | undefined;
@@ -820,9 +829,7 @@ export class OrganizerProfileSyncManager {
 
       if (
         "kind" in raw &&
-        (raw.kind === "memory_correction" ||
-          raw.kind === "research_link" ||
-          raw.kind === "ai_capture" ||
+        (raw.kind === "ai_capture" ||
           raw.kind === "organizer_activity" ||
           raw.kind === "calendar_change" ||
           raw.kind === "contacts_change")
@@ -843,6 +850,147 @@ export class OrganizerProfileSyncManager {
         });
         await this.learner.ingestMemoryOnlyInboxItem(decrypted);
         consumedCount += 1;
+        continue;
+      }
+
+      if ("kind" in raw && (raw.kind === "memory_correction" || raw.kind === "research_link")) {
+        let payloadObj: Record<string, unknown>;
+        if (hasSealedCiphertext) {
+          if (!privPem) {
+            throw new Error(
+              `Cannot decrypt sealed ${raw.kind} pending inbox item without inboxPrivateKeyPem`,
+            );
+          }
+          payloadObj = decryptSealedPendingInboxPayload({
+            item: raw as CloudPendingInboxReplayItem,
+            recipientPrivateKeyPem: privPem,
+          }) as Record<string, unknown>;
+        } else {
+          payloadObj = raw as Record<string, unknown>;
+        }
+
+        if (raw.kind === "memory_correction") {
+          const itemId =
+            typeof payloadObj.itemId === "string" && payloadObj.itemId.length > 0
+              ? payloadObj.itemId
+              : "itemId" in raw && typeof raw.itemId === "string"
+                ? raw.itemId
+                : `mem_${randomUUID()}`;
+          const occurredAt =
+            typeof payloadObj.occurredAt === "string"
+              ? payloadObj.occurredAt
+              : typeof payloadObj.correctedAt === "string"
+                ? payloadObj.correctedAt
+                : "occurredAt" in raw && typeof raw.occurredAt === "string"
+                  ? raw.occurredAt
+                  : new Date(this.nowFn()).toISOString();
+          const rawAction = typeof payloadObj.action === "string" ? payloadObj.action : "edit";
+          const normalizedAction =
+            rawAction === "forget" || rawAction === "delete_source"
+              ? "forget"
+              : rawAction === "incorrect" || rawAction === "mark_incorrect" || rawAction === "suppress"
+                ? "incorrect"
+                : rawAction === "no_longer_true" || rawAction === "mark_no_longer_true"
+                  ? "no_longer_true"
+                  : "edit";
+          let targetKind =
+            typeof payloadObj.targetKind === "string"
+              ? payloadObj.targetKind
+              : typeof payloadObj.targetType === "string"
+                ? payloadObj.targetType
+                : "episode";
+          const targetId = typeof payloadObj.targetId === "string" ? payloadObj.targetId : "";
+          if (targetKind === "memory" || targetKind === "evidence" || targetKind === "summary") {
+            if (targetId && (await this.deps.storage.facts.get(targetId))) targetKind = "fact";
+            else if (targetId && (await this.deps.storage.preferences.get(targetId))) targetKind = "preference";
+            else if (targetId && (await this.deps.storage.routines.get(targetId))) targetKind = "routine";
+            else targetKind = "episode";
+          }
+          const parsed = MemoryCorrectionInboxPayloadSchema.parse({
+            kind: "memory_correction",
+            itemId,
+            occurredAt,
+            action: normalizedAction,
+            targetKind,
+            targetId,
+            ...(typeof payloadObj.claimText === "string" ? { claimText: payloadObj.claimText } : {}),
+            ...(typeof payloadObj.updatedText === "string"
+              ? { updatedText: payloadObj.updatedText }
+              : typeof payloadObj.summary === "string" && targetKind === "episode"
+                ? { updatedText: payloadObj.summary }
+                : {}),
+            ...(typeof payloadObj.subjectId === "string" ? { subjectId: payloadObj.subjectId } : {}),
+            ...(typeof payloadObj.predicate === "string" ? { predicate: payloadObj.predicate } : {}),
+            ...(typeof payloadObj.objectValue === "string"
+              ? { objectValue: payloadObj.objectValue }
+              : typeof payloadObj.value === "string" && targetKind === "fact"
+                ? { objectValue: payloadObj.value }
+                : {}),
+            ...(typeof payloadObj.preferenceKey === "string"
+              ? { preferenceKey: payloadObj.preferenceKey }
+              : typeof payloadObj.predicate === "string" && targetKind === "preference"
+                ? { preferenceKey: payloadObj.predicate }
+                : {}),
+            ...(typeof payloadObj.preferenceValue === "string"
+              ? { preferenceValue: payloadObj.preferenceValue }
+              : typeof payloadObj.value === "string" && targetKind === "preference"
+                ? { preferenceValue: payloadObj.value }
+                : {}),
+            ...(typeof payloadObj.title === "string" ? { title: payloadObj.title } : {}),
+            ...(typeof payloadObj.summary === "string" ? { summary: payloadObj.summary } : {}),
+            ...(Array.isArray(payloadObj.evidenceIds)
+              ? { evidenceIds: payloadObj.evidenceIds }
+              : typeof payloadObj.evidenceId === "string"
+                ? { evidenceIds: [payloadObj.evidenceId] }
+                : {}),
+          });
+          if (this.deps.onMemoryCorrection) {
+            await this.deps.onMemoryCorrection(parsed);
+          } else {
+            await this.learner.ingestMemoryOnlyInboxItem(parsed);
+          }
+          consumedCount += 1;
+          continue;
+        }
+
+        if (raw.kind === "research_link") {
+          const itemId =
+            typeof payloadObj.itemId === "string" && payloadObj.itemId.length > 0
+              ? payloadObj.itemId
+              : "itemId" in raw && typeof raw.itemId === "string"
+                ? raw.itemId
+                : `res_${randomUUID()}`;
+          const occurredAt =
+            typeof payloadObj.occurredAt === "string"
+              ? payloadObj.occurredAt
+              : typeof payloadObj.submittedAt === "string"
+                ? payloadObj.submittedAt
+                : typeof payloadObj.capturedAt === "string"
+                  ? payloadObj.capturedAt
+                  : "occurredAt" in raw && typeof raw.occurredAt === "string"
+                    ? raw.occurredAt
+                    : new Date(this.nowFn()).toISOString();
+          const parsed = ResearchLinkInboxPayloadSchema.parse({
+            kind: "research_link",
+            itemId,
+            occurredAt,
+            url: payloadObj.url,
+            ...(typeof payloadObj.title === "string" ? { title: payloadObj.title } : {}),
+            ...(typeof payloadObj.note === "string" ? { note: payloadObj.note } : {}),
+            ...(Array.isArray(payloadObj.tags) ? { tags: payloadObj.tags } : {}),
+            ...(typeof payloadObj.clientId === "string"
+              ? { clientId: payloadObj.clientId }
+              : typeof payloadObj.source === "string"
+                ? { clientId: payloadObj.source }
+                : {}),
+          });
+          if (this.deps.onResearchLink) {
+            await this.deps.onResearchLink(parsed, { itemId, occurredAt });
+          } else {
+            await this.learner.ingestMemoryOnlyInboxItem(parsed);
+          }
+          consumedCount += 1;
+        }
       }
     }
 

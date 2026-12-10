@@ -68,6 +68,10 @@ import {
   type BrokerStreamConnector,
 } from "./brain-connection-manager.js";
 import {
+  createBrainWorkerBrokerRpcHandler,
+  type BrokerRpcDependencyPorts,
+} from "./brain-worker-broker-rpc.js";
+import {
   createInMemorySecretStore,
   getPlatformKind,
   isElectronRuntime,
@@ -189,6 +193,7 @@ export interface BrainWorkerControllerDeps {
   onShadowActionResult?: (result: ActionProcessingResult) => void;
   onShadowMemoryResult?: (result: ClosedWindowExtractionResult) => void;
   cloudBackupClient?: CloudBackupClient;
+  brokerRpcPorts?: Partial<BrokerRpcDependencyPorts>;
 }
 
 export interface BrainWorkerCaptureWithAttachmentsResult extends VaultCaptureDetailedResult {
@@ -574,6 +579,9 @@ export function createBrainWorkerController(
       leaseStateMachine,
       fetchImpl: deps.fetchImpl,
       streamConnector: deps.streamConnector,
+      onBrokerRequest: (payload) => {
+        void handleBrokerRpcRequest(payload);
+      },
       now: nowFn,
     },
   );
@@ -860,6 +868,9 @@ export function createBrainWorkerController(
           if (runtimeDashboardBaseUrl && runtimeAuthToken) {
             void organizerProfileSync?.drainPendingInbox().catch(() => {});
           }
+        },
+        onBrokerRequest: (payload) => {
+          void handleBrokerRpcRequest(payload);
         },
         now: nowFn,
       },
@@ -1321,6 +1332,65 @@ export function createBrainWorkerController(
     },
     resolveAccessState: resolveBrainAccessState,
     now: nowFn,
+  });
+
+  const handleBrokerRpcRequest = createBrainWorkerBrokerRpcHandler({
+    getStorage: () => getActiveStoragePort(),
+    getSearchIndex: () => getActiveSearchIndexPort(),
+    getContextQueries: () => brainContext.getActiveContextQueries(),
+    getVaultCaptureEndpoint: () => ({
+      handleCapture: async (req) => {
+        const res = await captureWithAttachments(req);
+        return res.response;
+      },
+    }),
+    resolveVaultAccessState: resolveBrainAccessState,
+    getBrokerConnectionInfo: () => connectionManager.getConnectionCredentials(),
+    explorerMutatePort: async (mutation) => {
+      const targetKind =
+        mutation.targetType === "fact" ||
+        mutation.targetType === "preference" ||
+        mutation.targetType === "routine" ||
+        mutation.targetType === "episode"
+          ? mutation.targetType
+          : "fact";
+      if (mutation.action === "forget" || mutation.action === "suppress") {
+        const res = await memoryExplorerService.mutate({
+          action: mutation.action === "forget" ? "forget" : "mark_incorrect",
+          targetKind,
+          targetId: mutation.targetId,
+          claimText: mutation.summary ?? mutation.value,
+        });
+        return {
+          ok: true,
+          applied: true,
+          targetId: res.targetId,
+          action: mutation.action,
+          tombstoneId: res.tombstoneId,
+        };
+      }
+      const res = await memoryExplorerService.mutate({
+        action: "edit",
+        targetKind,
+        targetId: mutation.targetId,
+        patch: {
+          summary: mutation.summary,
+          predicate: mutation.predicate,
+          objectValue: mutation.value,
+          value: mutation.value,
+          title: mutation.summary,
+        },
+      });
+      return {
+        ok: true,
+        applied: true,
+        targetId: res.targetId,
+        action: mutation.action,
+      };
+    },
+    fetchImpl: deps.fetchImpl,
+    now: nowFn,
+    ...deps.brokerRpcPorts,
   });
 
   const httpInferenceAdapter = new BrainInferenceHttpAdapter({
