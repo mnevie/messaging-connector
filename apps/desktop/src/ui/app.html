@@ -519,6 +519,36 @@
         border: 1px solid var(--border);
         color: var(--text);
       }
+      .me-tablist {
+        display: flex;
+        gap: 4px;
+        overflow-x: auto;
+        border-bottom: 1px solid var(--border);
+        margin-bottom: 12px;
+      }
+      .me-tab {
+        position: relative;
+        flex: none;
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        padding: 8px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .me-tab:hover {
+        color: var(--text);
+      }
+      .me-tab[aria-selected="true"] {
+        color: var(--primary);
+      }
+      .me-tab[aria-selected="true"]::after {
+        content: "";
+        position: absolute;
+        inset: auto 0 0;
+        border-block-end: 3px solid var(--primary);
+      }
     </style>
   </head>
   <body>

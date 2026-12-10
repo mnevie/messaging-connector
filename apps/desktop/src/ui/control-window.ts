@@ -9,6 +9,12 @@ import {
   type BrainPauseMode,
   type DesktopAppCapability,
   type DesktopNavView,
+  type MemoryExplorerBrowseInput,
+  type MemoryExplorerEditPatch,
+  type MemoryExplorerMutateInput,
+  type MemoryExplorerProvenanceInput,
+  type MemoryExplorerScope,
+  type MemoryExplorerSearchInput,
   type VaultCollisionChoice,
 } from "./ipc-types.js";
 
@@ -478,6 +484,179 @@ export function registerControlWindowIpcHandlers(
   handle("mc:brain-migration:refresh-availability", () =>
     service.brainMigration.refreshAvailability(),
   );
+
+  const MEMORY_EXPLORER_SCOPES = new Set<string>([
+    "timeline",
+    "people",
+    "places",
+    "facts",
+    "preferences",
+    "routines",
+    "evidence",
+  ]);
+
+  const assertMemoryExplorerScope = (value: unknown): MemoryExplorerScope => {
+    if (typeof value !== "string" || !MEMORY_EXPLORER_SCOPES.has(value)) {
+      throw new TypeError(`Invalid IPC argument "scope": unsupported Memory Explorer scope.`);
+    }
+    return value as MemoryExplorerScope;
+  };
+
+  const assertOptionalLimit = (value: unknown): number | undefined => {
+    if (value === undefined) return undefined;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
+      throw new TypeError(`Invalid IPC argument "limit": expected positive number.`);
+    }
+    return Math.min(500, Math.floor(value));
+  };
+
+  handle("mc:memory-explorer:get-authority", () => service.memoryExplorer.getAuthority());
+
+  handle("mc:memory-explorer:browse", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const scope = assertMemoryExplorerScope(valid["scope"]);
+    const limit = assertOptionalLimit(valid["limit"]);
+    const input: MemoryExplorerBrowseInput = {
+      scope,
+      ...(limit !== undefined ? { limit } : {}),
+    };
+    return service.memoryExplorer.browse(input);
+  });
+
+  handle("mc:memory-explorer:search", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    if (typeof valid["query"] !== "string") {
+      throw new TypeError(`Invalid IPC argument "query": expected string.`);
+    }
+    const scopeRaw = valid["scope"];
+    let scope: MemoryExplorerSearchInput["scope"];
+    if (scopeRaw !== undefined) {
+      if (scopeRaw !== "all" && !MEMORY_EXPLORER_SCOPES.has(String(scopeRaw))) {
+        throw new TypeError(`Invalid IPC argument "scope".`);
+      }
+      scope = scopeRaw as MemoryExplorerSearchInput["scope"];
+    }
+    const limit = assertOptionalLimit(valid["limit"]);
+    return service.memoryExplorer.search({
+      query: valid["query"],
+      ...(scope !== undefined ? { scope } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+  });
+
+  handle("mc:memory-explorer:get-provenance", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const targetKind = assertNonEmptyString(valid["targetKind"], "targetKind");
+    if (
+      targetKind !== "episode" &&
+      targetKind !== "fact" &&
+      targetKind !== "preference" &&
+      targetKind !== "routine" &&
+      targetKind !== "relationship" &&
+      targetKind !== "evidence" &&
+      targetKind !== "search_hit"
+    ) {
+      throw new TypeError(`Invalid IPC argument "targetKind".`);
+    }
+    const targetId = assertNonEmptyString(valid["targetId"], "targetId");
+    const evIdsRaw = valid["evidenceIds"];
+    let evidenceIds: string[] | undefined;
+    if (evIdsRaw !== undefined) {
+      if (!Array.isArray(evIdsRaw) || evIdsRaw.some((x) => typeof x !== "string")) {
+        throw new TypeError(`Invalid IPC argument "evidenceIds": expected string array.`);
+      }
+      evidenceIds = evIdsRaw as string[];
+    }
+    const input: MemoryExplorerProvenanceInput = {
+      targetKind,
+      targetId,
+      ...(evidenceIds !== undefined ? { evidenceIds } : {}),
+    };
+    return service.memoryExplorer.getProvenance(input);
+  });
+
+  handle("mc:memory-explorer:mutate", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const action = assertNonEmptyString(valid["action"], "action");
+    const targetId = assertNonEmptyString(valid["targetId"], "targetId");
+
+    if (action === "edit") {
+      const targetKind = assertNonEmptyString(valid["targetKind"], "targetKind");
+      if (
+        targetKind !== "fact" &&
+        targetKind !== "preference" &&
+        targetKind !== "routine" &&
+        targetKind !== "episode"
+      ) {
+        throw new TypeError(`Invalid IPC argument "targetKind" for edit.`);
+      }
+      const rawPatch = assertPlainRecord(valid["patch"], "patch");
+      const patch: MemoryExplorerEditPatch = {
+        ...(typeof rawPatch["title"] === "string" ? { title: rawPatch["title"] } : {}),
+        ...(typeof rawPatch["summary"] === "string" ? { summary: rawPatch["summary"] } : {}),
+        ...(typeof rawPatch["occurredAt"] === "string" ? { occurredAt: rawPatch["occurredAt"] } : {}),
+        ...(typeof rawPatch["subjectId"] === "string" ? { subjectId: rawPatch["subjectId"] } : {}),
+        ...(typeof rawPatch["predicate"] === "string" ? { predicate: rawPatch["predicate"] } : {}),
+        ...(typeof rawPatch["objectValue"] === "string" ? { objectValue: rawPatch["objectValue"] } : {}),
+        ...(typeof rawPatch["category"] === "string" ? { category: rawPatch["category"] } : {}),
+        ...(typeof rawPatch["key"] === "string" ? { key: rawPatch["key"] } : {}),
+        ...(typeof rawPatch["value"] === "string" ? { value: rawPatch["value"] } : {}),
+        ...(typeof rawPatch["explicit"] === "boolean" ? { explicit: rawPatch["explicit"] } : {}),
+        ...(typeof rawPatch["cadence"] === "string" ? { cadence: rawPatch["cadence"] } : {}),
+        ...(typeof rawPatch["active"] === "boolean" ? { active: rawPatch["active"] } : {}),
+        ...(typeof rawPatch["confidence"] === "number" ? { confidence: rawPatch["confidence"] } : {}),
+      };
+      const input: MemoryExplorerMutateInput = {
+        action: "edit",
+        targetKind,
+        targetId,
+        patch,
+      };
+      return service.memoryExplorer.mutate(input);
+    }
+
+    if (
+      action === "mark_incorrect" ||
+      action === "mark_no_longer_true" ||
+      action === "forget"
+    ) {
+      const targetKind = assertNonEmptyString(valid["targetKind"], "targetKind");
+      if (
+        targetKind !== "fact" &&
+        targetKind !== "preference" &&
+        targetKind !== "routine" &&
+        targetKind !== "relationship" &&
+        targetKind !== "episode"
+      ) {
+        throw new TypeError(`Invalid IPC argument "targetKind" for ${action}.`);
+      }
+      const claimText =
+        typeof valid["claimText"] === "string" && valid["claimText"].trim().length > 0
+          ? valid["claimText"]
+          : undefined;
+      return service.memoryExplorer.mutate({
+        action,
+        targetKind,
+        targetId,
+        ...(claimText ? { claimText } : {}),
+      });
+    }
+
+    if (action === "delete_source") {
+      const evidenceId =
+        typeof valid["evidenceId"] === "string" && valid["evidenceId"].trim().length > 0
+          ? valid["evidenceId"]
+          : undefined;
+      return service.memoryExplorer.mutate({
+        action: "delete_source",
+        targetKind: "evidence",
+        targetId,
+        ...(evidenceId ? { evidenceId } : {}),
+      });
+    }
+
+    throw new TypeError(`Invalid IPC argument "action": unsupported mutation action.`);
+  });
 
   return () => {
     for (const ch of registeredChannels) {

@@ -28,6 +28,10 @@ import type {
   BrokerConnectionStatus,
   EmailDailyQuotaStatus,
   LeaseMachineState,
+  MemoryExplorerBrowseInput,
+  MemoryExplorerMutateInput,
+  MemoryExplorerProvenanceInput,
+  MemoryExplorerSearchInput,
   ShadowParityDiagnosticsView,
   VaultAccountDeletionInput,
   VaultBackupExportInput,
@@ -453,6 +457,11 @@ export type MainToBrainMessage =
   | { type: "tunnel_vault_capture_request"; requestId: string; message: VaultCapturePortRequestMessage }
   | { type: "secret_store_response"; requestId: string; value?: string | null; error?: string }
   | { type: "delete_cloud_account_response"; requestId: string; ok: boolean; error?: string }
+  | { type: "memory_explorer_get_authority"; requestId: string }
+  | { type: "memory_explorer_browse"; requestId: string; input: MemoryExplorerBrowseInput }
+  | { type: "memory_explorer_search"; requestId: string; input: MemoryExplorerSearchInput }
+  | { type: "memory_explorer_get_provenance"; requestId: string; input: MemoryExplorerProvenanceInput }
+  | { type: "memory_explorer_mutate"; requestId: string; input: MemoryExplorerMutateInput }
   | { type: "stop"; requestId: string };
 
 export type BrainToMainMessage =
