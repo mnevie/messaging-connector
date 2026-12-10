@@ -1347,16 +1347,59 @@ export function createBrainWorkerController(
     resolveVaultAccessState: resolveBrainAccessState,
     getBrokerConnectionInfo: () => connectionManager.getConnectionCredentials(),
     explorerMutatePort: async (mutation) => {
-      const targetKind =
+      if (mutation.action === "delete_source" || mutation.targetType === "evidence") {
+        const res = await memoryExplorerService.mutate({
+          action: "delete_source",
+          targetKind: "evidence",
+          targetId: mutation.targetId,
+          ...(mutation.evidenceId ? { evidenceId: mutation.evidenceId } : {}),
+        });
+        return {
+          ok: true,
+          applied: true,
+          targetId: res.targetId,
+          action: mutation.action,
+          ...(res.deletedEvidenceIds ? { deletedEvidenceIds: res.deletedEvidenceIds } : {}),
+        };
+      }
+
+      const storage = getActiveStoragePort();
+      let targetKind: "fact" | "preference" | "routine" | "episode";
+      if (
         mutation.targetType === "fact" ||
         mutation.targetType === "preference" ||
         mutation.targetType === "routine" ||
         mutation.targetType === "episode"
-          ? mutation.targetType
-          : "fact";
-      if (mutation.action === "forget" || mutation.action === "suppress") {
+      ) {
+        targetKind = mutation.targetType;
+      } else {
+        const [fact, pref, routine, episode] = await Promise.all([
+          storage.facts.get(mutation.targetId),
+          storage.preferences.get(mutation.targetId),
+          storage.routines.get(mutation.targetId),
+          storage.episodes.get(mutation.targetId),
+        ]);
+        if (fact) targetKind = "fact";
+        else if (pref) targetKind = "preference";
+        else if (routine) targetKind = "routine";
+        else if (episode) targetKind = "episode";
+        else targetKind = mutation.action === "edit_memory" ? "episode" : "fact";
+      }
+
+      if (
+        mutation.action === "forget" ||
+        mutation.action === "mark_incorrect" ||
+        mutation.action === "mark_no_longer_true" ||
+        mutation.action === "suppress"
+      ) {
+        const explorerAction =
+          mutation.action === "forget"
+            ? "forget"
+            : mutation.action === "mark_no_longer_true"
+              ? "mark_no_longer_true"
+              : "mark_incorrect";
         const res = await memoryExplorerService.mutate({
-          action: mutation.action === "forget" ? "forget" : "mark_incorrect",
+          action: explorerAction,
           targetKind,
           targetId: mutation.targetId,
           claimText: mutation.summary ?? mutation.value,
@@ -1369,12 +1412,14 @@ export function createBrainWorkerController(
           tombstoneId: res.tombstoneId,
         };
       }
+
       const res = await memoryExplorerService.mutate({
         action: "edit",
         targetKind,
         targetId: mutation.targetId,
         patch: {
           summary: mutation.summary,
+          ...(mutation.themes ? { themes: mutation.themes } : {}),
           predicate: mutation.predicate,
           objectValue: mutation.value,
           value: mutation.value,

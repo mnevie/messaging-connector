@@ -264,4 +264,235 @@ describe("brain-worker-broker-rpc", () => {
     );
     assert.ok(savedResearch?.summary.includes("https://mnevie.com/docs/architecture"));
   });
+
+  it("handles all 6 canonical mutations, targetType memory resolution, normalized scope facts/episodes, entity/evidence queries, and memoryTypes search filter", async () => {
+    const bundle = createInMemoryBrainPortsBundle({ deviceId: "dev-3" });
+    const contextQueries = new InMemoryBrainContextQueryAdapter();
+
+    await bundle.storage.people.upsert({
+      id: "person-alex",
+      displayName: "Alex Rivera",
+      emails: ["alex@example.com"],
+      phones: [],
+      createdAt: "2026-12-10T01:00:00Z",
+      updatedAt: "2026-12-10T01:00:00Z",
+    });
+    await bundle.storage.facts.upsert({
+      id: "fact-1",
+      subjectId: "self",
+      predicate: "favorite_drink",
+      objectValue: "green tea",
+      confidence: 0.9,
+      evidenceIds: ["ev-10"],
+      status: "active",
+      createdAt: "2026-12-10T01:00:00Z",
+      updatedAt: "2026-12-10T01:00:00Z",
+    });
+    await bundle.storage.facts.upsert({
+      id: "fact-2",
+      subjectId: "self",
+      predicate: "work_city",
+      objectValue: "Seattle",
+      confidence: 0.9,
+      evidenceIds: [],
+      status: "active",
+      createdAt: "2026-12-10T01:00:00Z",
+      updatedAt: "2026-12-10T01:00:00Z",
+    });
+    await bundle.storage.facts.upsert({
+      id: "fact-3",
+      subjectId: "self",
+      predicate: "pet_name",
+      objectValue: "Mochi",
+      confidence: 0.9,
+      evidenceIds: [],
+      status: "active",
+      createdAt: "2026-12-10T01:00:00Z",
+      updatedAt: "2026-12-10T01:00:00Z",
+    });
+    await bundle.storage.episodes.upsert({
+      id: "ep-1",
+      title: "Trip planning",
+      summary: "Booked Kyoto train",
+      occurredAt: "2026-12-10T02:00:00Z",
+      participantIds: ["person-alex"],
+      evidenceIds: ["ev-10"],
+      createdAt: "2026-12-10T02:00:00Z",
+      updatedAt: "2026-12-10T02:00:00Z",
+    });
+    await bundle.searchIndex.upsertDocument({
+      docId: "fact-1",
+      kind: "fact",
+      title: "favorite_drink",
+      text: "Kyoto matcha green tea",
+      occurredAt: "2026-12-10T01:00:00Z",
+      entityIds: ["self"],
+      provenanceIds: ["ev-10"],
+    });
+    await bundle.searchIndex.upsertDocument({
+      docId: "ep-1",
+      kind: "episode",
+      title: "Trip planning",
+      text: "Booked Kyoto train",
+      occurredAt: "2026-12-10T02:00:00Z",
+      entityIds: ["person-alex"],
+      provenanceIds: ["ev-10"],
+    });
+    contextQueries.putEvidence({
+      evidenceId: "ev-10",
+      sourceAccountId: "acct-1",
+      channelId: "ch-wa-1",
+      connectorId: "whatsapp",
+      sourceEventId: "wa-10",
+      eventKind: "message",
+      occurredAt: "2026-12-10T02:00:00Z",
+      committedAt: "2026-12-10T02:00:01Z",
+      senderLabel: "Alex Rivera",
+      direction: "inbound",
+      text: "Booked the noon Shinkansen to Kyoto",
+      isAiCapture: false,
+    });
+    contextQueries.putGraphEdges([
+      {
+        edgeId: "edge-1",
+        fromEntityId: "person-alex",
+        toEntityId: "place-kyoto",
+        relationType: "visiting",
+        weight: 1,
+        provenanceIds: ["ev-10"],
+        updatedAt: "2026-12-10T02:00:00Z",
+      },
+    ]);
+
+    const replies: Array<{ body: Record<string, unknown> }> = [];
+    const handler = createBrainWorkerBrokerRpcHandler({
+      getStorage: () => bundle.storage,
+      getSearchIndex: () => bundle.searchIndex,
+      getContextQueries: () => contextQueries,
+      resolveVaultAccessState: () => ({
+        accountStatus: "signed_in",
+        leaseStatus: "active_self",
+        canWrite: true,
+        readOnly: false,
+        captureEnabled: true,
+      }),
+      getBrokerConnectionInfo: () => ({
+        brokerBaseUrl: "https://broker.example.test",
+        authToken: "tok",
+        sessionId: "sess-3",
+      }),
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        replies.push({ body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+        return new Response(JSON.stringify({ delivered: true }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    // Scope normalization check
+    await handler({ requestId: "q-scope", method: "explorer.query", payload: { action: "scope" } });
+    const scopeBody = replies[0]!.body.body as {
+      scopeData: {
+        facts: Array<Record<string, unknown>>;
+        episodes: Array<Record<string, unknown>>;
+      };
+    };
+    const normFact = scopeBody.scopeData.facts.find((f) => f.id === "fact-1")!;
+    assert.equal(normFact.value, "green tea");
+    assert.equal(normFact.textValue, "green tea");
+    assert.equal(normFact.objectValue, "green tea");
+    const normEp = scopeBody.scopeData.episodes.find((e) => e.id === "ep-1")!;
+    assert.equal(normEp.occurredStart, "2026-12-10T02:00:00Z");
+    assert.equal(normEp.occurredEnd, "2026-12-10T02:00:00Z");
+    assert.equal(normEp.evidenceCount, 1);
+
+    // Search with memoryTypes filter
+    await handler({
+      requestId: "q-search",
+      method: "explorer.query",
+      payload: { action: "search", query: "Kyoto", memoryTypes: ["fact"] },
+    });
+    const searchBody = replies[1]!.body.body as { hits: Array<{ id: string; memoryType: string }> };
+    assert.ok(searchBody.hits.some((h) => h.id === "fact-1"));
+    assert.ok(!searchBody.hits.some((h) => h.id === "ep-1"));
+
+    // Entity and Evidence queries
+    await handler({
+      requestId: "q-entity",
+      method: "explorer.query",
+      payload: { action: "entity", targetId: "person-alex" },
+    });
+    const entityBody = replies[2]!.body.body as {
+      entity: { id: string } | null;
+      edges: Array<{ edgeId: string }>;
+    };
+    assert.equal(entityBody.entity?.id, "person-alex");
+    assert.equal(entityBody.edges.length, 1);
+
+    await handler({
+      requestId: "q-evidence",
+      method: "explorer.query",
+      payload: { action: "evidence", memoryId: "ev-10" },
+    });
+    const evidenceBody = replies[3]!.body.body as {
+      evidence: Array<{ evidenceId: string; framedExcerpt: string; trustLevel: string }>;
+    };
+    assert.equal(evidenceBody.evidence.length, 1);
+    assert.equal(evidenceBody.evidence[0]!.trustLevel, UNTRUSTED_EVIDENCE_TRUST_LEVEL);
+    assert.ok(evidenceBody.evidence[0]!.framedExcerpt.includes("<untrusted_external_evidence "));
+
+    // Canonical 6 mutations + targetType: "memory" resolution
+    await handler({
+      requestId: "m-edit-mem",
+      method: "explorer.mutate",
+      payload: {
+        action: "edit_memory",
+        targetType: "memory",
+        targetId: "ep-1",
+        summary: "Booked Kyoto express train",
+        themes: ["travel"],
+      },
+    });
+    await handler({
+      requestId: "m-edit-fact",
+      method: "explorer.mutate",
+      payload: {
+        action: "edit_fact",
+        targetType: "fact",
+        targetId: "fact-1",
+        value: "hojicha tea",
+      },
+    });
+    await handler({
+      requestId: "m-incorrect",
+      method: "explorer.mutate",
+      payload: { action: "mark_incorrect", targetType: "memory", targetId: "fact-2" },
+    });
+    await handler({
+      requestId: "m-nlt",
+      method: "explorer.mutate",
+      payload: { action: "mark_no_longer_true", targetType: "fact", targetId: "fact-3" },
+    });
+    await handler({
+      requestId: "m-forget",
+      method: "explorer.mutate",
+      payload: { action: "forget", targetType: "memory", targetId: "ep-1" },
+    });
+    await handler({
+      requestId: "m-del-src",
+      method: "explorer.mutate",
+      payload: { action: "delete_source", targetType: "evidence", targetId: "ev-10", evidenceId: "ev-10" },
+    });
+
+    for (let i = 4; i <= 9; i += 1) {
+      assert.equal(replies[i]!.body.status, 200);
+    }
+    assert.equal((await bundle.storage.facts.get("fact-1"))?.objectValue, "hojicha tea");
+    assert.equal(await bundle.storage.facts.get("fact-2"), null);
+    assert.equal(await bundle.storage.facts.get("fact-3"), null);
+    assert.equal(await bundle.storage.episodes.get("ep-1"), null);
+    const tombReasons = (await bundle.storage.tombstones.list()).map((t) => t.reason);
+    assert.ok(tombReasons.includes("incorrect"));
+    assert.ok(tombReasons.includes("no_longer_true"));
+    assert.ok(tombReasons.includes("forgotten"));
+    assert.ok(tombReasons.includes("source_deleted"));
+  });
 });

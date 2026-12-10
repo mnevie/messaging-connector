@@ -317,6 +317,7 @@ export interface MemoryExplorerProvenanceResult {
 export interface MemoryExplorerEditPatch {
   title?: string;
   summary?: string;
+  themes?: string[];
   occurredAt?: string;
   subjectId?: string;
   predicate?: string;

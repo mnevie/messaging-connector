@@ -74,10 +74,19 @@ export const BrokerExplorerQueryPayloadSchema = z
 
 export const BrokerExplorerMutatePayloadSchema = z
   .object({
-    action: z.enum(["correct", "forget", "suppress"]),
+    action: z.enum([
+      "edit_memory",
+      "edit_fact",
+      "forget",
+      "mark_incorrect",
+      "mark_no_longer_true",
+      "delete_source",
+      "correct",
+      "suppress",
+    ]),
     targetType: z
-      .enum(["episode", "fact", "preference", "routine", "memory", "summary", "entity", "person"])
-      .optional(),
+      .enum(["memory", "fact", "preference", "routine", "episode", "evidence"])
+      .default("memory"),
     targetId: z.string().min(1).max(256),
     summary: z.string().min(1).max(8000).optional(),
     themes: z.array(z.string().min(1).max(128)).max(50).optional(),
@@ -644,8 +653,23 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
         facts: storage.facts,
         isOnlineAndAuthenticated: () => true,
       });
+      const validKinds = new Set([
+        "evidence",
+        "episode",
+        "fact",
+        "preference",
+        "routine",
+        "person",
+        "summary",
+      ]);
+      const mappedKinds = (queryPayload.memoryTypes ?? [])
+        .map((mt) => (mt === "memory" || mt === "event_candidate" ? "episode" : mt))
+        .filter((mt): mt is "evidence" | "episode" | "fact" | "preference" | "routine" | "person" | "summary" =>
+          validKinds.has(mt),
+        );
       const res = await hybrid.search({
         query: queryPayload.query ?? "",
+        ...(mappedKinds.length > 0 ? { kinds: mappedKinds } : {}),
         limit: queryPayload.limit ?? 25,
       });
       return {
@@ -664,6 +688,79 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
             deviceMessageUri: `mnevie://vault/${encodeURIComponent(hit.kind)}/${encodeURIComponent(hit.docId)}`,
             evidenceIds: hit.provenanceIds,
           })),
+        },
+      };
+    }
+
+    if (queryPayload.action === "entity") {
+      const traversal = new LocalGraphTraversal({
+        storage,
+        searchIndex,
+        contextQueries,
+      });
+      const entityRes = await traversal.getEntity({
+        entityId: queryPayload.targetId ?? queryPayload.memoryId ?? undefined,
+        name: queryPayload.query?.trim() || undefined,
+        includeRecentMemory: true,
+      });
+      const edges =
+        entityRes.entity && contextQueries?.listGraphEdgesByNode
+          ? await contextQueries.listGraphEdgesByNode(entityRes.entity.id, {
+              limit: queryPayload.limit ?? 50,
+            })
+          : [];
+      return {
+        status: 200,
+        body: {
+          entity: entityRes.entity,
+          candidates: entityRes.candidates,
+          edges,
+          facts: entityRes.facts,
+          relationships: entityRes.relationships,
+          recentMemory: entityRes.recentMemory,
+          evidenceCount: entityRes.evidenceCount,
+        },
+      };
+    }
+
+    if (queryPayload.action === "evidence") {
+      const limit = Math.min(queryPayload.limit ?? 50, 200);
+      const evidenceId = queryPayload.memoryId ?? queryPayload.targetId ?? null;
+      const rawRecords = evidenceId
+        ? (() => {
+            if (contextQueries) {
+              return contextQueries.getEvidenceByIds([evidenceId]);
+            }
+            return storage.getEvidence(evidenceId).then((ev) => (ev ? [ev] : []));
+          })()
+        : storage.listEvidence({ limit });
+
+      const resolved = await rawRecords;
+      const items = resolved.slice(0, limit).map((rawEv) => {
+        const ev = extractEvidenceView(rawEv);
+        const framed = frameUntrustedEvidence({
+          text: ev.text,
+          sourceKind: "excerpt",
+          sourceId: ev.evidenceId,
+          occurredAt: ev.occurredAt,
+          senderLabel: ev.senderLabel,
+          direction: ev.direction,
+        });
+        return {
+          evidenceId: ev.evidenceId,
+          channelKind: ev.eventKind,
+          occurredAt: ev.occurredAt,
+          senderLabel: ev.senderLabel,
+          direction: ev.direction,
+          framedExcerpt: queryPayload.includeSourceExcerpts === false ? null : framed.framedText,
+          deviceMessageUri: `mnevie://vault/evidence/${encodeURIComponent(ev.evidenceId)}`,
+          trustLevel: "untrusted_external_evidence" as const,
+        };
+      });
+      return {
+        status: 200,
+        body: {
+          evidence: items,
         },
       };
     }
@@ -768,11 +865,35 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
             evidenceCount: e.evidenceIds.length,
             createdAt: e.createdAt,
           })),
-          facts: filteredFacts.slice(0, 100),
+          facts: filteredFacts.slice(0, 100).map((f) => ({
+            id: f.id,
+            subjectId: f.subjectId,
+            predicate: f.predicate,
+            value: f.objectValue,
+            textValue: f.objectValue,
+            booleanValue: null,
+            numberValue: null,
+            dateValue: null,
+            objectValue: f.objectValue,
+            category: (f as { category?: string | null }).category ?? null,
+            confidence: f.confidence,
+            status: f.status,
+            updatedAt: f.updatedAt,
+          })),
           preferences: preferences.slice(0, 100),
           routines: routines.slice(0, 100),
           commitments: [],
-          episodes: filteredEpisodes.slice(0, 50),
+          episodes: filteredEpisodes.slice(0, 50).map((e) => ({
+            id: e.id,
+            title: e.title ?? null,
+            summary: e.summary,
+            themes: [],
+            occurredStart: e.occurredAt,
+            occurredEnd: e.occurredAt,
+            occurredAt: e.occurredAt,
+            evidenceCount: e.evidenceIds.length,
+            createdAt: e.createdAt,
+          })),
         },
         allPersons: people.map((p) => ({
           id: p.id,
@@ -814,22 +935,65 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
     }
 
     if (ports.explorerMutatePort) {
-      const delegated = await ports.explorerMutatePort(parsed.data);
-      return { status: 200, body: delegated };
+      try {
+        const delegated = await ports.explorerMutatePort(parsed.data);
+        return { status: 200, body: delegated };
+      } catch (err) {
+        const code =
+          err && typeof err === "object" && "code" in err
+            ? String((err as { code?: unknown }).code ?? "")
+            : "";
+        if (code === "not_found") {
+          return {
+            status: 404,
+            body: {
+              error: "not_found",
+              message: err instanceof Error ? err.message : "Target not found",
+            },
+          };
+        }
+        if (code === "read_only_vault" || code === "writer_lease_required") {
+          return {
+            status: 403,
+            body: {
+              error: code,
+              message: err instanceof Error ? err.message : "Desktop vault is read-only",
+            },
+          };
+        }
+        throw err;
+      }
     }
 
     const storage = ports.getStorage();
     const searchIndex = ports.getSearchIndex();
     const nowIso = new Date(nowFn()).toISOString();
     const mutation = parsed.data;
-    const isDelete = mutation.action === "forget" || mutation.action === "suppress";
+    const isDeleteSource = mutation.action === "delete_source";
+    const isDelete =
+      isDeleteSource ||
+      mutation.action === "forget" ||
+      mutation.action === "suppress" ||
+      mutation.action === "mark_incorrect" ||
+      mutation.action === "mark_no_longer_true";
 
     let deletedOrUpdated = false;
     let claimText = mutation.summary ?? mutation.value ?? mutation.targetId;
     let blockedEvidenceIds: string[] = mutation.evidenceId ? [mutation.evidenceId] : [];
     let subjectId: string | undefined;
 
-    const existingFact = await storage.facts.get(mutation.targetId);
+    if (isDeleteSource || mutation.targetType === "evidence") {
+      const evidenceId = mutation.evidenceId ?? mutation.targetId;
+      deletedOrUpdated = await storage.deleteEvidence(evidenceId);
+      blockedEvidenceIds = [evidenceId];
+      claimText = `evidence:${evidenceId}`;
+    }
+
+    const existingFact =
+      !deletedOrUpdated &&
+      (mutation.targetType === "fact" || mutation.targetType === "memory")
+        ? await storage.facts.get(mutation.targetId)
+        : null;
     if (existingFact) {
       claimText = `${existingFact.predicate}: ${existingFact.objectValue}`;
       blockedEvidenceIds = existingFact.evidenceIds;
@@ -847,7 +1011,11 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
       }
     }
 
-    const existingPref = !deletedOrUpdated ? await storage.preferences.get(mutation.targetId) : null;
+    const existingPref =
+      !deletedOrUpdated &&
+      (mutation.targetType === "preference" || mutation.targetType === "memory")
+        ? await storage.preferences.get(mutation.targetId)
+        : null;
     if (existingPref) {
       claimText = `${existingPref.key}: ${existingPref.value}`;
       blockedEvidenceIds = existingPref.evidenceIds;
@@ -864,7 +1032,11 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
       }
     }
 
-    const existingRoutine = !deletedOrUpdated ? await storage.routines.get(mutation.targetId) : null;
+    const existingRoutine =
+      !deletedOrUpdated &&
+      (mutation.targetType === "routine" || mutation.targetType === "memory")
+        ? await storage.routines.get(mutation.targetId)
+        : null;
     if (existingRoutine) {
       claimText = existingRoutine.title;
       blockedEvidenceIds = existingRoutine.evidenceIds;
@@ -880,7 +1052,11 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
       }
     }
 
-    const existingEp = !deletedOrUpdated ? await storage.episodes.get(mutation.targetId) : null;
+    const existingEp =
+      !deletedOrUpdated &&
+      (mutation.targetType === "episode" || mutation.targetType === "memory")
+        ? await storage.episodes.get(mutation.targetId)
+        : null;
     if (existingEp) {
       claimText = existingEp.summary;
       blockedEvidenceIds = existingEp.evidenceIds;
@@ -897,11 +1073,19 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
     }
 
     if (isDelete) {
+      const tombstoneReason =
+        mutation.action === "forget"
+          ? "forgotten"
+          : mutation.action === "mark_no_longer_true"
+            ? "no_longer_true"
+            : mutation.action === "delete_source"
+              ? "source_deleted"
+              : "incorrect";
       await storage.tombstones.upsert({
         id: `tomb_${randomUUID()}`,
         claimText,
         subjectId,
-        reason: mutation.action === "forget" ? "forgotten" : "incorrect",
+        reason: tombstoneReason,
         blockedEvidenceIds,
         createdAt: nowIso,
       });
