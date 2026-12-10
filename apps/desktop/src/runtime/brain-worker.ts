@@ -449,7 +449,7 @@ export function createBrainWorkerController(
   deps: BrainWorkerControllerDeps = {},
 ): BrainWorkerController {
   const nowFn = deps.now ?? (() => Date.now());
-  const defaultBrainVersion = deps.brainVersion ?? "0.2.0";
+  const defaultBrainVersion = deps.brainVersion ?? "0.2.1";
   let runtimeBrainVersion = defaultBrainVersion;
   const ocrPort: OcrPort =
     deps.ocrPort ??
