@@ -285,7 +285,40 @@ describe("MNE-693 Privacy Telemetry Guards & EvalConsentStore (pure-TS)", () => 
       body: { enabled: false, surface: "desktop" },
     });
 
-    // 5. syncFromCloud adopts cloud opt-in/revocation
+    // 5. Mid-flight consent revocation aborts signal cleanly & passes policyResolver to gate
+    await store.setOptInConsent(true);
+    let sawSignalOnUploader = false;
+    let sawAbortedSignal = false;
+    const pAbort = store.enqueueUpload(makeArtifact("art-inflight-abort", "Inflight"), async (_p, opts) => {
+      sawSignalOnUploader = Boolean(opts?.signal);
+      await new Promise<void>((_resolve, reject) => {
+        if (opts?.signal?.aborted) {
+          sawAbortedSignal = true;
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        opts?.signal?.addEventListener(
+          "abort",
+          () => {
+            sawAbortedSignal = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    });
+    // Wait a tick for drainUploadQueue to enter uploader, then toggle OFF -> aborts AbortSignal mid-flight!
+    await new Promise((r) => setTimeout(r, 10));
+    await store.setOptInConsent(false);
+    const rAbort = await pAbort;
+    expect(sawSignalOnUploader).toBe(true);
+    expect(sawAbortedSignal).toBe(true);
+    expect(rAbort).toEqual({
+      uploaded: false,
+      reason: "eval_consent_not_granted",
+    });
+
+    // 6. syncFromCloud adopts cloud opt-in/revocation
     cloudEnabledState = true;
     const syncedOn = await store.syncFromCloud();
     expect(syncedOn.effectiveOptIn).toBe(true);
@@ -443,6 +476,176 @@ describe("MNE-693 Privacy Telemetry Guards & EvalConsentStore (pure-TS)", () => 
                   {
                     body: { stringValue: `Bearer ${SENTINELS.jwt}` },
                     attributes: [],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      // Multi-segment dot/underscore keys ("llm.prompt.v1", "user.message.v2")
+      {
+        resourceLogs: [
+          {
+            scopeLogs: [
+              {
+                logRecords: [
+                  {
+                    body: { stringValue: "brain.shadow_parity" },
+                    attributes: [
+                      { key: "llm.prompt.v1", value: { stringValue: SENTINELS.prompt } },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        resourceLogs: [
+          {
+            scopeLogs: [
+              {
+                logRecords: [
+                  {
+                    body: { stringValue: "brain.shadow_parity" },
+                    attributes: [
+                      { key: "user.message.v2", value: { stringValue: SENTINELS.message } },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      // Nested kvlistValue & arrayValue
+      {
+        resourceLogs: [
+          {
+            scopeLogs: [
+              {
+                logRecords: [
+                  {
+                    body: { stringValue: "brain.shadow_parity" },
+                    attributes: [
+                      {
+                        key: "meta.details",
+                        value: {
+                          kvlistValue: {
+                            values: [
+                              { key: "llm.prompt.v1", value: { stringValue: SENTINELS.prompt } },
+                            ],
+                          },
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        resourceLogs: [
+          {
+            scopeLogs: [
+              {
+                logRecords: [
+                  {
+                    body: { stringValue: "brain.shadow_parity" },
+                    attributes: [
+                      {
+                        key: "meta.list",
+                        value: {
+                          arrayValue: {
+                            values: [
+                              {
+                                kvlistValue: {
+                                  values: [
+                                    { key: "user.message.v2", value: { stringValue: SENTINELS.message } },
+                                  ],
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      // OTLP trace span.name, span.events, span.links, and scope.name
+      {
+        resourceSpans: [
+          {
+            scopeSpans: [
+              {
+                scope: { name: "llm.prompt.v1" },
+                spans: [],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        resourceSpans: [
+          {
+            scopeSpans: [
+              {
+                scope: { name: "mnevie.brain.trace" },
+                spans: [{ name: "user.message.v2", attributes: [] }],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        resourceSpans: [
+          {
+            scopeSpans: [
+              {
+                scope: { name: "mnevie.brain.trace" },
+                spans: [
+                  {
+                    name: "brain.run",
+                    events: [
+                      {
+                        name: "tool.completed",
+                        attributes: [
+                          { key: "llm.prompt.v1", value: { stringValue: SENTINELS.prompt } },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        resourceSpans: [
+          {
+            scopeSpans: [
+              {
+                scope: { name: "mnevie.brain.trace" },
+                spans: [
+                  {
+                    name: "brain.run",
+                    links: [
+                      {
+                        attributes: [
+                          { key: "user.message.v2", value: { stringValue: SENTINELS.message } },
+                        ],
+                      },
+                    ],
                   },
                 ],
               },

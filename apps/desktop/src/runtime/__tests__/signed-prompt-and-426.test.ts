@@ -487,4 +487,140 @@ describe("MNE-693 Signed Cloud PromptBundleProvider & 426 Upgrade Required Kill 
     expect(lsm2.getSnapshot().state).toBe("forced_update_required");
     cm2.dispose();
   });
+
+  it("sends x-mnevie-brain-version header across BrainInferenceHttpAdapter and BrainConnectionManager endpoints", async () => {
+    const httpCalls: Array<{ url: string; versionHeader: string | null }> = [];
+    const adapter = new BrainInferenceHttpAdapter({
+      getDashboardBaseUrl: () => "https://mnevie.test",
+      getAuthToken: () => "bearer-123",
+      getVaultId: () => "vault-1",
+      brainVersion: "0.4.2-beta.1",
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        httpCalls.push({ url, versionHeader: headers.get("x-mnevie-brain-version") });
+        if (url.includes("/prompt-bundle")) {
+          return new Response(
+            JSON.stringify({ error: "not_found" }),
+            { status: 404, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            text: "ok",
+            toolCalls: [],
+            finishReason: "stop",
+            embeddings: [[0.1, 0.2]],
+            usage: {
+              inputTokens: 1,
+              outputTokens: 1,
+              totalTokens: 2,
+              costUsd: 0,
+              latencyMs: 1,
+              model: "stub",
+              provider: "stub",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    await adapter.fetchPromptBundle({ agentId: "action_extraction" }).catch(() => {});
+    await adapter.runAgentTurn({ messages: [{ role: "user", content: "hi" }] });
+    await adapter.transcribeAudio({ bytes: new Uint8Array([1, 2]), mimeType: "audio/wav" });
+    await adapter.embedQuery("hello");
+    await adapter.sendShadowParityLogs([
+      {
+        eventKind: "brain.shadow_parity",
+        brainAuthorityMode: "cloud_legacy",
+        shadowMode: true,
+        channelProfile: "direct_chat",
+        isBackfill: false,
+        localActionCount: 0,
+        localClarificationCount: 0,
+        localMemoryCandidateCount: 0,
+        localContactEnrichmentCount: 0,
+        outcomeCode: "no_action",
+        durationMs: 5,
+        promptBundleVersion: "2026.12.10.1",
+        modelProfile: "gemini-2.5-flash",
+      },
+    ]);
+
+    expect(httpCalls.map((c) => new URL(c.url).pathname)).toEqual([
+      "/api/mobile/brain/prompt-bundle",
+      "/api/mobile/brain/inference",
+      "/api/mobile/brain/transcribe",
+      "/api/mobile/brain/embeddings",
+      "/api/mobile/telemetry/v1/logs",
+    ]);
+    for (const call of httpCalls) {
+      expect(call.versionHeader).toBe("0.4.2-beta.1");
+    }
+
+    const brokerCalls: Array<{ path: string; versionHeader: string | null }> = [];
+    const lsm = new LeaseStateMachine({ deviceId: "mac-hdr-1", currentBrainVersion: "0.4.2-beta.1" });
+    lsm.onSignedIn({ userId: "user-hdr" });
+    const cm = new BrainConnectionManager(
+      {
+        brokerBaseUrl: "https://broker.mnevie.test",
+        authToken: "bearer-123",
+        deviceId: "mac-hdr-1",
+        brainVersion: "0.4.2-beta.1",
+      },
+      {
+        leaseStateMachine: lsm,
+        fetchImpl: async (input, init) => {
+          const pathName = new URL(String(input)).pathname;
+          const headers = new Headers(init?.headers);
+          brokerCalls.push({ path: pathName, versionHeader: headers.get("x-mnevie-brain-version") });
+          if (pathName === "/v1/brain/handshake") {
+            return new Response(
+              JSON.stringify({ status: "ok", brainAuthorityMode: "desktop_primary" }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (pathName === "/v1/brain/lease/acquire") {
+            return new Response(
+              JSON.stringify({
+                leaseId: "lease-1",
+                writerGeneration: 1,
+                leaseExpiresAtIso: new Date(Date.now() + 60_000).toISOString(),
+                brainAuthorityMode: "desktop_primary",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+        streamConnector: async ({ url, headers }) => {
+          brokerCalls.push({
+            path: new URL(url).pathname,
+            versionHeader: headers["x-mnevie-brain-version"] ?? null,
+          });
+          return { close: () => {} };
+        },
+      },
+    );
+    await cm.start();
+    expect(brokerCalls.map((c) => c.path)).toEqual([
+      "/v1/brain/handshake",
+      "/v1/brain/lease/acquire",
+      "/v1/sessions/register",
+      "/v1/sessions/stream",
+    ]);
+    for (const call of brokerCalls) {
+      expect(call.versionHeader).toBe("0.4.2-beta.1");
+    }
+    await cm.disconnect();
+    expect(brokerCalls.at(-1)).toEqual({
+      path: "/v1/sessions/disconnect",
+      versionHeader: "0.4.2-beta.1",
+    });
+    cm.dispose();
+  });
 });

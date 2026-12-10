@@ -4,9 +4,9 @@ import path from "node:path";
 import {
   RedactedEvalUploadGate,
   type EvalAccountMode,
-  type EvalUploadHandler,
   type EvalUploadPolicy,
   type EvalUploadResult,
+  type RedactedEvalUploadPayload,
 } from "@mnevie/brain-actions";
 import type { ReplayArtifact } from "@mnevie/brain-agent-core";
 
@@ -59,9 +59,21 @@ interface ConsentStorePlainPayload {
   records: Record<string, EvalConsentChoiceRecord>;
 }
 
+type ForwardCompatibleEvalUploadHandler = (
+  payload: RedactedEvalUploadPayload,
+  options?: { signal?: AbortSignal },
+) => Promise<void> | void;
+
+type ForwardCompatibleUploadIfConsentedParams = Parameters<
+  RedactedEvalUploadGate["uploadIfConsented"]
+>[0] & {
+  policyResolver?: () => EvalUploadPolicy;
+  signal?: AbortSignal;
+};
+
 interface QueuedEvalUploadItem {
   artifact: ReplayArtifact;
-  uploader: EvalUploadHandler;
+  uploader: ForwardCompatibleEvalUploadHandler;
   epoch: number;
   throwOnBlocked?: boolean;
   resolve: (result: EvalUploadResult) => void;
@@ -611,10 +623,14 @@ export class EvalConsentStore {
    * Enqueues a redacted evaluation upload gated by current `(vaultId, userId)` consent.
    * Any pending item is immediately aborted before network send if `abortQueuedUploads()` is called
    * or consent transitions to OFF / accountless before dispatch.
+   *
+   * IPC convergence contract for `window.messagingConnector.evalParticipation`:
+   * - `getState()`: invokes `syncFromCloud()` (if online) and returns `getUiSnapshot()`.
+   * - `setEnabled(enabled)`: invokes `setOptInConsent(enabled)` and returns `{ ok, reason?, snapshot }`.
    */
   enqueueUpload(
     artifact: ReplayArtifact,
-    uploader: EvalUploadHandler,
+    uploader: ForwardCompatibleEvalUploadHandler,
     options?: { throwOnBlocked?: boolean },
   ): Promise<EvalUploadResult> {
     const decision = this.gate.evaluatePolicy(this.resolveUploadPolicy());
@@ -682,20 +698,56 @@ export class EvalConsentStore {
             continue;
           }
 
-          const res = await this.gate.uploadIfConsented({
+          let abortedBeforeSendReason:
+            | "accountless_mode_forbidden"
+            | "eval_consent_not_granted"
+            | null = null;
+          const uploadParams: ForwardCompatibleUploadIfConsentedParams = {
             policy: policyAtDispatch,
+            policyResolver: () => this.resolveUploadPolicy(),
+            signal: controller.signal,
             artifact: next.artifact,
-            uploader: async (payload) => {
-              if (next.epoch !== this.epoch || controller.signal.aborted) {
+            uploader: async (payload: RedactedEvalUploadPayload) => {
+              const livePolicy = this.resolveUploadPolicy();
+              if (
+                next.epoch !== this.epoch ||
+                controller.signal.aborted ||
+                livePolicy.accountMode !== "signed_in" ||
+                livePolicy.evalOptInConsent !== true
+              ) {
+                abortedBeforeSendReason =
+                  livePolicy.accountMode === "accountless"
+                    ? "accountless_mode_forbidden"
+                    : "eval_consent_not_granted";
                 return;
               }
-              await next.uploader(payload);
+              await next.uploader(payload, { signal: controller.signal });
             },
             throwOnBlocked: next.throwOnBlocked,
-          });
-          next.resolve(res);
+          };
+          const res = await this.gate.uploadIfConsented(uploadParams);
+          if (abortedBeforeSendReason) {
+            if (next.throwOnBlocked) {
+              next.reject(new Error(`Evaluation upload blocked: ${abortedBeforeSendReason}`));
+            } else {
+              next.resolve({ uploaded: false, reason: abortedBeforeSendReason });
+            }
+          } else {
+            next.resolve(res);
+          }
         } catch (err) {
-          next.reject(err);
+          if (controller.signal.aborted && !next.throwOnBlocked) {
+            const livePolicy = this.resolveUploadPolicy();
+            next.resolve({
+              uploaded: false,
+              reason:
+                livePolicy.accountMode === "accountless"
+                  ? "accountless_mode_forbidden"
+                  : "eval_consent_not_granted",
+            });
+          } else {
+            next.reject(err);
+          }
         } finally {
           if (this.activeAbortController === controller) {
             this.activeAbortController = null;

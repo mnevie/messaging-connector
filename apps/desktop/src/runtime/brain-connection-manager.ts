@@ -394,9 +394,11 @@ export class BrainConnectionManager {
   }
 
   private authHeaders(): Record<string, string> {
+    const version = this.brainVersion.trim();
     return {
       Authorization: `Bearer ${this.authToken ?? ""}`,
       "Content-Type": "application/json",
+      ...(version ? { "x-mnevie-brain-version": version } : {}),
     };
   }
 
@@ -954,6 +956,9 @@ export class BrainConnectionManager {
           url: streamUrl,
           headers: {
             Authorization: `Bearer ${this.authToken}`,
+            ...(this.brainVersion.trim()
+              ? { "x-mnevie-brain-version": this.brainVersion.trim() }
+              : {}),
           },
           onEvent: (evt) => {
             if (evt.event === "request") {

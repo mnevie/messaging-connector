@@ -450,6 +450,7 @@ export function createBrainWorkerController(
 ): BrainWorkerController {
   const nowFn = deps.now ?? (() => Date.now());
   const defaultBrainVersion = deps.brainVersion ?? "0.1.1";
+  let runtimeBrainVersion = defaultBrainVersion;
   const ocrPort: OcrPort =
     deps.ocrPort ??
     (getPlatformKind() === "macos"
@@ -880,6 +881,7 @@ export function createBrainWorkerController(
     }
 
     const brainVersion = cfg.brainVersion?.trim() || defaultBrainVersion;
+    runtimeBrainVersion = brainVersion;
     const persistPath = resolvePersistStatePath(cfg);
 
     leaseStateMachine = new LeaseStateMachine({
@@ -1655,6 +1657,7 @@ export function createBrainWorkerController(
     getDashboardBaseUrl: () => runtimeDashboardBaseUrl,
     getAuthToken: () => runtimeAuthToken,
     getVaultId: () => vaultId,
+    getBrainVersion: () => runtimeBrainVersion,
     fetchImpl: deps.fetchImpl,
     onHttpStatus: (status, body) => {
       if (status === 426) {
