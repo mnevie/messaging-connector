@@ -39,7 +39,7 @@ export interface ShadowParityDiagnosticsView {
   shadowParityEnabled: boolean;
   authorityMode: "cloud_legacy" | "desktop_primary";
   liveCloudWriter: "outgoing-mnevie";
-  suppressesLiveCloudWriter: false;
+  suppressesLiveCloudWriter: boolean;
   localActionRuns?: number;
   localShadowMutations?: number;
   localMemoryExtractions?: number;
@@ -53,6 +53,8 @@ export interface BrainRuntimeUiStatus {
   leaseState: LeaseMachineState;
   holderDeviceLabel: string | null;
   pauseMode: BrainPauseMode;
+  authorityMode?: "cloud_legacy" | "desktop_primary";
+  legacyCloudUploadsPaused?: boolean;
   lowDiskSpace: boolean;
   freeDiskBytes: number | null;
   schedulerThrottled: boolean;
@@ -314,6 +316,108 @@ export interface VaultLifecycleActionResult<T = unknown> {
   errorMessage?: string;
 }
 
+export type BrainMigrationStatusKind =
+  | "not_started"
+  | "paused"
+  | "exported"
+  | "restoring"
+  | "activated"
+  | "aborted"
+  | "failed";
+
+export type BrainLegacyDataStateKind = "retained" | "purge_in_progress" | "purged";
+
+export type BrainMigrationStepKind =
+  | "idle"
+  | "pausing"
+  | "exporting"
+  | "restoring"
+  | "activating"
+  | "aborting"
+  | "purging";
+
+export interface LegacyMigrationCountsView {
+  evidence: number;
+  conversationBuffers: number;
+  episodes: number;
+  facts: number;
+  preferences: number;
+  routines: number;
+  people: number;
+  relationships: number;
+  summaries: number;
+  tombstones: number;
+  ignoredContexts: number;
+}
+
+export interface BrainMigrationStatusView {
+  migrationId: string | null;
+  status: BrainMigrationStatusKind;
+  brainAuthorityMode: "cloud_legacy" | "desktop_primary";
+  legacyDataState: BrainLegacyDataStateKind;
+  targetDeviceId: string | null;
+  targetVaultId: string | null;
+  snapshotSha256: string | null;
+  snapshotCounts: LegacyMigrationCountsView | null;
+  verifiedCounts: LegacyMigrationCountsView | null;
+  exportWatermarkAt: string | null;
+  pausedAt: string | null;
+  exportedAt: string | null;
+  verifiedAt: string | null;
+  activatedAt: string | null;
+  abortedAt: string | null;
+  legacyPurgedAt: string | null;
+  lastErrorCode: string | null;
+}
+
+export interface BrainAvailabilitySummaryView {
+  userId: string;
+  timeZone: string;
+  activeHoursWindow: {
+    startHourLocal: number;
+    endHourLocal: number;
+  };
+  windowDays: number;
+  activeHourSamples: number;
+  activeHourOnlineSamples: number;
+  activeHourOnlinePercent: number | null;
+  totalSamples: number;
+  totalOnlineSamples: number;
+  missedRemoteMemoryRequests: number;
+  missedByReason: {
+    desktop_offline: number;
+    remote_gateway_pending: number;
+    desktop_timeout: number;
+  };
+  desktopOnlineNow: boolean;
+  lastConnectedAt: string | null;
+  brainAuthorityMode: "cloud_legacy" | "desktop_primary";
+}
+
+export interface BrainMigrationUiState {
+  signedIn: boolean;
+  offline: boolean;
+  inProgress: boolean;
+  currentStep: BrainMigrationStepKind;
+  migration: BrainMigrationStatusView | null;
+  availability: BrainAvailabilitySummaryView | null;
+  lastErrorCode?: string | null;
+  lastErrorMessage?: string | null;
+}
+
+export interface BrainLegacyDataPurgeInput {
+  confirmDeleteLegacyCloudData: boolean;
+  confirmationPhrase: string;
+}
+
+export interface BrainMigrationActionResult<T = unknown> {
+  ok: boolean;
+  data: BrainMigrationUiState;
+  payload?: T;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
 export interface DestinationCatalogItem {
   id: string;
   package: string;
@@ -445,6 +549,14 @@ export interface MessagingConnectorBridge {
     toggleLocalCapability(input: AiPermissionsToggleLocalInput): Promise<AiPermissionsActionResult>;
     revokeLocalApp(clientId: string): Promise<AiPermissionsActionResult>;
     revokeCloudApp(clientId: string): Promise<AiPermissionsActionResult>;
+  };
+
+  brainMigration?: {
+    getState(): Promise<BrainMigrationActionResult>;
+    startMigration(input?: { resumeIfPaused?: boolean }): Promise<BrainMigrationActionResult>;
+    abortMigration(input?: { reason?: string }): Promise<BrainMigrationActionResult>;
+    purgeLegacyCloudData(input: BrainLegacyDataPurgeInput): Promise<BrainMigrationActionResult>;
+    refreshAvailability(): Promise<BrainMigrationActionResult>;
   };
 
   checkForUpdates(): Promise<AppUiState>;

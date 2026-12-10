@@ -109,6 +109,7 @@ export interface MnevieOutgoingConfig {
   openBrowser?: (authorizeUrl: string) => Promise<void> | void;
   tokenProviderFactory?: (params: TokenProviderFactoryParams) => TokenProvider;
   sourceSecretStoreFactory?: (sourceId: string, parentSecretStore: SecretStore) => SecretStore;
+  desktopPrimaryLocked?: boolean;
   onWiped?: (params: {
     reason: string;
     takeover: boolean;
@@ -382,6 +383,7 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
   private capturePaused = false;
   private capturePauseReason: string | null = null;
   private localPaused = false;
+  private desktopPrimaryLocked = false;
   private coordinatorStatus: ConnectorShellStatus = "disconnected";
   private lastError: string | null = null;
   private lastPolicySyncAtIso: string | null = null;
@@ -405,6 +407,10 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
     this.authBaseUrl = config.authBaseUrl?.trim() || DEFAULT_AUTH_BASE_URL;
     this.oauthClientId = config.oauthClientId?.trim() || DEFAULT_MNEVIE_OAUTH_CLIENT_ID;
     this.coordinatorSecretStore = createScopedSecretStore(ctx.secretStore, "__coordinator__");
+    if (config.desktopPrimaryLocked) {
+      this.desktopPrimaryLocked = true;
+      this.localPaused = true;
+    }
   }
 
   static async create(
@@ -1244,6 +1250,7 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
       isPaused: () =>
         this.authPaused ||
         this.localPaused ||
+        this.desktopPrimaryLocked ||
         this.authState !== "authenticated" ||
         this.coordinatorUpdateGate.isIngestionPaused(),
       onStatusHint: async (status, errorCode) => {
@@ -1339,7 +1346,12 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
             this.sources.delete(source.id);
             return;
           }
-        } else if (this.authState === "authenticated" && !this.isCoordinatorHalted()) {
+        } else if (
+          this.authState === "authenticated" &&
+          !this.isCoordinatorHalted() &&
+          !this.localPaused &&
+          !this.desktopPrimaryLocked
+        ) {
           entry.drainer.start();
         }
       }
@@ -1371,7 +1383,15 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
       if (entry.wiped || entry.store.isClosed()) continue;
       if (entry.mode === "dedicated") {
         await entry.runtime.start();
-      } else if (this.authState === "authenticated" && !this.isCoordinatorHalted()) {
+        if (this.localPaused || this.desktopPrimaryLocked) {
+          entry.runtime.drainer.stop();
+        }
+      } else if (
+        this.authState === "authenticated" &&
+        !this.isCoordinatorHalted() &&
+        !this.localPaused &&
+        !this.desktopPrimaryLocked
+      ) {
         entry.drainer.start();
       }
     }
@@ -1404,8 +1424,13 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
       this.coordinatorCommandPoller.start();
       for (const entry of this.sources.values()) {
         if (entry.mode === "shared" && !entry.wiped && !entry.store.isClosed()) {
-          entry.status = this.coordinatorStatus === "paused" ? "paused" : "connected";
-          entry.drainer.start();
+          entry.status =
+            this.coordinatorStatus === "paused" || this.localPaused || this.desktopPrimaryLocked
+              ? "paused"
+              : "connected";
+          if (!this.localPaused && !this.desktopPrimaryLocked) {
+            entry.drainer.start();
+          }
         }
       }
     }
@@ -1453,7 +1478,7 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
     sourceId: string,
     events: readonly NormalizedIncomingEvent[],
   ): Promise<void> {
-    if (this.stopped || events.length === 0) {
+    if (this.stopped || events.length === 0 || this.desktopPrimaryLocked) {
       return;
     }
     if (this.unlinkedSources.has(sourceId)) {
@@ -1877,6 +1902,10 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
           return await this.handleRefreshPolicy();
         case "drain_now":
           return await this.handleDrainNow(payload);
+        case "pause":
+          return this.handlePause(payload);
+        case "resume":
+          return this.handleResume();
         case "unlink_source":
           return await this.handleUnlinkSource(payload);
         case "set_endpoint":
@@ -2050,6 +2079,9 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
   private async handleDrainNow(
     payload?: Record<string, unknown>,
   ): Promise<ConnectorActionResult> {
+    if (this.localPaused || this.desktopPrimaryLocked) {
+      return { ok: true, data: { drained: 0, quarantined: 0, paused: true } };
+    }
     const targetSourceId =
       typeof payload?.["sourceId"] === "string" && payload["sourceId"].trim()
         ? payload["sourceId"].trim()
@@ -2075,6 +2107,60 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
 
     this.emitStateChanged();
     return { ok: true, data: { drained, quarantined } };
+  }
+
+  private handlePause(payload?: Record<string, unknown>): ConnectorActionResult {
+    const reason = typeof payload?.["reason"] === "string" ? payload["reason"].trim() : "";
+    this.localPaused = true;
+    if (reason === "desktop_primary") {
+      this.desktopPrimaryLocked = true;
+    }
+    if (this.authState === "authenticated" && !this.isCoordinatorHalted()) {
+      this.coordinatorStatus = "paused";
+    }
+    for (const entry of this.sources.values()) {
+      if (entry.mode === "shared") {
+        entry.drainer.stop();
+        if (!entry.wiped) {
+          entry.status = "paused";
+        }
+      } else {
+        entry.runtime.drainer.stop();
+      }
+    }
+    this.emitStateChanged();
+    return {
+      ok: true,
+      data: {
+        localPaused: this.localPaused,
+        desktopPrimaryLocked: this.desktopPrimaryLocked,
+      },
+    };
+  }
+
+  private handleResume(): ConnectorActionResult {
+    if (this.desktopPrimaryLocked) {
+      return {
+        ok: false,
+        errorCode: "irreversible_authority_transition",
+        errorMessage:
+          "Legacy Cloud evidence uploads are permanently paused while Desktop Primary authority is active.",
+      };
+    }
+    this.localPaused = false;
+    if (this.authState === "authenticated" && !this.capturePaused && !this.isCoordinatorHalted()) {
+      this.coordinatorStatus = "connected";
+    }
+    for (const entry of this.sources.values()) {
+      if (entry.mode === "shared" && !entry.wiped && !entry.store.isClosed()) {
+        if (this.started && this.authState === "authenticated" && !this.isCoordinatorHalted()) {
+          entry.status = this.capturePaused ? "paused" : "connected";
+          entry.drainer.start();
+        }
+      }
+    }
+    this.emitStateChanged();
+    return { ok: true, data: { localPaused: false } };
   }
 
   private async handleUnlinkSource(

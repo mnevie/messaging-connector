@@ -648,6 +648,13 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       exportBackup: (input) => activeBrainHost.exportVaultBackup(input),
       inspectBackup: (input) => activeBrainHost.inspectVaultBackup(input),
       restoreBackup: (input) => activeBrainHost.restoreVaultBackup(input),
+      importLegacyCloudSnapshot: async (snapshot) => {
+        const res = await activeBrainHost.importLegacyCloudSnapshot(snapshot);
+        return res.proof;
+      },
+      setAuthorityMode: async (mode) => {
+        await activeBrainHost.setAuthorityMode(mode);
+      },
       pickBackupSavePath: async () => {
         const res = await dialog.showSaveDialog({
           title: "Export Encrypted Mnevie Vault Backup",
@@ -664,6 +671,16 @@ async function startInteractiveDesktopConnector(): Promise<void> {
         });
         return res.canceled ? null : (res.filePaths[0] ?? null);
       },
+    },
+    brainMigrationBridge: {
+      importSnapshot: async (snapshot) => {
+        const res = await activeBrainHost.importLegacyCloudSnapshot(snapshot);
+        return res.proof;
+      },
+      setAuthorityMode: async (mode) => {
+        await activeBrainHost.setAuthorityMode(mode);
+      },
+      getVaultId: async () => (await activeBrainHost.getVaultLifecycleState()).vaultId,
     },
     onError: (err) => {
       void crashReporter.captureException(err).catch(() => {});

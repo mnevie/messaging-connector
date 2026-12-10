@@ -39,16 +39,20 @@ import {
   type WriterLeaseHandle,
   type WriterLeaseProvider,
 } from "@mnevie/brain-actions";
-import type {
-  BrainAuthorityMode,
-  BrainStoragePort,
-  ClosedWindow,
-  EmbeddingPort,
-  InferencePort,
-  JobQueueMode,
-  JobQueuePort,
-  PromptBundleProvider,
-  SearchIndexPort,
+import {
+  validateBrainAuthorityTransition,
+  type BrainAuthorityMode,
+  type BrainStoragePort,
+  type ClosedWindow,
+  type EmbeddingPort,
+  type InferencePort,
+  type JobQueueMode,
+  type JobQueuePort,
+  type LegacyCloudMigrationSnapshotInput,
+  type OrganizerPort,
+  type PromptBundleProvider,
+  type RestoreVerificationProof,
+  type SearchIndexPort,
 } from "@mnevie/brain-ports";
 import {
   createInMemoryBrainPortsBundle,
@@ -101,6 +105,7 @@ import {
   VaultBackupManager,
   type BrainStorageSqliteModule,
 } from "./vault-backup-manager.js";
+import { importAndVerifyLegacyCloudSnapshot } from "./brain-worker-migration.js";
 import { VaultBindingManager } from "./vault-binding-manager.js";
 import {
   ContactsSyncManager,
@@ -153,6 +158,13 @@ export interface BrainWorkerControllerDeps {
   embedding?: EmbeddingPort;
   promptBundleProvider?: PromptBundleProvider;
   readOnlyOrganizer?: ShadowOrganizerPortOptions["readOnlyOrganizer"];
+  organizer?: OrganizerPort;
+  importLegacyCloudSnapshot?: (params: {
+    snapshot: LegacyCloudMigrationSnapshotInput;
+    deviceId: string;
+    vaultId: string;
+    verifiedAt?: string;
+  }) => Promise<RestoreVerificationProof>;
   telemetrySink?: BrainActionsTelemetrySink;
   authorityMode?: BrainAuthorityMode;
   shadowMode?: boolean;
@@ -212,6 +224,44 @@ function resolvePersistStatePath(cfg: BrainInitConfig): string | undefined {
     return path.join(cfg.vaultDir.trim(), "brain-runtime-state.json");
   }
   return undefined;
+}
+
+const BRAIN_AUTHORITY_STATE_FILENAME = "brain-authority-state.json";
+
+function loadPersistedAuthorityMode(dir: string | null): BrainAuthorityMode {
+  if (!dir) {
+    return "cloud_legacy";
+  }
+  const filePath = path.join(dir, BRAIN_AUTHORITY_STATE_FILENAME);
+  if (!fs.existsSync(filePath)) {
+    return "cloud_legacy";
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    return raw?.["authorityMode"] === "desktop_primary" ? "desktop_primary" : "cloud_legacy";
+  } catch {
+    return "cloud_legacy";
+  }
+}
+
+function savePersistedAuthorityMode(dir: string | null, mode: BrainAuthorityMode): void {
+  if (!dir) {
+    return;
+  }
+  const filePath = path.join(dir, BRAIN_AUTHORITY_STATE_FILENAME);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+  try {
+    fs.writeFileSync(
+      tmp,
+      `${JSON.stringify({ version: 1, authorityMode: mode }, null, 2)}\n`,
+      { encoding: "utf8", mode: 0o600 },
+    );
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
 }
 
 function computeEffectiveQueueMode(
@@ -365,7 +415,8 @@ export function createBrainWorkerController(
   let runtimeDashboardBaseUrl: string | undefined;
   let runtimeAuthToken: string | undefined;
   let authorityMode: BrainAuthorityMode = deps.authorityMode ?? "cloud_legacy";
-  let shadowMode: boolean = deps.shadowMode ?? true;
+  let shadowMode: boolean =
+    authorityMode === "desktop_primary" ? false : (deps.shadowMode ?? true);
   let shadowParityEnabled: boolean = deps.shadowParityEnabled ?? true;
   let localActionRuns = 0;
   let localMemoryExtractions = 0;
@@ -382,7 +433,7 @@ export function createBrainWorkerController(
     scheduler: TwoLaneJobScheduler;
     deletionCascade: D22DeletionCascadeService;
     openBufferManager: OpenBufferManager;
-    shadowOrganizer: ShadowOrganizerPort;
+    shadowOrganizer: ShadowOrganizerPort | null;
     actionProcessor: OpenBufferActionProcessor;
     memoryExtractor: ClosedWindowMemoryExtractor;
   }
@@ -572,6 +623,8 @@ export function createBrainWorkerController(
       holderDeviceLabel: leaseSnap.holderDeviceLabel,
       pauseMode: leaseSnap.pauseMode,
       effectiveQueueMode,
+      authorityMode,
+      legacyCloudUploadsPaused: authorityMode === "desktop_primary",
       lowDiskSpace: sysDecision.lowDiskSpace,
       freeDiskBytes: Number.isFinite(sysDecision.sample.freeDiskBytes)
         ? sysDecision.sample.freeDiskBytes
@@ -603,13 +656,48 @@ export function createBrainWorkerController(
       shadowParityEnabled,
       authorityMode,
       liveCloudWriter: "outgoing-mnevie",
-      suppressesLiveCloudWriter: false,
+      suppressesLiveCloudWriter: authorityMode === "desktop_primary",
       localActionRuns,
-      localShadowMutations: shadowPipeline?.shadowOrganizer.getCapturedMutations().length ?? 0,
+      localShadowMutations: shadowPipeline?.shadowOrganizer?.getCapturedMutations().length ?? 0,
       localMemoryExtractions,
       telemetryEmittedCount,
       lastShadowRunAtIso,
     };
+  }
+
+  async function applyAuthorityModeTransition(
+    nextMode: BrainAuthorityMode,
+    options: { shadowMode?: boolean; strictRejectReversal?: boolean } = {},
+  ): Promise<boolean> {
+    const check = validateBrainAuthorityTransition(authorityMode, nextMode);
+    if (!check.allowed) {
+      if (options.strictRejectReversal) {
+        throw Object.assign(new Error(check.reason), {
+          code: check.code,
+        });
+      }
+      return false;
+    }
+
+    const nextShadow =
+      nextMode === "desktop_primary"
+        ? false
+        : (options.shadowMode ?? shadowMode);
+    const changed = authorityMode !== nextMode || shadowMode !== nextShadow;
+    authorityMode = nextMode;
+    shadowMode = nextShadow;
+
+    if (vaultDir && authorityMode === "desktop_primary") {
+      savePersistedAuthorityMode(vaultDir, authorityMode);
+    }
+
+    connectionManager.applyAuthorityMode(authorityMode);
+
+    if (changed) {
+      rebindShadowPipeline();
+      await syncRuntimeModes();
+    }
+    return changed;
   }
 
   function publishStatusChanged(): void {
@@ -707,11 +795,21 @@ export function createBrainWorkerController(
         brokerBaseUrl: cfg.brokerBaseUrl,
         authToken: cfg.authToken,
         upgradeUrl: cfg.upgradeUrl,
+        initialAuthorityMode: authorityMode,
       },
       {
         leaseStateMachine,
         fetchImpl: deps.fetchImpl,
         streamConnector: deps.streamConnector,
+        onAuthorityModeChanged: (nextMode) => {
+          void applyAuthorityModeTransition(nextMode)
+            .then((changed) => {
+              if (changed) {
+                publishStatusChanged();
+              }
+            })
+            .catch(() => {});
+        },
         onPendingInboxWakeup: () => {
           if (runtimeDashboardBaseUrl && runtimeAuthToken) {
             void organizerProfileSync?.drainPendingInbox().catch(() => {});
@@ -961,6 +1059,7 @@ export function createBrainWorkerController(
         "vault.sqlite-wal",
         "vault.sqlite-shm",
         "snapshots",
+        BRAIN_AUTHORITY_STATE_FILENAME,
         ...(clearArchives ? ["archived-vaults"] : []),
       ];
       for (const rel of targets) {
@@ -1229,13 +1328,16 @@ export function createBrainWorkerController(
 
     // Enforce fail-closed ShadowOrganizerPort whenever authorityMode === "cloud_legacy"
     // or shadowMode === true so local shadow execution never emits live cloud Organizer mutations.
-    const effectiveShadowMode = authorityMode === "cloud_legacy" ? shadowMode : shadowMode;
-    const shadowOrganizer = new ShadowOrganizerPort({
-      readOnlyOrganizer: deps.readOnlyOrganizer,
-      shadowMode: effectiveShadowMode,
-      brainAuthorityMode: authorityMode,
-      now: nowFn,
-    });
+    const effectiveShadowMode = authorityMode === "desktop_primary" ? false : shadowMode;
+    const useShadowOrganizer = authorityMode === "cloud_legacy" || effectiveShadowMode;
+    const shadowOrganizer = useShadowOrganizer
+      ? new ShadowOrganizerPort({
+          readOnlyOrganizer: deps.readOnlyOrganizer,
+          shadowMode: effectiveShadowMode,
+          brainAuthorityMode: authorityMode,
+          now: nowFn,
+        })
+      : null;
 
     const activeInference: InferencePort = deps.inference ?? httpInferenceAdapter;
     const activeEmbedding: EmbeddingPort = deps.embedding ?? httpInferenceAdapter;
@@ -1251,7 +1353,7 @@ export function createBrainWorkerController(
 
     const actionProcessor = new OpenBufferActionProcessor({
       storage,
-      organizer: shadowOrganizer,
+      organizer: shadowOrganizer ?? deps.organizer ?? bundle.organizer,
       inference: activeInference,
       leaseProvider: createShadowLeaseProvider(),
       brainDeviceId: deviceId,
@@ -2102,11 +2204,21 @@ export function createBrainWorkerController(
         useSqliteVault = Boolean(msg.config.useSqliteVault && vaultDir);
         runtimeDashboardBaseUrl = msg.config.dashboardBaseUrl?.trim() || undefined;
         runtimeAuthToken = msg.config.authToken ?? undefined;
-        authorityMode = msg.config.authorityMode ?? deps.authorityMode ?? "cloud_legacy";
+        const persistedMode = loadPersistedAuthorityMode(vaultDir);
+        const requestedMode = msg.config.authorityMode ?? deps.authorityMode ?? "cloud_legacy";
+        authorityMode =
+          persistedMode === "desktop_primary" || requestedMode === "desktop_primary"
+            ? "desktop_primary"
+            : "cloud_legacy";
         shadowMode =
-          msg.config.shadowMode ?? deps.shadowMode ?? (authorityMode === "cloud_legacy");
+          authorityMode === "desktop_primary"
+            ? false
+            : (msg.config.shadowMode ?? deps.shadowMode ?? true);
         shadowParityEnabled = msg.config.shadowParityEnabled ?? deps.shadowParityEnabled ?? true;
         resolvedSecretStore = deps.secretStore ?? null;
+        if (vaultDir && authorityMode === "desktop_primary") {
+          savePersistedAuthorityMode(vaultDir, "desktop_primary");
+        }
 
         if (vaultDir) {
           fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
@@ -2584,6 +2696,15 @@ export function createBrainWorkerController(
         vaultId = result.descriptor.vaultId;
         await ensureSqliteVaultSeededIfNeeded();
         await openActiveSqliteStorageIfNeeded();
+        seenEvidenceIds.clear();
+        if (activeSqliteStorage) {
+          const restoredEvidenceRows = activeSqliteStorage.db
+            .prepare("SELECT evidence_id FROM evidence")
+            .all() as Array<{ evidence_id: string }>;
+          for (const row of restoredEvidenceRows) {
+            seenEvidenceIds.add(row.evidence_id);
+          }
+        }
         rebindOrganizerProfileSync();
         rebindShadowPipeline();
         post({
@@ -2591,6 +2712,99 @@ export function createBrainWorkerController(
           requestId: msg.requestId,
           data: { result, lifecycle: buildLifecycleState() },
         });
+        return;
+      }
+
+      case "import_legacy_cloud_snapshot": {
+        let proof: RestoreVerificationProof;
+        if (deps.importLegacyCloudSnapshot) {
+          proof = await deps.importLegacyCloudSnapshot({
+            snapshot: msg.snapshot,
+            deviceId,
+            vaultId,
+            ...(msg.verifiedAt ? { verifiedAt: msg.verifiedAt } : {}),
+          });
+        } else {
+          if (!vaultDir) {
+            throw Object.assign(
+              new Error("SQLite Vault directory is unconfigured for legacy Cloud snapshot import."),
+              { code: "sqlite_vault_unconfigured" },
+            );
+          }
+          if (!vaultDek) {
+            await loadOrProvisionVaultSecrets();
+          }
+          if (!vaultDek) {
+            throw Object.assign(new Error("Vault DEK is unavailable for legacy migration import."), {
+              code: "vault_dek_unavailable",
+            });
+          }
+          const wasOpen = Boolean(activeSqliteStorage);
+          closeActiveSqliteStorage();
+          try {
+            const dbPath = getVaultSqlitePath();
+            const imported = await importAndVerifyLegacyCloudSnapshot({
+              dbPath,
+              encryptionKeyHexOrBuffer: vaultDek,
+              vaultId,
+              deviceId,
+              snapshotDir: path.join(vaultDir, "snapshots"),
+              snapshot: msg.snapshot,
+              verifiedAt: msg.verifiedAt,
+              now: nowFn,
+              sqliteLoader: deps.sqliteLoader,
+            });
+            proof = imported.proof;
+            if (imported.inboxKeyPair.privateKeyPem && imported.inboxKeyPair.publicKeyPem) {
+              inboxKeyPair = {
+                privateKeyPem: imported.inboxKeyPair.privateKeyPem,
+                publicKeyPem: imported.inboxKeyPair.publicKeyPem,
+              };
+              const store = await resolveSecretStore();
+              await store.setSecret(VAULT_INBOX_KEYS_SECRET_KEY, JSON.stringify(inboxKeyPair));
+            }
+          } finally {
+            if (wasOpen || useSqliteVault) {
+              await openActiveSqliteStorageIfNeeded();
+              rebindOrganizerProfileSync();
+              rebindShadowPipeline();
+            }
+          }
+        }
+
+        for (const ev of msg.snapshot.vaultBundleSeed.evidence) {
+          seenEvidenceIds.add(ev.evidenceId);
+        }
+        for (const c of msg.snapshot.vaultBundleSeed.captureCursors ?? []) {
+          trackedCursors.set(`${c.sourceAccountId}:${c.channelId}`, c.cursorCheckpoint);
+        }
+
+        const stats = await buildStats();
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: {
+            proof,
+            stats,
+            lifecycle: buildLifecycleState(),
+          },
+        });
+        post({ type: "brain_status_changed", stats });
+        return;
+      }
+
+      case "set_authority_mode": {
+        await applyAuthorityModeTransition(msg.authorityMode, {
+          shadowMode: msg.shadowMode,
+          strictRejectReversal: true,
+        });
+        const stats = await buildStats();
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: stats,
+        });
+        post({ type: "brain_status_changed", stats });
         return;
       }
 
@@ -2642,17 +2856,21 @@ export function createBrainWorkerController(
       return;
     }
     void handleCommand(msg, ev.ports).catch((err) => {
+      const rawCode =
+        err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+          ? (err as { code: string }).code
+          : "brain_worker_command_failed";
       if ("requestId" in msg && typeof msg.requestId === "string") {
         post({
           type: "rpc_error",
           requestId: msg.requestId,
-          errorCode: "brain_worker_command_failed",
+          errorCode: rawCode,
           message: err instanceof Error ? err.message : "Brain worker command failed",
         });
       } else {
         post({
           type: "error",
-          errorCode: "brain_worker_command_failed",
+          errorCode: rawCode,
           message: err instanceof Error ? err.message : "Brain worker command failed",
         });
       }
@@ -2669,7 +2887,7 @@ export function createBrainWorkerController(
       attachmentRetentions.get(attachmentId) ?? null,
     getActiveStoragePort,
     getShadowOrganizerMutations: () =>
-      shadowPipeline?.shadowOrganizer.getCapturedMutations() ?? [],
+      shadowPipeline?.shadowOrganizer?.getCapturedMutations() ?? [],
     getShadowParityStats,
     flushShadowPipeline,
     dispose(): void {

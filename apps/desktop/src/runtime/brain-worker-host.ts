@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import type {
+  BrainAuthorityMode,
+  LegacyCloudMigrationSnapshotInput,
+  RestoreVerificationProof,
+} from "@mnevie/brain-ports";
 import type { VaultCaptureLeaseStatus } from "@mnevie/brain-ports/ipc";
 import type { SecretStore } from "@mnevie/connector-kit/platform";
 import type {
@@ -581,6 +586,46 @@ export class BrainWorkerHost {
       requestId,
       input,
     }));
+  }
+
+  async importLegacyCloudSnapshot(
+    snapshot: LegacyCloudMigrationSnapshotInput,
+    options: { verifiedAt?: string } = {},
+  ): Promise<{
+    proof: RestoreVerificationProof;
+    stats: BrainVaultStatsSnapshot;
+    lifecycle: VaultLifecycleUiState;
+  }> {
+    const out = await this.callRpc<{
+      proof: RestoreVerificationProof;
+      stats: BrainVaultStatsSnapshot;
+      lifecycle: VaultLifecycleUiState;
+    }>(
+      (requestId) => ({
+        type: "import_legacy_cloud_snapshot",
+        requestId,
+        snapshot,
+        ...(options.verifiedAt ? { verifiedAt: options.verifiedAt } : {}),
+      }),
+      undefined,
+      this.initTimeoutMs,
+    );
+    this.latestStats = out.stats;
+    return out;
+  }
+
+  async setAuthorityMode(
+    authorityMode: BrainAuthorityMode,
+    options: { shadowMode?: boolean } = {},
+  ): Promise<BrainVaultStatsSnapshot> {
+    const stats = await this.callRpc<BrainVaultStatsSnapshot>((requestId) => ({
+      type: "set_authority_mode",
+      requestId,
+      authorityMode,
+      ...(options.shadowMode !== undefined ? { shadowMode: options.shadowMode } : {}),
+    }));
+    this.latestStats = stats;
+    return stats;
   }
 
   forwardTunnelCaptureRequest(message: VaultCapturePortRequestMessage): void {

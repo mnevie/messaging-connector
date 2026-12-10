@@ -12,6 +12,7 @@ import {
   DESKTOP_APP_CAPABILITIES,
   type AiPermissionsUiState,
   type AppUiState,
+  type BrainMigrationUiState,
   type BrainPauseMode,
   type BrainRuntimeUiStatus,
   type ConnectorSlotState,
@@ -75,6 +76,12 @@ let vaultSignOutDisposition: "lock_and_keep" | "wipe_local_copy" = "lock_and_kee
 let vaultSignOutConfirmWipe = false;
 let vaultDeletePhraseDraft = "";
 let vaultDeleteConfirmChecked = false;
+let brainMigrationState: BrainMigrationUiState | null = null;
+let brainMigrationLoading = false;
+let brainMigrationFeedback: { tone: "ok" | "error"; message: string } | null = null;
+let legacyPurgeModalOpen = false;
+let legacyPurgePhraseDraft = "";
+let legacyPurgeConfirmChecked = false;
 let emailForwardingState: EmailForwardingUiState | null = null;
 let emailForwardingLoading = false;
 let emailForwardingFeedback: { tone: "ok" | "error"; message: string } | null = null;
@@ -262,6 +269,10 @@ function navigateTo(view: DesktopNavView): void {
     void openSettingsView();
     return;
   }
+  if (view.kind === "vault") {
+    void openVaultView();
+    return;
+  }
   activeView = view;
   pendingConfirm = null;
   uiTransientError = null;
@@ -329,6 +340,34 @@ async function openSettingsView(): Promise<void> {
     };
   } finally {
     aiPermissionsLoading = false;
+    if (currentState) {
+      render(currentState);
+    }
+  }
+}
+
+async function openVaultView(): Promise<void> {
+  activeView = { kind: "vault" };
+  pendingConfirm = null;
+  uiTransientError = null;
+  brainMigrationFeedback = null;
+  brainMigrationLoading = true;
+  if (currentState) {
+    render(currentState);
+  }
+  try {
+    const migApi = bridge.brainMigration;
+    if (migApi) {
+      const res = await migApi.getState();
+      brainMigrationState = res.data;
+    }
+  } catch (err) {
+    brainMigrationFeedback = {
+      tone: "error",
+      message: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    brainMigrationLoading = false;
     if (currentState) {
       render(currentState);
     }
@@ -3580,6 +3619,371 @@ function renderVaultView(state: AppUiState): DocumentFragment {
   }
   summaryCard.appendChild(grid);
   frag.appendChild(summaryCard);
+
+  // 1B. One-Way Legacy -> Desktop Migration & R3 Desktop Availability
+  const migCard = document.createElement("div");
+  migCard.className = "card";
+  const migHeader = document.createElement("div");
+  migHeader.className = "card-header";
+  const migTitle = document.createElement("h2");
+  migTitle.textContent = "One-Way Legacy Cloud -> Desktop Migration & Availability (R3)";
+  const migRefreshBtn = document.createElement("button");
+  migRefreshBtn.type = "button";
+  migRefreshBtn.className = "btn";
+  migRefreshBtn.textContent = brainMigrationLoading ? "Refreshing…" : "Refresh Migration & R3";
+  migRefreshBtn.disabled = brainMigrationLoading;
+  migRefreshBtn.dataset["focusKey"] = "vault:migration-refresh";
+  migRefreshBtn.addEventListener("click", () => {
+    const migApi = bridge.brainMigration;
+    if (!migApi) return;
+    brainMigrationLoading = true;
+    if (currentState) render(currentState);
+    void migApi
+      .getState()
+      .then((res) => {
+        brainMigrationState = res.data;
+        brainMigrationFeedback = res.ok
+          ? null
+          : { tone: "error", message: res.errorMessage ?? "Failed to refresh migration status." };
+      })
+      .catch(reportAsyncUiError)
+      .finally(() => {
+        brainMigrationLoading = false;
+        if (currentState) render(currentState);
+      });
+  });
+  migHeader.append(migTitle, migRefreshBtn);
+  migCard.appendChild(migHeader);
+
+  const migSub = document.createElement("div");
+  migSub.className = "sub";
+  migSub.style.marginBottom = "10px";
+  migSub.textContent =
+    "One-way migration pauses legacy Cloud extraction, exports and verifies your Vault in encrypted SQLite, and switches Brain authority permanently to Desktop Primary.";
+  migCard.appendChild(migSub);
+
+  if (brainMigrationFeedback) {
+    const mfb = document.createElement("div");
+    mfb.className = `banner ${brainMigrationFeedback.tone === "ok" ? "ok" : "error"}`;
+    mfb.textContent = brainMigrationFeedback.message;
+    migCard.appendChild(mfb);
+  }
+
+  const migStatus = brainMigrationState?.migration;
+  const effectiveAuthority =
+    state.brainStatus?.authorityMode ??
+    state.brainStatus?.shadowParity?.authorityMode ??
+    migStatus?.brainAuthorityMode ??
+    "cloud_legacy";
+  const migStatusText = migStatus?.status ?? (effectiveAuthority === "desktop_primary" ? "activated" : "not_started");
+  const legacyDataStateText = migStatus?.legacyDataState ?? "retained";
+
+  const migMetricsGrid = document.createElement("div");
+  migMetricsGrid.className = "grid";
+  const migMetrics: Array<{ label: string; value: string }> = [
+    { label: "Brain Authority", value: effectiveAuthority },
+    { label: "Migration Status", value: migStatusText },
+    { label: "Legacy Cloud Data", value: legacyDataStateText },
+    {
+      label: "Cloud Uploads",
+      value:
+        effectiveAuthority === "desktop_primary" || state.brainStatus?.legacyCloudUploadsPaused
+          ? "Paused (Desktop Primary)"
+          : "Active (Cloud Legacy)",
+    },
+  ];
+  for (const m of migMetrics) {
+    const box = document.createElement("div");
+    box.className = "metric";
+    const lbl = document.createElement("div");
+    lbl.className = "label";
+    lbl.textContent = m.label;
+    const val = document.createElement("div");
+    val.className = "val";
+    val.textContent = m.value;
+    box.append(lbl, val);
+    migMetricsGrid.appendChild(box);
+  }
+  migCard.appendChild(migMetricsGrid);
+
+  const migApi = bridge.brainMigration;
+  const isActivated =
+    effectiveAuthority === "desktop_primary" || migStatus?.status === "activated";
+  const canAbortPreActivation =
+    !isActivated &&
+    (migStatus?.status === "paused" ||
+      migStatus?.status === "exported" ||
+      migStatus?.status === "restoring" ||
+      migStatus?.status === "failed");
+
+  if (!isActivated) {
+    const warnMig = document.createElement("div");
+    warnMig.className = "banner warn";
+    warnMig.textContent =
+      "This transition is one-way: once activated, Desktop Primary cannot be reverted to Cloud Legacy. Pre-activation failures keep Cloud Legacy active and can be retried or aborted safely. Legacy Cloud data stays retained unless you explicitly delete it afterward.";
+    migCard.appendChild(warnMig);
+
+    const migBtnRow = document.createElement("div");
+    migBtnRow.className = "row";
+
+    const startMigBtn = document.createElement("button");
+    startMigBtn.type = "button";
+    startMigBtn.className = "btn primary";
+    startMigBtn.textContent = brainMigrationState?.inProgress
+      ? `Migrating (${brainMigrationState.currentStep})…`
+      : canAbortPreActivation
+        ? "Resume / Retry Migration to Desktop Primary"
+        : "Migrate Legacy Cloud Brain to This Mac";
+    startMigBtn.disabled = Boolean(brainMigrationLoading || brainMigrationState?.inProgress);
+    startMigBtn.dataset["focusKey"] = "vault:migration-start";
+    startMigBtn.addEventListener("click", () => {
+      if (!migApi) return;
+      brainMigrationLoading = true;
+      brainMigrationFeedback = null;
+      if (currentState) render(currentState);
+      void migApi
+        .startMigration(canAbortPreActivation ? { resumeIfPaused: true } : undefined)
+        .then((res) => {
+          brainMigrationState = res.data;
+          brainMigrationFeedback = res.ok
+            ? {
+                tone: "ok",
+                message:
+                  "Desktop Primary migration activated! Legacy Cloud personal data remains retained until you explicitly approve deletion.",
+              }
+            : {
+                tone: "error",
+                message:
+                  res.errorMessage ??
+                  "Migration did not complete; Cloud Legacy remains authoritative. You may retry or abort.",
+              };
+        })
+        .catch(reportAsyncUiError)
+        .finally(() => {
+          brainMigrationLoading = false;
+          if (currentState) render(currentState);
+        });
+    });
+    migBtnRow.appendChild(startMigBtn);
+
+    if (canAbortPreActivation) {
+      const abortMigBtn = document.createElement("button");
+      abortMigBtn.type = "button";
+      abortMigBtn.className = "btn";
+      abortMigBtn.textContent = "Abort Migration & Unpause Cloud Writer";
+      abortMigBtn.disabled = Boolean(brainMigrationLoading || brainMigrationState?.inProgress);
+      abortMigBtn.dataset["focusKey"] = "vault:migration-abort";
+      abortMigBtn.addEventListener("click", () => {
+        if (!migApi) return;
+        brainMigrationLoading = true;
+        brainMigrationFeedback = null;
+        if (currentState) render(currentState);
+        void migApi
+          .abortMigration({ reason: "user_aborted_pre_activation" })
+          .then((res) => {
+            brainMigrationState = res.data;
+            brainMigrationFeedback = res.ok
+              ? {
+                  tone: "ok",
+                  message: "Pre-activation migration aborted and Cloud Legacy writer unpaused.",
+                }
+              : {
+                  tone: "error",
+                  message: res.errorMessage ?? "Failed to abort migration.",
+                };
+          })
+          .catch(reportAsyncUiError)
+          .finally(() => {
+            brainMigrationLoading = false;
+            if (currentState) render(currentState);
+          });
+      });
+      migBtnRow.appendChild(abortMigBtn);
+    }
+
+    migCard.appendChild(migBtnRow);
+  } else {
+    const activeBanner = document.createElement("div");
+    activeBanner.className = "banner ok";
+    activeBanner.textContent =
+      legacyDataStateText === "purged"
+        ? `Desktop Primary is permanently active. Retained legacy Cloud personal Brain data was purged at ${migStatus?.legacyPurgedAt ?? "completed"}.`
+        : "Desktop Primary is permanently active. Legacy Cloud personal Brain data is retained intact until you separately approve deletion below.";
+    migCard.appendChild(activeBanner);
+  }
+
+  // R3 Availability Summary
+  const avail = brainMigrationState?.availability;
+  const r3Heading = document.createElement("div");
+  r3Heading.className = "section-heading";
+  r3Heading.textContent = "Desktop Availability Telemetry (R3)";
+  migCard.appendChild(r3Heading);
+
+  const r3Grid = document.createElement("div");
+  r3Grid.className = "grid";
+  const activePctText =
+    avail && avail.activeHourOnlinePercent !== null
+      ? `${avail.activeHourOnlinePercent.toFixed(1)}%`
+      : "No samples yet";
+  const windowLabel = avail
+    ? `${String(avail.activeHoursWindow.startHourLocal).padStart(2, "0")}:00-${String(avail.activeHoursWindow.endHourLocal).padStart(2, "0")}:00 (${avail.timeZone})`
+    : "08:00-22:00";
+  const r3Metrics: Array<{ label: string; value: string }> = [
+    { label: `Active-Hour Online % (${windowLabel})`, value: activePctText },
+    {
+      label: "Active-Hour Samples",
+      value: avail ? `${avail.activeHourOnlineSamples} / ${avail.activeHourSamples}` : "—",
+    },
+    {
+      label: "Desktop Online Now",
+      value: avail ? (avail.desktopOnlineNow ? "Online" : "Offline") : "—",
+    },
+    {
+      label: "Missed Remote Memory MCP Requests",
+      value: avail
+        ? `${avail.missedRemoteMemoryRequests} (offline: ${avail.missedByReason.desktop_offline}, pending: ${avail.missedByReason.remote_gateway_pending}, timeout: ${avail.missedByReason.desktop_timeout})`
+        : "—",
+    },
+  ];
+  for (const m of r3Metrics) {
+    const box = document.createElement("div");
+    box.className = "metric";
+    const lbl = document.createElement("div");
+    lbl.className = "label";
+    lbl.textContent = m.label;
+    const val = document.createElement("div");
+    val.className = "val";
+    val.textContent = m.value;
+    box.append(lbl, val);
+    r3Grid.appendChild(box);
+  }
+  migCard.appendChild(r3Grid);
+
+  // Separate Explicit-Approval "Delete Retained Legacy Cloud Data" Action & Confirmation Modal
+  if (isActivated && legacyDataStateText !== "purged") {
+    const purgeHeading = document.createElement("div");
+    purgeHeading.className = "section-heading";
+    purgeHeading.textContent = "Retained Legacy Cloud Personal Brain Data";
+    migCard.appendChild(purgeHeading);
+
+    if (!legacyPurgeModalOpen) {
+      const openPurgeBtn = document.createElement("button");
+      openPurgeBtn.type = "button";
+      openPurgeBtn.className = "btn danger";
+      openPurgeBtn.textContent = "Delete Retained Legacy Cloud Data…";
+      openPurgeBtn.dataset["focusKey"] = "vault:legacy-purge-open";
+      openPurgeBtn.addEventListener("click", () => {
+        legacyPurgeModalOpen = true;
+        legacyPurgePhraseDraft = "";
+        legacyPurgeConfirmChecked = false;
+        if (currentState) render(currentState);
+      });
+      migCard.appendChild(openPurgeBtn);
+    } else {
+      const modalBox = document.createElement("div");
+      modalBox.className = "banner error";
+      const modalTitle = document.createElement("div");
+      modalTitle.className = "banner-title";
+      modalTitle.textContent = "Confirm Deletion of Retained Legacy Cloud Personal Brain Data";
+      const modalBody = document.createElement("div");
+      modalBody.className = "banner-body";
+      modalBody.textContent =
+        'This permanently deletes legacy Cloud personal Brain data (evidence, episodes, facts, preferences, routines, relationships, summaries, FalkorDB graph, search index). Cloud Organizer data (tasks, calendar candidates, commitments, lists, reminders, Spaces, People registry, Pending Inbox) is 100% preserved. Type "DELETE LEGACY CLOUD DATA" to confirm.';
+      modalBox.append(modalTitle, modalBody);
+
+      const modalForm = document.createElement("div");
+      modalForm.className = "ui-form";
+
+      const purgePhraseInput = document.createElement("input");
+      purgePhraseInput.type = "text";
+      purgePhraseInput.placeholder = 'Type "DELETE LEGACY CLOUD DATA"';
+      purgePhraseInput.value = legacyPurgePhraseDraft;
+      purgePhraseInput.dataset["focusKey"] = "vault:legacy-purge-phrase";
+      purgePhraseInput.addEventListener("input", () => {
+        legacyPurgePhraseDraft = purgePhraseInput.value;
+      });
+
+      const purgeChkWrap = document.createElement("div");
+      purgeChkWrap.className = "ui-form-field inline";
+      const purgeChk = document.createElement("input");
+      purgeChk.type = "checkbox";
+      purgeChk.id = "vault-legacy-purge-confirm";
+      purgeChk.checked = legacyPurgeConfirmChecked;
+      purgeChk.dataset["focusKey"] = "vault:legacy-purge-confirm";
+      purgeChk.addEventListener("change", () => {
+        legacyPurgeConfirmChecked = purgeChk.checked;
+      });
+      const purgeChkLbl = document.createElement("label");
+      purgeChkLbl.htmlFor = "vault-legacy-purge-confirm";
+      purgeChkLbl.className = "ui-form-label";
+      purgeChkLbl.textContent =
+        "I confirm my Desktop Vault is verified and want to permanently delete retained legacy Cloud personal Brain data.";
+      purgeChkWrap.append(purgeChk, purgeChkLbl);
+
+      const modalBtnRow = document.createElement("div");
+      modalBtnRow.className = "row";
+
+      const confirmPurgeBtn = document.createElement("button");
+      confirmPurgeBtn.type = "button";
+      confirmPurgeBtn.className = "btn danger";
+      confirmPurgeBtn.textContent = "Permanently Delete Legacy Cloud Data";
+      confirmPurgeBtn.disabled = Boolean(brainMigrationLoading || brainMigrationState?.inProgress);
+      confirmPurgeBtn.dataset["focusKey"] = "vault:legacy-purge-submit";
+      confirmPurgeBtn.addEventListener("click", () => {
+        if (!migApi) return;
+        brainMigrationLoading = true;
+        brainMigrationFeedback = null;
+        if (currentState) render(currentState);
+        void migApi
+          .purgeLegacyCloudData({
+            confirmDeleteLegacyCloudData: legacyPurgeConfirmChecked,
+            confirmationPhrase: legacyPurgePhraseDraft,
+          })
+          .then((res) => {
+            brainMigrationState = res.data;
+            if (res.ok) {
+              legacyPurgeModalOpen = false;
+              legacyPurgePhraseDraft = "";
+              legacyPurgeConfirmChecked = false;
+              brainMigrationFeedback = {
+                tone: "ok",
+                message:
+                  "Retained legacy Cloud personal Brain data deleted (Cloud Organizer & Identity preserved).",
+              };
+            } else {
+              brainMigrationFeedback = {
+                tone: "error",
+                message: res.errorMessage ?? "Failed to delete retained legacy Cloud data.",
+              };
+            }
+          })
+          .catch(reportAsyncUiError)
+          .finally(() => {
+            brainMigrationLoading = false;
+            if (currentState) render(currentState);
+          });
+      });
+
+      const cancelPurgeBtn = document.createElement("button");
+      cancelPurgeBtn.type = "button";
+      cancelPurgeBtn.className = "btn";
+      cancelPurgeBtn.textContent = "Cancel";
+      cancelPurgeBtn.dataset["focusKey"] = "vault:legacy-purge-cancel";
+      cancelPurgeBtn.addEventListener("click", () => {
+        legacyPurgeModalOpen = false;
+        legacyPurgePhraseDraft = "";
+        legacyPurgeConfirmChecked = false;
+        if (currentState) render(currentState);
+      });
+
+      modalBtnRow.append(confirmPurgeBtn, cancelPurgeBtn);
+      modalForm.append(purgePhraseInput, purgeChkWrap, modalBtnRow);
+      modalBox.appendChild(modalForm);
+      migCard.appendChild(modalBox);
+    }
+  }
+
+  frag.appendChild(migCard);
 
   // 2. 1:1 Vault Binding Collision Resolution Card
   if (vl.pendingCollision) {
