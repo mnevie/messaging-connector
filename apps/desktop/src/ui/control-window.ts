@@ -9,9 +9,16 @@ import {
   type BrainPauseMode,
   type DesktopAppCapability,
   type DesktopNavView,
+  type MemoryExplorerBrowseFilters,
   type MemoryExplorerBrowseInput,
   type MemoryExplorerEditPatch,
+  type MemoryExplorerEditableTargetKind,
+  type MemoryExplorerKnowledgeKind,
+  type MemoryExplorerKnowledgeStatus,
+  type MemoryExplorerLinkMemoryKind,
+  type MemoryExplorerLinkRole,
   type MemoryExplorerMutateInput,
+  type MemoryExplorerOrganizerItemType,
   type MemoryExplorerProvenanceInput,
   type MemoryExplorerScope,
   type MemoryExplorerSearchInput,
@@ -568,7 +575,57 @@ export function registerControlWindowIpcHandlers(
     "facts",
     "preferences",
     "routines",
+    "decisions",
+    "goals",
+    "links",
     "evidence",
+  ]);
+
+  const KNOWLEDGE_KINDS = new Set<string>([
+    "goal",
+    "constraint",
+    "alternative",
+    "decision",
+    "rationale",
+    "outcome",
+    "commitment",
+    "open_question",
+  ]);
+
+  const KNOWLEDGE_STATUSES = new Set<string>([
+    "active",
+    "superseded",
+    "resolved",
+    "completed",
+    "abandoned",
+    "retracted",
+    "all",
+  ]);
+
+  const EDITABLE_TARGET_KINDS = new Set<string>([
+    "fact",
+    "preference",
+    "routine",
+    "episode",
+    "knowledge_entry",
+    ...KNOWLEDGE_KINDS,
+  ]);
+
+  const ORGANIZER_ITEM_TYPES = new Set<string>([
+    "task",
+    "subtask",
+    "event",
+    "list",
+    "list_item",
+    "reminder",
+  ]);
+
+  const ORGANIZER_LINK_ROLES = new Set<string>([
+    "research",
+    "origin",
+    "decision_context",
+    "constraint",
+    "outcome",
   ]);
 
   const assertMemoryExplorerScope = (value: unknown): MemoryExplorerScope => {
@@ -586,15 +643,138 @@ export function registerControlWindowIpcHandlers(
     return Math.min(500, Math.floor(value));
   };
 
+  const assertOptionalFilters = (raw: unknown): MemoryExplorerBrowseFilters | undefined => {
+    if (raw === undefined) return undefined;
+    const valid = assertPlainRecord(raw, "filters");
+    const out: MemoryExplorerBrowseFilters = {};
+    if (valid["kind"] !== undefined) {
+      if (
+        typeof valid["kind"] !== "string" ||
+        (valid["kind"] !== "all" &&
+          valid["kind"] !== "summary" &&
+          !EDITABLE_TARGET_KINDS.has(valid["kind"]))
+      ) {
+        throw new TypeError(`Invalid IPC argument "filters.kind".`);
+      }
+      if (valid["kind"] !== "knowledge_entry") {
+        out.kind = valid["kind"] as MemoryExplorerBrowseFilters["kind"];
+      }
+    }
+    if (valid["confirmationStatus"] !== undefined) {
+      if (
+        valid["confirmationStatus"] !== "all" &&
+        valid["confirmationStatus"] !== "confirmed" &&
+        valid["confirmationStatus"] !== "unconfirmed"
+      ) {
+        throw new TypeError(`Invalid IPC argument "filters.confirmationStatus".`);
+      }
+      out.confirmationStatus = valid["confirmationStatus"];
+    }
+    if (valid["effectiveFrom"] !== undefined) {
+      if (typeof valid["effectiveFrom"] !== "string") {
+        throw new TypeError(`Invalid IPC argument "filters.effectiveFrom".`);
+      }
+      out.effectiveFrom = valid["effectiveFrom"];
+    }
+    if (valid["effectiveUntil"] !== undefined) {
+      if (typeof valid["effectiveUntil"] !== "string") {
+        throw new TypeError(`Invalid IPC argument "filters.effectiveUntil".`);
+      }
+      out.effectiveUntil = valid["effectiveUntil"];
+    }
+    if (valid["includeSuperseded"] !== undefined) {
+      if (typeof valid["includeSuperseded"] !== "boolean") {
+        throw new TypeError(`Invalid IPC argument "filters.includeSuperseded".`);
+      }
+      out.includeSuperseded = valid["includeSuperseded"];
+    }
+    if (valid["organizerItemId"] !== undefined) {
+      if (typeof valid["organizerItemId"] !== "string") {
+        throw new TypeError(`Invalid IPC argument "filters.organizerItemId".`);
+      }
+      out.organizerItemId = valid["organizerItemId"];
+    }
+    if (valid["organizerItemType"] !== undefined) {
+      if (
+        typeof valid["organizerItemType"] !== "string" ||
+        !ORGANIZER_ITEM_TYPES.has(valid["organizerItemType"])
+      ) {
+        throw new TypeError(`Invalid IPC argument "filters.organizerItemType".`);
+      }
+      out.organizerItemType = valid["organizerItemType"] as MemoryExplorerOrganizerItemType;
+    }
+    if (valid["status"] !== undefined) {
+      if (typeof valid["status"] !== "string" || !KNOWLEDGE_STATUSES.has(valid["status"])) {
+        throw new TypeError(`Invalid IPC argument "filters.status".`);
+      }
+      out.status = valid["status"] as MemoryExplorerBrowseFilters["status"];
+    }
+    return out;
+  };
+
+  const parseEditPatch = (rawPatchRaw: unknown): MemoryExplorerEditPatch => {
+    const rawPatch = assertPlainRecord(rawPatchRaw, "patch");
+    return {
+      ...(typeof rawPatch["title"] === "string" ? { title: rawPatch["title"] } : {}),
+      ...(typeof rawPatch["content"] === "string" ? { content: rawPatch["content"] } : {}),
+      ...(typeof rawPatch["summary"] === "string" ? { summary: rawPatch["summary"] } : {}),
+      ...(Array.isArray(rawPatch["themes"]) &&
+      rawPatch["themes"].every((item) => typeof item === "string")
+        ? { themes: rawPatch["themes"] as string[] }
+        : {}),
+      ...(typeof rawPatch["occurredAt"] === "string" ? { occurredAt: rawPatch["occurredAt"] } : {}),
+      ...(typeof rawPatch["subjectId"] === "string" ? { subjectId: rawPatch["subjectId"] } : {}),
+      ...(typeof rawPatch["predicate"] === "string" ? { predicate: rawPatch["predicate"] } : {}),
+      ...(typeof rawPatch["objectValue"] === "string"
+        ? { objectValue: rawPatch["objectValue"] }
+        : {}),
+      ...(typeof rawPatch["category"] === "string" ? { category: rawPatch["category"] } : {}),
+      ...(typeof rawPatch["key"] === "string" ? { key: rawPatch["key"] } : {}),
+      ...(typeof rawPatch["value"] === "string" ? { value: rawPatch["value"] } : {}),
+      ...(typeof rawPatch["explicit"] === "boolean" ? { explicit: rawPatch["explicit"] } : {}),
+      ...(typeof rawPatch["cadence"] === "string" ? { cadence: rawPatch["cadence"] } : {}),
+      ...(typeof rawPatch["active"] === "boolean" ? { active: rawPatch["active"] } : {}),
+      ...(typeof rawPatch["confidence"] === "number" ? { confidence: rawPatch["confidence"] } : {}),
+      ...(typeof rawPatch["status"] === "string" &&
+      KNOWLEDGE_STATUSES.has(rawPatch["status"]) &&
+      rawPatch["status"] !== "all"
+        ? { status: rawPatch["status"] as MemoryExplorerKnowledgeStatus }
+        : {}),
+      ...(typeof rawPatch["effectiveFrom"] === "string" || rawPatch["effectiveFrom"] === null
+        ? { effectiveFrom: rawPatch["effectiveFrom"] as string | null }
+        : {}),
+      ...(typeof rawPatch["effectiveUntil"] === "string" || rawPatch["effectiveUntil"] === null
+        ? { effectiveUntil: rawPatch["effectiveUntil"] as string | null }
+        : {}),
+      ...(typeof rawPatch["authoredBy"] === "string" || rawPatch["authoredBy"] === null
+        ? { authoredBy: rawPatch["authoredBy"] as string | null }
+        : {}),
+      ...(typeof rawPatch["confirmedByUser"] === "boolean"
+        ? { confirmedByUser: rawPatch["confirmedByUser"] }
+        : {}),
+      ...(typeof rawPatch["supersededById"] === "string" || rawPatch["supersededById"] === null
+        ? { supersededById: rawPatch["supersededById"] as string | null }
+        : {}),
+      ...(typeof rawPatch["supersedesId"] === "string" || rawPatch["supersedesId"] === null
+        ? { supersedesId: rawPatch["supersedesId"] as string | null }
+        : {}),
+      ...(typeof rawPatch["decisionId"] === "string" || rawPatch["decisionId"] === null
+        ? { decisionId: rawPatch["decisionId"] as string | null }
+        : {}),
+    };
+  };
+
   handle("mc:memory-explorer:get-authority", () => service.memoryExplorer.getAuthority());
 
   handle("mc:memory-explorer:browse", (rawInput) => {
     const valid = assertPlainRecord(rawInput, "input");
     const scope = assertMemoryExplorerScope(valid["scope"]);
     const limit = assertOptionalLimit(valid["limit"]);
+    const filters = assertOptionalFilters(valid["filters"]);
     const input: MemoryExplorerBrowseInput = {
       scope,
       ...(limit !== undefined ? { limit } : {}),
+      ...(filters !== undefined ? { filters } : {}),
     };
     return service.memoryExplorer.browse(input);
   });
@@ -613,10 +793,12 @@ export function registerControlWindowIpcHandlers(
       scope = scopeRaw as MemoryExplorerSearchInput["scope"];
     }
     const limit = assertOptionalLimit(valid["limit"]);
+    const filters = assertOptionalFilters(valid["filters"]);
     return service.memoryExplorer.search({
       query: valid["query"],
       ...(scope !== undefined ? { scope } : {}),
       ...(limit !== undefined ? { limit } : {}),
+      ...(filters !== undefined ? { filters } : {}),
     });
   });
 
@@ -630,7 +812,9 @@ export function registerControlWindowIpcHandlers(
       targetKind !== "routine" &&
       targetKind !== "relationship" &&
       targetKind !== "evidence" &&
-      targetKind !== "search_hit"
+      targetKind !== "search_hit" &&
+      targetKind !== "knowledge_entry" &&
+      !KNOWLEDGE_KINDS.has(targetKind)
     ) {
       throw new TypeError(`Invalid IPC argument "targetKind".`);
     }
@@ -644,7 +828,7 @@ export function registerControlWindowIpcHandlers(
       evidenceIds = evIdsRaw as string[];
     }
     const input: MemoryExplorerProvenanceInput = {
-      targetKind,
+      targetKind: targetKind as MemoryExplorerProvenanceInput["targetKind"],
       targetId,
       ...(evidenceIds !== undefined ? { evidenceIds } : {}),
     };
@@ -654,37 +838,21 @@ export function registerControlWindowIpcHandlers(
   handle("mc:memory-explorer:mutate", (rawInput) => {
     const valid = assertPlainRecord(rawInput, "input");
     const action = assertNonEmptyString(valid["action"], "action");
-    const targetId = assertNonEmptyString(valid["targetId"], "targetId");
+    const optionalTargetId =
+      typeof valid["targetId"] === "string" && valid["targetId"].trim().length > 0
+        ? valid["targetId"].trim()
+        : undefined;
 
     if (action === "edit") {
+      const targetId = assertNonEmptyString(valid["targetId"], "targetId");
       const targetKind = assertNonEmptyString(valid["targetKind"], "targetKind");
-      if (
-        targetKind !== "fact" &&
-        targetKind !== "preference" &&
-        targetKind !== "routine" &&
-        targetKind !== "episode"
-      ) {
+      if (!EDITABLE_TARGET_KINDS.has(targetKind)) {
         throw new TypeError(`Invalid IPC argument "targetKind" for edit.`);
       }
-      const rawPatch = assertPlainRecord(valid["patch"], "patch");
-      const patch: MemoryExplorerEditPatch = {
-        ...(typeof rawPatch["title"] === "string" ? { title: rawPatch["title"] } : {}),
-        ...(typeof rawPatch["summary"] === "string" ? { summary: rawPatch["summary"] } : {}),
-        ...(typeof rawPatch["occurredAt"] === "string" ? { occurredAt: rawPatch["occurredAt"] } : {}),
-        ...(typeof rawPatch["subjectId"] === "string" ? { subjectId: rawPatch["subjectId"] } : {}),
-        ...(typeof rawPatch["predicate"] === "string" ? { predicate: rawPatch["predicate"] } : {}),
-        ...(typeof rawPatch["objectValue"] === "string" ? { objectValue: rawPatch["objectValue"] } : {}),
-        ...(typeof rawPatch["category"] === "string" ? { category: rawPatch["category"] } : {}),
-        ...(typeof rawPatch["key"] === "string" ? { key: rawPatch["key"] } : {}),
-        ...(typeof rawPatch["value"] === "string" ? { value: rawPatch["value"] } : {}),
-        ...(typeof rawPatch["explicit"] === "boolean" ? { explicit: rawPatch["explicit"] } : {}),
-        ...(typeof rawPatch["cadence"] === "string" ? { cadence: rawPatch["cadence"] } : {}),
-        ...(typeof rawPatch["active"] === "boolean" ? { active: rawPatch["active"] } : {}),
-        ...(typeof rawPatch["confidence"] === "number" ? { confidence: rawPatch["confidence"] } : {}),
-      };
+      const patch = parseEditPatch(valid["patch"]);
       const input: MemoryExplorerMutateInput = {
         action: "edit",
-        targetKind,
+        targetKind: targetKind as MemoryExplorerEditableTargetKind,
         targetId,
         patch,
       };
@@ -696,14 +864,9 @@ export function registerControlWindowIpcHandlers(
       action === "mark_no_longer_true" ||
       action === "forget"
     ) {
+      const targetId = assertNonEmptyString(valid["targetId"], "targetId");
       const targetKind = assertNonEmptyString(valid["targetKind"], "targetKind");
-      if (
-        targetKind !== "fact" &&
-        targetKind !== "preference" &&
-        targetKind !== "routine" &&
-        targetKind !== "relationship" &&
-        targetKind !== "episode"
-      ) {
+      if (!EDITABLE_TARGET_KINDS.has(targetKind) && targetKind !== "relationship") {
         throw new TypeError(`Invalid IPC argument "targetKind" for ${action}.`);
       }
       const claimText =
@@ -712,13 +875,14 @@ export function registerControlWindowIpcHandlers(
           : undefined;
       return service.memoryExplorer.mutate({
         action,
-        targetKind,
+        targetKind: targetKind as MemoryExplorerEditableTargetKind | "relationship",
         targetId,
         ...(claimText ? { claimText } : {}),
       });
     }
 
     if (action === "delete_source") {
+      const targetId = assertNonEmptyString(valid["targetId"], "targetId");
       const evidenceId =
         typeof valid["evidenceId"] === "string" && valid["evidenceId"].trim().length > 0
           ? valid["evidenceId"]
@@ -728,6 +892,225 @@ export function registerControlWindowIpcHandlers(
         targetKind: "evidence",
         targetId,
         ...(evidenceId ? { evidenceId } : {}),
+      });
+    }
+
+    if (action === "confirm") {
+      const targetId = assertNonEmptyString(valid["targetId"], "targetId");
+      const targetKind = assertNonEmptyString(valid["targetKind"], "targetKind");
+      if (targetKind !== "knowledge_entry" && !KNOWLEDGE_KINDS.has(targetKind)) {
+        throw new TypeError(`Invalid IPC argument "targetKind" for confirm.`);
+      }
+      const confirmed =
+        valid["confirmed"] !== undefined
+          ? (() => {
+              if (typeof valid["confirmed"] !== "boolean") {
+                throw new TypeError(`Invalid IPC argument "confirmed": expected boolean.`);
+              }
+              return valid["confirmed"];
+            })()
+          : undefined;
+      return service.memoryExplorer.mutate({
+        action: "confirm",
+        targetKind: targetKind as "knowledge_entry" | MemoryExplorerKnowledgeKind,
+        targetId,
+        ...(confirmed !== undefined ? { confirmed } : {}),
+      });
+    }
+
+    if (action === "merge") {
+      const targetKind = assertNonEmptyString(valid["targetKind"], "targetKind");
+      if (!EDITABLE_TARGET_KINDS.has(targetKind)) {
+        throw new TypeError(`Invalid IPC argument "targetKind" for merge.`);
+      }
+      const primaryId = assertNonEmptyString(valid["primaryId"], "primaryId");
+      const secondaryId = assertNonEmptyString(valid["secondaryId"], "secondaryId");
+      return service.memoryExplorer.mutate({
+        action: "merge",
+        targetKind: targetKind as MemoryExplorerEditableTargetKind,
+        primaryId,
+        secondaryId,
+        ...(optionalTargetId ? { targetId: optionalTargetId } : {}),
+      });
+    }
+
+    if (action === "link_organizer_item") {
+      const memoryKind = assertNonEmptyString(valid["memoryKind"], "memoryKind");
+      if (!EDITABLE_TARGET_KINDS.has(memoryKind)) {
+        throw new TypeError(`Invalid IPC argument "memoryKind" for link_organizer_item.`);
+      }
+      const memoryId = assertNonEmptyString(valid["memoryId"], "memoryId");
+      const organizerItemType = assertNonEmptyString(
+        valid["organizerItemType"],
+        "organizerItemType",
+      );
+      if (!ORGANIZER_ITEM_TYPES.has(organizerItemType)) {
+        throw new TypeError(`Invalid IPC argument "organizerItemType".`);
+      }
+      const organizerItemId = assertNonEmptyString(valid["organizerItemId"], "organizerItemId");
+      let organizerItemTitle: string | null | undefined;
+      if (valid["organizerItemTitle"] !== undefined) {
+        if (
+          typeof valid["organizerItemTitle"] !== "string" &&
+          valid["organizerItemTitle"] !== null
+        ) {
+          throw new TypeError(`Invalid IPC argument "organizerItemTitle".`);
+        }
+        organizerItemTitle = valid["organizerItemTitle"];
+      }
+      let linkRole: MemoryExplorerLinkRole | undefined;
+      if (valid["linkRole"] !== undefined) {
+        if (typeof valid["linkRole"] !== "string" || !ORGANIZER_LINK_ROLES.has(valid["linkRole"])) {
+          throw new TypeError(`Invalid IPC argument "linkRole".`);
+        }
+        linkRole = valid["linkRole"] as MemoryExplorerLinkRole;
+      }
+      let createdBy: "user" | "pipeline" | "mobile_capture" | undefined;
+      if (valid["createdBy"] !== undefined) {
+        if (
+          valid["createdBy"] !== "user" &&
+          valid["createdBy"] !== "pipeline" &&
+          valid["createdBy"] !== "mobile_capture"
+        ) {
+          throw new TypeError(`Invalid IPC argument "createdBy".`);
+        }
+        createdBy = valid["createdBy"];
+      }
+      return service.memoryExplorer.mutate({
+        action: "link_organizer_item",
+        memoryKind: memoryKind as MemoryExplorerLinkMemoryKind,
+        memoryId,
+        organizerItemType: organizerItemType as MemoryExplorerOrganizerItemType,
+        organizerItemId,
+        ...(organizerItemTitle !== undefined ? { organizerItemTitle } : {}),
+        ...(linkRole !== undefined ? { linkRole } : {}),
+        ...(createdBy !== undefined ? { createdBy } : {}),
+        ...(optionalTargetId ? { targetId: optionalTargetId } : {}),
+      });
+    }
+
+    if (action === "unlink_organizer_item") {
+      const linkId =
+        typeof valid["linkId"] === "string" && valid["linkId"].trim().length > 0
+          ? valid["linkId"].trim()
+          : undefined;
+      const memoryId =
+        typeof valid["memoryId"] === "string" && valid["memoryId"].trim().length > 0
+          ? valid["memoryId"].trim()
+          : undefined;
+      const organizerItemId =
+        typeof valid["organizerItemId"] === "string" && valid["organizerItemId"].trim().length > 0
+          ? valid["organizerItemId"].trim()
+          : undefined;
+      const memoryKind =
+        typeof valid["memoryKind"] === "string" && EDITABLE_TARGET_KINDS.has(valid["memoryKind"])
+          ? (valid["memoryKind"] as MemoryExplorerLinkMemoryKind)
+          : undefined;
+      const organizerItemType =
+        typeof valid["organizerItemType"] === "string" &&
+        ORGANIZER_ITEM_TYPES.has(valid["organizerItemType"])
+          ? (valid["organizerItemType"] as MemoryExplorerOrganizerItemType)
+          : undefined;
+      const resolvedTargetId = optionalTargetId ?? linkId ?? memoryId ?? organizerItemId;
+      if (!resolvedTargetId) {
+        throw new TypeError(`Invalid IPC argument "targetId" or "linkId" for unlink_organizer_item.`);
+      }
+      return service.memoryExplorer.mutate({
+        action: "unlink_organizer_item",
+        targetId: resolvedTargetId,
+        ...(linkId ? { linkId } : {}),
+        ...(memoryKind ? { memoryKind } : {}),
+        ...(memoryId ? { memoryId } : {}),
+        ...(organizerItemType ? { organizerItemType } : {}),
+        ...(organizerItemId ? { organizerItemId } : {}),
+      });
+    }
+
+    if (action === "retarget_organizer_link") {
+      const linkId = assertNonEmptyString(valid["linkId"], "linkId");
+      const organizerItemType = assertNonEmptyString(
+        valid["organizerItemType"],
+        "organizerItemType",
+      );
+      if (!ORGANIZER_ITEM_TYPES.has(organizerItemType)) {
+        throw new TypeError(`Invalid IPC argument "organizerItemType".`);
+      }
+      const organizerItemId = assertNonEmptyString(valid["organizerItemId"], "organizerItemId");
+      let organizerItemTitle: string | null | undefined;
+      if (valid["organizerItemTitle"] !== undefined) {
+        if (
+          typeof valid["organizerItemTitle"] !== "string" &&
+          valid["organizerItemTitle"] !== null
+        ) {
+          throw new TypeError(`Invalid IPC argument "organizerItemTitle".`);
+        }
+        organizerItemTitle = valid["organizerItemTitle"];
+      }
+      let linkRole: MemoryExplorerLinkRole | undefined;
+      if (valid["linkRole"] !== undefined) {
+        if (typeof valid["linkRole"] !== "string" || !ORGANIZER_LINK_ROLES.has(valid["linkRole"])) {
+          throw new TypeError(`Invalid IPC argument "linkRole".`);
+        }
+        linkRole = valid["linkRole"] as MemoryExplorerLinkRole;
+      }
+      return service.memoryExplorer.mutate({
+        action: "retarget_organizer_link",
+        linkId,
+        organizerItemType: organizerItemType as MemoryExplorerOrganizerItemType,
+        organizerItemId,
+        ...(organizerItemTitle !== undefined ? { organizerItemTitle } : {}),
+        ...(linkRole !== undefined ? { linkRole } : {}),
+        ...(optionalTargetId ? { targetId: optionalTargetId } : {}),
+      });
+    }
+
+    if (action === "conversational_edit") {
+      const targetId = assertNonEmptyString(valid["targetId"], "targetId");
+      const targetKind = assertNonEmptyString(valid["targetKind"], "targetKind");
+      if (!EDITABLE_TARGET_KINDS.has(targetKind)) {
+        throw new TypeError(`Invalid IPC argument "targetKind" for conversational_edit.`);
+      }
+      const instruction = assertNonEmptyString(valid["instruction"], "instruction");
+      const confirmed =
+        typeof valid["confirmed"] === "boolean" ? valid["confirmed"] : undefined;
+      const proposedPatch =
+        valid["proposedPatch"] !== undefined ? parseEditPatch(valid["proposedPatch"]) : undefined;
+      const proposedOperation =
+        valid["proposedOperation"] === "edit" ||
+        valid["proposedOperation"] === "supersede" ||
+        valid["proposedOperation"] === "retract" ||
+        valid["proposedOperation"] === "confirm"
+          ? valid["proposedOperation"]
+          : undefined;
+      return service.memoryExplorer.mutate({
+        action: "conversational_edit",
+        targetKind: targetKind as MemoryExplorerEditableTargetKind,
+        targetId,
+        instruction,
+        ...(confirmed !== undefined ? { confirmed } : {}),
+        ...(proposedPatch !== undefined ? { proposedPatch } : {}),
+        ...(proposedOperation !== undefined ? { proposedOperation } : {}),
+      });
+    }
+
+    if (action === "undo_revision") {
+      const revisionId =
+        typeof valid["revisionId"] === "string" && valid["revisionId"].trim().length > 0
+          ? valid["revisionId"].trim()
+          : undefined;
+      return service.memoryExplorer.mutate({
+        action: "undo_revision",
+        ...(revisionId ? { revisionId } : {}),
+        ...(optionalTargetId ? { targetId: optionalTargetId } : {}),
+      });
+    }
+
+    if (action === "get_decision_trace") {
+      const decisionId = assertNonEmptyString(valid["decisionId"], "decisionId");
+      return service.memoryExplorer.mutate({
+        action: "get_decision_trace",
+        decisionId,
+        ...(optionalTargetId ? { targetId: optionalTargetId } : {}),
       });
     }
 

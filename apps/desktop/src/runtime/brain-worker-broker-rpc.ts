@@ -826,10 +826,27 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
           decisionId: targetId,
           includeSuperseded: true,
         });
-        return { status: 200, body: { decisionId: targetId, trace } };
+        const matched = trace?.decisions?.[0] ?? null;
+        if (trace && matched) {
+          return {
+            status: 200,
+            body: {
+              decisionId: targetId,
+              decision: matched.decision,
+              rationale: matched.rationale,
+              constraints: matched.constraints,
+              alternatives: matched.alternatives,
+              outcomes: matched.outcomes,
+              openQuestions: trace.undone.openQuestions,
+              linkedOrganizerItems: matched.linkedOrganizerItems,
+              supersessionChain: matched.supersessionChain,
+              trace,
+            },
+          };
+        }
       }
       const entries = extStorage.knowledgeEntries
-        ? await extStorage.knowledgeEntries.list({ limit: 500 })
+        ? await extStorage.knowledgeEntries.list({ includeSuperseded: true, limit: 500 })
         : [];
       const links = extStorage.memoryOrganizerLinks
         ? await extStorage.memoryOrganizerLinks.list({ limit: 500 })

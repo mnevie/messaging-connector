@@ -23,7 +23,9 @@ import {
 } from "@mnevie/brain-intake";
 import {
   ClosedWindowMemoryExtractor,
+  HistoricalCompactionService,
   type ClosedWindowExtractionResult,
+  type CompactionGranularity,
 } from "@mnevie/brain-memory";
 import {
   OpenBufferActionProcessor,
@@ -60,6 +62,9 @@ import {
 } from "@mnevie/brain-ports/stubs";
 import type {
   EmailDailyQuotaStatus,
+  MemoryExplorerEditableTargetKind,
+  MemoryExplorerKnowledgeKind,
+  MemoryExplorerLinkMemoryKind,
   ShadowParityDiagnosticsView,
   VaultLifecycleUiState,
 } from "../ui/ipc-types.js";
@@ -464,6 +469,7 @@ export function createBrainWorkerController(
     shadowOrganizer: ShadowOrganizerPort | null;
     actionProcessor: OpenBufferActionProcessor;
     memoryExtractor: ClosedWindowMemoryExtractor;
+    compactionService: HistoricalCompactionService;
   }
   let shadowPipeline: ShadowPipelineContext | null = null;
 
@@ -1363,28 +1369,173 @@ export function createBrainWorkerController(
         };
       }
 
-      const storage = getActiveStoragePort();
-      let targetKind: "fact" | "preference" | "routine" | "episode";
-      if (
-        mutation.targetType === "fact" ||
-        mutation.targetType === "preference" ||
-        mutation.targetType === "routine" ||
-        mutation.targetType === "episode"
-      ) {
-        targetKind = mutation.targetType;
-      } else {
-        const [fact, pref, routine, episode] = await Promise.all([
-          storage.facts.get(mutation.targetId),
-          storage.preferences.get(mutation.targetId),
-          storage.routines.get(mutation.targetId),
-          storage.episodes.get(mutation.targetId),
-        ]);
-        if (fact) targetKind = "fact";
-        else if (pref) targetKind = "preference";
-        else if (routine) targetKind = "routine";
-        else if (episode) targetKind = "episode";
-        else targetKind = mutation.action === "edit_memory" ? "episode" : "fact";
+      if (mutation.action === "undo_revision") {
+        const res = await memoryExplorerService.mutate({
+          action: "undo_revision",
+          ...(mutation.revisionId ? { revisionId: mutation.revisionId } : {}),
+          targetId: mutation.targetId,
+        });
+        return {
+          ok: true,
+          applied: true,
+          targetId: res.targetId,
+          action: mutation.action,
+          ...(res.undoneRevisionId ? { undoneRevisionId: res.undoneRevisionId } : {}),
+        };
       }
+
+      if (mutation.action === "unlink_organizer_item") {
+        const res = await memoryExplorerService.mutate({
+          action: "unlink_organizer_item",
+          targetId: mutation.targetId,
+          ...(mutation.linkId ? { linkId: mutation.linkId } : {}),
+          ...(mutation.organizerItemType ? { organizerItemType: mutation.organizerItemType } : {}),
+          ...(mutation.organizerItemId ? { organizerItemId: mutation.organizerItemId } : {}),
+        });
+        return {
+          ok: true,
+          applied: true,
+          targetId: res.targetId,
+          action: mutation.action,
+          ...(res.revisionId ? { revisionId: res.revisionId } : {}),
+        };
+      }
+
+      if (mutation.action === "retarget_organizer_link") {
+        if (!mutation.organizerItemType || !mutation.organizerItemId) {
+          throw new Error("retarget_organizer_link requires organizerItemType and organizerItemId");
+        }
+        const res = await memoryExplorerService.mutate({
+          action: "retarget_organizer_link",
+          linkId: mutation.linkId ?? mutation.targetId,
+          organizerItemType: mutation.organizerItemType,
+          organizerItemId: mutation.organizerItemId,
+          ...(mutation.organizerItemTitle !== undefined
+            ? { organizerItemTitle: mutation.organizerItemTitle }
+            : {}),
+          ...(mutation.linkRole ? { linkRole: mutation.linkRole } : {}),
+          targetId: mutation.targetId,
+        });
+        return {
+          ok: true,
+          applied: true,
+          targetId: res.targetId,
+          action: mutation.action,
+          ...(res.revisionId ? { revisionId: res.revisionId } : {}),
+          ...(res.link ? { link: res.link } : {}),
+        };
+      }
+
+      const KNOWLEDGE_TARGET_SET = new Set<string>([
+        "goal",
+        "constraint",
+        "alternative",
+        "decision",
+        "rationale",
+        "outcome",
+        "commitment",
+        "open_question",
+      ]);
+
+      const storage = getActiveStoragePort();
+      const resolveEditableTargetKind = async (
+        targetId: string,
+      ): Promise<MemoryExplorerEditableTargetKind> => {
+        if (
+          mutation.targetType === "fact" ||
+          mutation.targetType === "preference" ||
+          mutation.targetType === "routine" ||
+          mutation.targetType === "episode" ||
+          mutation.targetType === "knowledge_entry" ||
+          KNOWLEDGE_TARGET_SET.has(mutation.targetType)
+        ) {
+          return mutation.targetType as MemoryExplorerEditableTargetKind;
+        }
+        const [fact, pref, routine, episode, knowledge] = await Promise.all([
+          storage.facts.get(targetId),
+          storage.preferences.get(targetId),
+          storage.routines.get(targetId),
+          storage.episodes.get(targetId),
+          storage.knowledgeEntries.get(targetId),
+        ]);
+        if (knowledge) return knowledge.kind as MemoryExplorerKnowledgeKind;
+        if (fact) return "fact";
+        if (pref) return "preference";
+        if (routine) return "routine";
+        if (episode) return "episode";
+        return mutation.action === "edit_memory" ? "episode" : "fact";
+      };
+
+      if (mutation.action === "confirm") {
+        const resolved = await resolveEditableTargetKind(mutation.targetId);
+        const targetKind: "knowledge_entry" | MemoryExplorerKnowledgeKind =
+          resolved === "knowledge_entry" || KNOWLEDGE_TARGET_SET.has(resolved)
+            ? (resolved as "knowledge_entry" | MemoryExplorerKnowledgeKind)
+            : "knowledge_entry";
+        const res = await memoryExplorerService.mutate({
+          action: "confirm",
+          targetKind,
+          targetId: mutation.targetId,
+          ...(mutation.confirmed !== undefined ? { confirmed: mutation.confirmed } : {}),
+        });
+        return {
+          ok: true,
+          applied: true,
+          targetId: res.targetId,
+          action: mutation.action,
+          ...(res.revisionId ? { revisionId: res.revisionId } : {}),
+        };
+      }
+
+      if (mutation.action === "merge") {
+        const primaryId = mutation.primaryId ?? mutation.targetId;
+        const secondaryId = mutation.secondaryId ?? "";
+        const targetKind = await resolveEditableTargetKind(primaryId);
+        const res = await memoryExplorerService.mutate({
+          action: "merge",
+          targetKind,
+          primaryId,
+          secondaryId,
+          targetId: primaryId,
+        });
+        return {
+          ok: true,
+          applied: true,
+          targetId: res.targetId,
+          action: mutation.action,
+          ...(res.mergedPrimaryId ? { mergedPrimaryId: res.mergedPrimaryId } : {}),
+          ...(res.mergedSecondaryId ? { mergedSecondaryId: res.mergedSecondaryId } : {}),
+          ...(res.revisionId ? { revisionId: res.revisionId } : {}),
+        };
+      }
+
+      if (mutation.action === "link_organizer_item") {
+        if (!mutation.organizerItemType || !mutation.organizerItemId) {
+          throw new Error("link_organizer_item requires organizerItemType and organizerItemId");
+        }
+        const resolved = await resolveEditableTargetKind(mutation.targetId);
+        const res = await memoryExplorerService.mutate({
+          action: "link_organizer_item",
+          memoryKind: resolved as MemoryExplorerLinkMemoryKind,
+          memoryId: mutation.targetId,
+          organizerItemType: mutation.organizerItemType,
+          organizerItemId: mutation.organizerItemId,
+          ...(mutation.organizerItemTitle !== undefined
+            ? { organizerItemTitle: mutation.organizerItemTitle }
+            : {}),
+          ...(mutation.linkRole ? { linkRole: mutation.linkRole } : {}),
+        });
+        return {
+          ok: true,
+          applied: true,
+          targetId: res.targetId,
+          action: mutation.action,
+          ...(res.revisionId ? { revisionId: res.revisionId } : {}),
+          ...(res.link ? { link: res.link } : {}),
+        };
+      }
+
+      const targetKind = await resolveEditableTargetKind(mutation.targetId);
 
       if (
         mutation.action === "forget" ||
@@ -1410,6 +1561,7 @@ export function createBrainWorkerController(
           targetId: res.targetId,
           action: mutation.action,
           tombstoneId: res.tombstoneId,
+          ...(res.revisionId ? { revisionId: res.revisionId } : {}),
         };
       }
 
@@ -1419,11 +1571,12 @@ export function createBrainWorkerController(
         targetId: mutation.targetId,
         patch: {
           summary: mutation.summary,
+          content: mutation.content ?? mutation.summary,
           ...(mutation.themes ? { themes: mutation.themes } : {}),
           predicate: mutation.predicate,
           objectValue: mutation.value,
           value: mutation.value,
-          title: mutation.summary,
+          title: mutation.title ?? mutation.summary,
         },
       });
       return {
@@ -1431,6 +1584,7 @@ export function createBrainWorkerController(
         applied: true,
         targetId: res.targetId,
         action: mutation.action,
+        ...(res.revisionId ? { revisionId: res.revisionId } : {}),
       };
     },
     fetchImpl: deps.fetchImpl,
@@ -1490,8 +1644,10 @@ export function createBrainWorkerController(
     getSearchIndex: getActiveSearchIndexPort,
     getSqliteDb: () => activeSqliteStorage?.db ?? null,
     getOrganizer: () => deps.organizer ?? bundle.organizer,
+    getContextQueries: () => brainContext.getActiveContextQueries(),
     getEmbeddingPort: () => deps.embedding ?? httpInferenceAdapter,
     getInferencePort: () => deps.inference ?? httpInferenceAdapter,
+    getCompactionService: () => ensureShadowPipeline().compactionService,
     isOnlineAndAuthenticated: () => {
       if (bindingManager.getRecord().boundUserId === null) {
         return false;
@@ -1634,6 +1790,15 @@ export function createBrainWorkerController(
       now: nowFn,
     });
 
+    const compactionService = new HistoricalCompactionService({
+      storage,
+      searchIndex,
+      inference: activeInference,
+      embeddings: activeEmbedding,
+      jobQueue,
+      now: nowFn,
+    });
+
     return {
       storage,
       searchIndex,
@@ -1644,6 +1809,7 @@ export function createBrainWorkerController(
       shadowOrganizer,
       actionProcessor,
       memoryExtractor,
+      compactionService,
     };
   }
 
@@ -1860,6 +2026,25 @@ export function createBrainWorkerController(
             isBackfill: closedWindow.isBackfill || payload["isBackfill"] === true,
           });
           await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+        } else if (job.jobType === "compact_historical_windows") {
+          const payload = job.payload as Record<string, unknown>;
+          const granularities = Array.isArray(payload["granularities"])
+            ? payload["granularities"].filter(
+                (g): g is CompactionGranularity =>
+                  g === "monthly" || g === "quarterly" || g === "yearly",
+              )
+            : undefined;
+          await pipeline.compactionService.compactHistoricalWindows({
+            ...(typeof payload["scopeKey"] === "string" && payload["scopeKey"].length > 0
+              ? { scopeKey: payload["scopeKey"] }
+              : {}),
+            ...(granularities && granularities.length > 0 ? { granularities } : {}),
+            ...(typeof payload["maxPeriodsPerRun"] === "number"
+              ? { maxPeriodsPerRun: payload["maxPeriodsPerRun"] }
+              : {}),
+          });
+          lastShadowRunAtIso = new Date(nowFn()).toISOString();
+          await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
         } else {
           await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
         }
@@ -1868,6 +2053,19 @@ export function createBrainWorkerController(
         console.warn(`[brain-worker] shadow job failed: ${code}`);
         await pipeline.scheduler.failJob(job.jobId, job.leaseToken, nowFn() + 5_000, code);
       }
+    }
+    if (!disposed && canRunShadowInference()) {
+      const leaseSnap = leaseStateMachine.getSnapshot();
+      const sysDecision = systemResourceMonitor.getDecision();
+      await memoryExplorerService
+        .runCompactionTick({
+          pauseMode: leaseSnap.pauseMode,
+          onBattery: sysDecision.sample.onBattery,
+          lowDiskSpace: sysDecision.lowDiskSpace,
+          liveQueued,
+          backfillQueued,
+        })
+        .catch(() => {});
     }
     publishStatusChanged();
   }
