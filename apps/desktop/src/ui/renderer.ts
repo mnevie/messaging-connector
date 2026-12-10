@@ -24,6 +24,7 @@ import {
   type VaultBackupInspectionView,
   type VaultCollisionChoice,
 } from "./ipc-types.js";
+import { createMemoryExplorerViewController } from "./memory-explorer-view.js";
 
 declare global {
   interface Window {
@@ -38,6 +39,14 @@ const bridge = window.messagingConnector;
 
 let currentState: AppUiState | null = null;
 let activeView: DesktopNavView = { kind: "overview" };
+const memoryExplorerView = createMemoryExplorerViewController({
+  bridge,
+  requestRender: () => {
+    if (currentState) {
+      render(currentState);
+    }
+  },
+});
 let lastRenderedViewKey: string | null = null;
 const filterSearchByConnector = new Map<string, string>();
 const formDrafts = new Map<string, Record<string, string | number | boolean>>();
@@ -232,6 +241,9 @@ function isSameNavView(a: DesktopNavView, b: DesktopNavView): boolean {
   if (a.kind === "overview" && b.kind === "overview") {
     return true;
   }
+  if (a.kind === "memory-explorer" && b.kind === "memory-explorer") {
+    return true;
+  }
   if (a.kind === "diagnostics" && b.kind === "diagnostics") {
     return true;
   }
@@ -257,6 +269,16 @@ function isSameNavView(a: DesktopNavView, b: DesktopNavView): boolean {
 }
 
 function navigateTo(view: DesktopNavView): void {
+  if (view.kind === "memory-explorer") {
+    activeView = view;
+    pendingConfirm = null;
+    uiTransientError = null;
+    if (currentState) {
+      render(currentState);
+    }
+    void memoryExplorerView.open();
+    return;
+  }
   if (view.kind === "add-destination") {
     void openAddDestinationView();
     return;
@@ -579,6 +601,17 @@ function renderSidebar(state: AppUiState): void {
   overviewBtn.textContent = "Overview";
   overviewBtn.addEventListener("click", () => navigateTo({ kind: "overview" }));
   fragment.appendChild(overviewBtn);
+
+  const memoryExplorerBtn = document.createElement("button");
+  memoryExplorerBtn.type = "button";
+  memoryExplorerBtn.className = "nav-item";
+  memoryExplorerBtn.dataset["focusKey"] = "nav:memory-explorer";
+  if (isSameNavView(activeView, { kind: "memory-explorer" })) {
+    memoryExplorerBtn.classList.add("active");
+  }
+  memoryExplorerBtn.textContent = "Memory Explorer";
+  memoryExplorerBtn.addEventListener("click", () => navigateTo({ kind: "memory-explorer" }));
+  fragment.appendChild(memoryExplorerBtn);
 
   const appendConnectorGroup = (
     heading: string,
@@ -4553,6 +4586,9 @@ function render(state: AppUiState): void {
     switch (activeView.kind) {
       case "overview":
         fragment = renderOverviewView(state);
+        break;
+      case "memory-explorer":
+        fragment = memoryExplorerView.render(state);
         break;
       case "connector":
         fragment = renderConnectorDetailView(state, activeView.direction, activeView.id);

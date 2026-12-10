@@ -10,6 +10,15 @@ import type { SecretStore } from "@mnevie/connector-kit/platform";
 import type {
   BrainPauseMode,
   EmailDailyQuotaStatus,
+  MemoryExplorerBrowseInput,
+  MemoryExplorerBrowseResult,
+  MemoryExplorerMutateInput,
+  MemoryExplorerMutateResult,
+  MemoryExplorerProvenanceInput,
+  MemoryExplorerProvenanceResult,
+  MemoryExplorerSearchInput,
+  MemoryExplorerSearchResult,
+  MemoryExplorerWriteAuthority,
   VaultAccountDeletionInput,
   VaultBackupExportInput,
   VaultBackupInspectInput,
@@ -626,6 +635,53 @@ export class BrainWorkerHost {
     }));
     this.latestStats = stats;
     return stats;
+  }
+
+  async memoryExplorerGetAuthority(): Promise<MemoryExplorerWriteAuthority> {
+    return await this.callRpc<MemoryExplorerWriteAuthority>((requestId) => ({
+      type: "memory_explorer_get_authority",
+      requestId,
+    }));
+  }
+
+  async memoryExplorerBrowse(
+    input: MemoryExplorerBrowseInput,
+  ): Promise<MemoryExplorerBrowseResult> {
+    return await this.callRpc<MemoryExplorerBrowseResult>((requestId) => ({
+      type: "memory_explorer_browse",
+      requestId,
+      input,
+    }));
+  }
+
+  async memoryExplorerSearch(
+    input: MemoryExplorerSearchInput,
+  ): Promise<MemoryExplorerSearchResult> {
+    return await this.callRpc<MemoryExplorerSearchResult>((requestId) => ({
+      type: "memory_explorer_search",
+      requestId,
+      input,
+    }));
+  }
+
+  async memoryExplorerGetProvenance(
+    input: MemoryExplorerProvenanceInput,
+  ): Promise<MemoryExplorerProvenanceResult> {
+    return await this.callRpc<MemoryExplorerProvenanceResult>((requestId) => ({
+      type: "memory_explorer_get_provenance",
+      requestId,
+      input,
+    }));
+  }
+
+  async memoryExplorerMutate(
+    input: MemoryExplorerMutateInput,
+  ): Promise<MemoryExplorerMutateResult> {
+    return await this.callRpc<MemoryExplorerMutateResult>((requestId) => ({
+      type: "memory_explorer_mutate",
+      requestId,
+      input,
+    }));
   }
 
   forwardTunnelCaptureRequest(message: VaultCapturePortRequestMessage): void {

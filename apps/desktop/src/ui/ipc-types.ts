@@ -74,6 +74,7 @@ export interface BrainRuntimeUiStatus {
 
 export type DesktopNavView =
   | { kind: "overview" }
+  | { kind: "memory-explorer" }
   | { kind: "connector"; direction: ConnectorDirection; id: string }
   | { kind: "filters"; id: string }
   | { kind: "add-destination" }
@@ -81,6 +82,293 @@ export type DesktopNavView =
   | { kind: "vault" }
   | { kind: "settings" }
   | { kind: "diagnostics" };
+
+export type MemoryExplorerScope =
+  | "timeline"
+  | "people"
+  | "places"
+  | "facts"
+  | "preferences"
+  | "routines"
+  | "evidence";
+
+export type MemoryExplorerReadOnlyReason =
+  | "writable"
+  | "accountless_local"
+  | "unleased"
+  | "vault_locked"
+  | "signed_out_locked"
+  | "device_switch_read_only"
+  | "superseded_other"
+  | "pending_collision";
+
+export interface MemoryExplorerWriteAuthority {
+  isReadOnly: boolean;
+  reasonCode: MemoryExplorerReadOnlyReason;
+  reasonLabel: string;
+  boundUserId: string | null;
+  leaseMode: "unleased" | "active_self" | "superseded_other";
+  vaultLocked: boolean;
+  signedOutLocked: boolean;
+  deviceSwitchReadOnly: boolean;
+  holderDeviceLabel: string | null;
+}
+
+export interface MemoryExplorerAttachmentMeta {
+  attachmentId: string;
+  evidenceId: string;
+  fileName: string | null;
+  mimeType: string | null;
+  byteSize: number;
+  sha256: string;
+  createdAt: string;
+}
+
+export interface MemoryExplorerEpisodeView {
+  id: string;
+  windowId?: string;
+  title: string;
+  summary: string;
+  occurredAt: string;
+  participantIds: string[];
+  participantLabels: string[];
+  evidenceIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryExplorerSummaryView {
+  id: string;
+  granularity: string;
+  periodKey: string;
+  scopeType: string;
+  personId?: string;
+  title?: string;
+  content: string;
+  themes: string[];
+  sourceEpisodeIds: string[];
+  status: string;
+  updatedAt: string;
+}
+
+export interface MemoryExplorerRelationshipView {
+  id: string;
+  personId: string;
+  relationType: string;
+  closenessScore: number;
+  evidenceIds: string[];
+  updatedAt: string;
+}
+
+export interface MemoryExplorerPersonView {
+  id: string;
+  displayName: string;
+  emails: string[];
+  phones: string[];
+  relationshipLabel?: string;
+  birthday?: string;
+  notes?: string;
+  relationships: MemoryExplorerRelationshipView[];
+  factCount: number;
+  updatedAt: string;
+}
+
+export interface MemoryExplorerPlaceView {
+  entityId: string;
+  name: string;
+  relationTypes: string[];
+  relatedEntityIds: string[];
+  relatedEntityLabels: string[];
+  evidenceIds: string[];
+  factIds: string[];
+  updatedAt: string;
+}
+
+export interface MemoryExplorerFactView {
+  id: string;
+  subjectId: string;
+  subjectLabel: string;
+  predicate: string;
+  objectValue: string;
+  confidence: number;
+  evidenceIds: string[];
+  status: "active" | "superseded" | "retracted";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryExplorerPreferenceView {
+  id: string;
+  category: string;
+  key: string;
+  value: string;
+  explicit: boolean;
+  confidence: number;
+  evidenceIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryExplorerRoutineView {
+  id: string;
+  title: string;
+  cadence: string;
+  confidence: number;
+  evidenceIds: string[];
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryExplorerEvidenceView {
+  evidenceId: string;
+  connectorId: string;
+  sourceAccountId: string;
+  channelId: string;
+  sourceEventId: string;
+  eventKind: string;
+  conversationExternalId: string;
+  conversationType: string;
+  occurredAt: string;
+  committedAt: string;
+  direction: string | null;
+  senderLabel: string | null;
+  subject: string | null;
+  text: string;
+  framedText: string;
+  trustLevel: "untrusted_external_evidence";
+  isAiCapture: boolean;
+  aiCaptureMeta: {
+    captureId: string;
+    clientId: string;
+    clientName: string | null;
+    title: string | null;
+    kind: "note" | "conversation_excerpt";
+    capturedAt: string;
+    storedChars: number;
+  } | null;
+  attachments: MemoryExplorerAttachmentMeta[];
+}
+
+export interface MemoryExplorerBrowseInput {
+  scope: MemoryExplorerScope;
+  limit?: number;
+}
+
+export interface MemoryExplorerBrowseResult {
+  scope: MemoryExplorerScope;
+  authority: MemoryExplorerWriteAuthority;
+  episodes: MemoryExplorerEpisodeView[];
+  summaries: MemoryExplorerSummaryView[];
+  people: MemoryExplorerPersonView[];
+  places: MemoryExplorerPlaceView[];
+  facts: MemoryExplorerFactView[];
+  preferences: MemoryExplorerPreferenceView[];
+  routines: MemoryExplorerRoutineView[];
+  evidence: MemoryExplorerEvidenceView[];
+}
+
+export interface MemoryExplorerSearchInput {
+  query: string;
+  scope?: MemoryExplorerScope | "all";
+  limit?: number;
+}
+
+export interface MemoryExplorerSearchHitView {
+  docId: string;
+  kind: "evidence" | "episode" | "fact" | "preference" | "routine" | "person" | "summary";
+  score: number;
+  snippet: string;
+  framedSnippet?: string;
+  trustLevel: "canonical_memory" | "untrusted_external_evidence";
+  isUntrustedSource: boolean;
+  matchedBy: Array<"lexical" | "vector">;
+  provenanceIds: string[];
+  entityIds: string[];
+  occurredAt?: string;
+}
+
+export interface MemoryExplorerSearchResult {
+  query: string;
+  scope: MemoryExplorerScope | "all";
+  authority: MemoryExplorerWriteAuthority;
+  searchMode: "hybrid" | "fts_only_fallback";
+  embeddingsDegradedReason?: string;
+  lexicalCount: number;
+  vectorCount: number;
+  excludedTombstoneCount: number;
+  hits: MemoryExplorerSearchHitView[];
+}
+
+export interface MemoryExplorerProvenanceInput {
+  targetKind: "episode" | "fact" | "preference" | "routine" | "relationship" | "evidence" | "search_hit";
+  targetId: string;
+  evidenceIds?: string[];
+}
+
+export interface MemoryExplorerProvenanceResult {
+  targetKind: MemoryExplorerProvenanceInput["targetKind"];
+  targetId: string;
+  authority: MemoryExplorerWriteAuthority;
+  evidenceIds: string[];
+  evidence: MemoryExplorerEvidenceView[];
+}
+
+export interface MemoryExplorerEditPatch {
+  title?: string;
+  summary?: string;
+  occurredAt?: string;
+  subjectId?: string;
+  predicate?: string;
+  objectValue?: string;
+  category?: string;
+  key?: string;
+  value?: string;
+  explicit?: boolean;
+  cadence?: string;
+  active?: boolean;
+  confidence?: number;
+}
+
+export type MemoryExplorerMutateInput =
+  | {
+      action: "edit";
+      targetKind: "fact" | "preference" | "routine" | "episode";
+      targetId: string;
+      patch: MemoryExplorerEditPatch;
+    }
+  | {
+      action: "mark_incorrect" | "mark_no_longer_true" | "forget";
+      targetKind: "fact" | "preference" | "routine" | "relationship" | "episode";
+      targetId: string;
+      claimText?: string;
+    }
+  | {
+      action: "delete_source";
+      targetKind?: "evidence";
+      targetId: string;
+      evidenceId?: string;
+    };
+
+export interface MemoryExplorerMutateResult {
+  action: MemoryExplorerMutateInput["action"];
+  targetId: string;
+  authority: MemoryExplorerWriteAuthority;
+  tombstoneId?: string;
+  deletedEvidenceIds?: string[];
+  deletedDerivedIds?: string[];
+  removedSearchDocIds?: string[];
+  regeneratedSummaryIds?: string[];
+  retractedSummaryIds?: string[];
+  profileSyncTriggered?: boolean;
+}
+
+export interface MemoryExplorerActionResult<T = unknown> {
+  ok: boolean;
+  data?: T;
+  errorCode?: string;
+  errorMessage?: string;
+}
 
 export interface EmailForwardingQuotaMeter {
   used: number;
@@ -557,6 +845,18 @@ export interface MessagingConnectorBridge {
     abortMigration(input?: { reason?: string }): Promise<BrainMigrationActionResult>;
     purgeLegacyCloudData(input: BrainLegacyDataPurgeInput): Promise<BrainMigrationActionResult>;
     refreshAvailability(): Promise<BrainMigrationActionResult>;
+  };
+
+  memoryExplorer?: {
+    getAuthority(): Promise<MemoryExplorerActionResult<MemoryExplorerWriteAuthority>>;
+    browse(input: MemoryExplorerBrowseInput): Promise<MemoryExplorerActionResult<MemoryExplorerBrowseResult>>;
+    search(input: MemoryExplorerSearchInput): Promise<MemoryExplorerActionResult<MemoryExplorerSearchResult>>;
+    getProvenance(
+      input: MemoryExplorerProvenanceInput,
+    ): Promise<MemoryExplorerActionResult<MemoryExplorerProvenanceResult>>;
+    mutate(
+      input: MemoryExplorerMutateInput,
+    ): Promise<MemoryExplorerActionResult<MemoryExplorerMutateResult>>;
   };
 
   checkForUpdates(): Promise<AppUiState>;

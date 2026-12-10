@@ -87,6 +87,16 @@ import type {
   EmailForwardingUpdateInput,
   ExportDesktopDiagnosticsResult,
   LocalAiAppGrantView,
+  MemoryExplorerActionResult,
+  MemoryExplorerBrowseInput,
+  MemoryExplorerBrowseResult,
+  MemoryExplorerMutateInput,
+  MemoryExplorerMutateResult,
+  MemoryExplorerProvenanceInput,
+  MemoryExplorerProvenanceResult,
+  MemoryExplorerSearchInput,
+  MemoryExplorerSearchResult,
+  MemoryExplorerWriteAuthority,
   ShadowParityDiagnosticsView,
   VaultAccountDeletionInput,
   VaultBackupExportInput,
@@ -145,6 +155,14 @@ export interface BrainMigrationHostBridge {
   getVaultId?: () => Promise<string> | string;
 }
 
+export interface MemoryExplorerHostBridge {
+  getAuthority(): Promise<MemoryExplorerWriteAuthority>;
+  browse(input: MemoryExplorerBrowseInput): Promise<MemoryExplorerBrowseResult>;
+  search(input: MemoryExplorerSearchInput): Promise<MemoryExplorerSearchResult>;
+  getProvenance(input: MemoryExplorerProvenanceInput): Promise<MemoryExplorerProvenanceResult>;
+  mutate(input: MemoryExplorerMutateInput): Promise<MemoryExplorerMutateResult>;
+}
+
 export interface DesktopHostServiceOptions {
   appName?: string;
   appId?: string;
@@ -172,6 +190,7 @@ export interface DesktopHostServiceOptions {
   enableTestDispatch?: boolean;
   vaultLifecycleBridge?: VaultLifecycleBridge;
   brainMigrationBridge?: BrainMigrationHostBridge;
+  memoryExplorerBridge?: MemoryExplorerHostBridge;
   initialAuthorityMode?: BrainAuthorityMode;
   deleteCloudAccount?: (params: { confirmationPhrase: string }) => Promise<void>;
   fetchImpl?: typeof fetch;
@@ -256,6 +275,21 @@ export interface DesktopHostServiceHandle {
     abortMigration(input?: { reason?: string }): Promise<BrainMigrationActionResult>;
     purgeLegacyCloudData(input: BrainLegacyDataPurgeInput): Promise<BrainMigrationActionResult>;
     refreshAvailability(): Promise<BrainMigrationActionResult>;
+  };
+  memoryExplorer: {
+    getAuthority(): Promise<MemoryExplorerActionResult<MemoryExplorerWriteAuthority>>;
+    browse(
+      input: MemoryExplorerBrowseInput,
+    ): Promise<MemoryExplorerActionResult<MemoryExplorerBrowseResult>>;
+    search(
+      input: MemoryExplorerSearchInput,
+    ): Promise<MemoryExplorerActionResult<MemoryExplorerSearchResult>>;
+    getProvenance(
+      input: MemoryExplorerProvenanceInput,
+    ): Promise<MemoryExplorerActionResult<MemoryExplorerProvenanceResult>>;
+    mutate(
+      input: MemoryExplorerMutateInput,
+    ): Promise<MemoryExplorerActionResult<MemoryExplorerMutateResult>>;
   };
   dispatchTestEvents?: (incomingId: string, events: readonly NormalizedIncomingEvent[]) => void;
   stop(): Promise<void>;
@@ -1254,6 +1288,33 @@ export async function startDesktopHostService(
             migration: null,
             availability: null,
           },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+      },
+      memoryExplorer: {
+        getAuthority: async () => ({
+          ok: false,
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        browse: async () => ({
+          ok: false,
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        search: async () => ({
+          ok: false,
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        getProvenance: async () => ({
+          ok: false,
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        mutate: async () => ({
+          ok: false,
           errorCode: "instance_lock_not_acquired",
           errorMessage: "Messaging Connector instance lock not acquired.",
         }),
@@ -3024,6 +3085,44 @@ export async function startDesktopHostService(
       purgeLegacyCloudData: (input) => brainMigrationController.purgeLegacyCloudData(input),
       refreshAvailability: () => brainMigrationController.refreshAvailability(),
     },
+    memoryExplorer: (() => {
+      const runMemoryExplorer = async <T>(
+        fn: (bridge: MemoryExplorerHostBridge) => Promise<T>,
+      ): Promise<MemoryExplorerActionResult<T>> => {
+        if (!options.memoryExplorerBridge) {
+          return {
+            ok: false,
+            errorCode: "memory_explorer_unavailable",
+            errorMessage: "Brain worker Memory Explorer bridge is unavailable.",
+          };
+        }
+        try {
+          const data = await fn(options.memoryExplorerBridge);
+          return { ok: true, data };
+        } catch (err) {
+          const rawCode =
+            err &&
+            typeof err === "object" &&
+            "code" in err &&
+            typeof (err as { code?: unknown }).code === "string"
+              ? (err as { code: string }).code
+              : sanitizeErrorCode(err);
+          return {
+            ok: false,
+            errorCode: rawCode,
+            errorMessage: err instanceof Error ? err.message : rawCode,
+          };
+        }
+      };
+
+      return {
+        getAuthority: () => runMemoryExplorer((b) => b.getAuthority()),
+        browse: (input) => runMemoryExplorer((b) => b.browse(input)),
+        search: (input) => runMemoryExplorer((b) => b.search(input)),
+        getProvenance: (input) => runMemoryExplorer((b) => b.getProvenance(input)),
+        mutate: (input) => runMemoryExplorer((b) => b.mutate(input)),
+      };
+    })(),
     ...(options.enableTestDispatch
       ? {
           dispatchTestEvents: (incomingId: string, events: readonly NormalizedIncomingEvent[]) => {

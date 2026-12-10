@@ -682,6 +682,13 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       },
       getVaultId: async () => (await activeBrainHost.getVaultLifecycleState()).vaultId,
     },
+    memoryExplorerBridge: {
+      getAuthority: () => activeBrainHost.memoryExplorerGetAuthority(),
+      browse: (input) => activeBrainHost.memoryExplorerBrowse(input),
+      search: (input) => activeBrainHost.memoryExplorerSearch(input),
+      getProvenance: (input) => activeBrainHost.memoryExplorerGetProvenance(input),
+      mutate: (input) => activeBrainHost.memoryExplorerMutate(input),
+    },
     onError: (err) => {
       void crashReporter.captureException(err).catch(() => {});
     },

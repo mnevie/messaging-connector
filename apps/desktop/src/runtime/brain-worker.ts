@@ -106,6 +106,11 @@ import {
   type BrainStorageSqliteModule,
 } from "./vault-backup-manager.js";
 import { importAndVerifyLegacyCloudSnapshot } from "./brain-worker-migration.js";
+import {
+  BrainWorkerMemoryExplorerService,
+  assertVaultWritable,
+  evaluateVaultWriteAuthority,
+} from "./brain-worker-memory-explorer.js";
 import { VaultBindingManager } from "./vault-binding-manager.js";
 import {
   ContactsSyncManager,
@@ -1247,6 +1252,54 @@ export function createBrainWorkerController(
         });
         publishStatusChanged();
       }
+    },
+    now: nowFn,
+  });
+
+  function getMemoryExplorerWriteAuthority() {
+    const rec = bindingManager.getRecord();
+    const leaseSnap = leaseStateMachine.getSnapshot();
+    const effectiveLeaseMode =
+      deviceSwitchController.getState().readOnlyMode ||
+      leaseSnap.lastKnownLeaseState === "confirmed_another_holder"
+        ? "superseded_other"
+        : leaseSnap.vaultCaptureLeaseStatus;
+    return evaluateVaultWriteAuthority({
+      boundUserId: rec.boundUserId,
+      leaseMode: effectiveLeaseMode,
+      vaultLocked,
+      signedOutLocked,
+      deviceSwitchReadOnly: deviceSwitchController.getState().readOnlyMode,
+      holderDeviceLabel:
+        deviceSwitchController.getState().currentHolderDeviceLabel ??
+        leaseSnap.holderDeviceLabel,
+      hasPendingCollision: Boolean(bindingManager.getPendingCollision()),
+    });
+  }
+
+  const memoryExplorerService = new BrainWorkerMemoryExplorerService({
+    getStorage: getActiveStoragePort,
+    getSearchIndex: getActiveSearchIndexPort,
+    getSqliteDb: () => activeSqliteStorage?.db ?? null,
+    getOrganizer: () => deps.organizer ?? bundle.organizer,
+    getEmbeddingPort: () => deps.embedding ?? httpInferenceAdapter,
+    getInferencePort: () => deps.inference ?? httpInferenceAdapter,
+    isOnlineAndAuthenticated: () => {
+      if (bindingManager.getRecord().boundUserId === null) {
+        return false;
+      }
+      if (deps.embedding) {
+        return true;
+      }
+      if (!httpInferenceAdapter.isConfigured()) {
+        return false;
+      }
+      const connStatus = connectionManager.getStatus().status;
+      return connStatus !== "offline" && connStatus !== "disconnected";
+    },
+    getAuthority: getMemoryExplorerWriteAuthority,
+    onProfileMutated: () => {
+      organizerProfileSync?.schedulePush();
     },
     now: nowFn,
   });
@@ -2811,6 +2864,59 @@ export function createBrainWorkerController(
       case "tunnel_vault_capture_request": {
         const reply = await processCaptureRequestMessage(msg.message);
         post({ type: "tunnel_vault_capture_response", message: reply });
+        return;
+      }
+
+      case "memory_explorer_get_authority": {
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: getMemoryExplorerWriteAuthority(),
+        });
+        return;
+      }
+
+      case "memory_explorer_browse": {
+        if (useSqliteVault && !activeSqliteStorage) {
+          await openActiveSqliteStorageIfNeeded();
+        }
+        const data = await memoryExplorerService.browse(msg.input);
+        post({ type: "rpc_result", requestId: msg.requestId, data });
+        return;
+      }
+
+      case "memory_explorer_search": {
+        if (useSqliteVault && !activeSqliteStorage) {
+          await openActiveSqliteStorageIfNeeded();
+        }
+        const data = await memoryExplorerService.search(msg.input);
+        post({ type: "rpc_result", requestId: msg.requestId, data });
+        return;
+      }
+
+      case "memory_explorer_get_provenance": {
+        if (useSqliteVault && !activeSqliteStorage) {
+          await openActiveSqliteStorageIfNeeded();
+        }
+        const data = await memoryExplorerService.getProvenance(msg.input);
+        post({ type: "rpc_result", requestId: msg.requestId, data });
+        return;
+      }
+
+      case "memory_explorer_mutate": {
+        const authority = getMemoryExplorerWriteAuthority();
+        assertVaultWritable(authority);
+        if (useSqliteVault && !activeSqliteStorage) {
+          await openActiveSqliteStorageIfNeeded();
+        }
+        const data = await memoryExplorerService.mutate(msg.input);
+        if (data.deletedEvidenceIds && data.deletedEvidenceIds.length > 0) {
+          for (const evId of data.deletedEvidenceIds) {
+            seenEvidenceIds.delete(evId);
+          }
+          publishStatusChanged();
+        }
+        post({ type: "rpc_result", requestId: msg.requestId, data });
         return;
       }
 

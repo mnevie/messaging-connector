@@ -20,6 +20,16 @@ import type {
   EmailForwardingEnableInput,
   EmailForwardingUpdateInput,
   ExportDesktopDiagnosticsResult,
+  MemoryExplorerActionResult,
+  MemoryExplorerBrowseInput,
+  MemoryExplorerBrowseResult,
+  MemoryExplorerMutateInput,
+  MemoryExplorerMutateResult,
+  MemoryExplorerProvenanceInput,
+  MemoryExplorerProvenanceResult,
+  MemoryExplorerSearchInput,
+  MemoryExplorerSearchResult,
+  MemoryExplorerWriteAuthority,
   MessagingConnectorBridge,
   VaultAccountDeletionInput,
   VaultBackupExportInput,
@@ -202,6 +212,29 @@ const bridge: MessagingConnectorBridge = {
       ipcRenderer.invoke(
         "mc:brain-migration:refresh-availability",
       ) as Promise<BrainMigrationActionResult>,
+  },
+
+  memoryExplorer: {
+    getAuthority: () =>
+      ipcRenderer.invoke("mc:memory-explorer:get-authority") as Promise<
+        MemoryExplorerActionResult<MemoryExplorerWriteAuthority>
+      >,
+    browse: (input: MemoryExplorerBrowseInput) =>
+      ipcRenderer.invoke("mc:memory-explorer:browse", input) as Promise<
+        MemoryExplorerActionResult<MemoryExplorerBrowseResult>
+      >,
+    search: (input: MemoryExplorerSearchInput) =>
+      ipcRenderer.invoke("mc:memory-explorer:search", input) as Promise<
+        MemoryExplorerActionResult<MemoryExplorerSearchResult>
+      >,
+    getProvenance: (input: MemoryExplorerProvenanceInput) =>
+      ipcRenderer.invoke("mc:memory-explorer:get-provenance", input) as Promise<
+        MemoryExplorerActionResult<MemoryExplorerProvenanceResult>
+      >,
+    mutate: (input: MemoryExplorerMutateInput) =>
+      ipcRenderer.invoke("mc:memory-explorer:mutate", input) as Promise<
+        MemoryExplorerActionResult<MemoryExplorerMutateResult>
+      >,
   },
 
   checkForUpdates: () =>
