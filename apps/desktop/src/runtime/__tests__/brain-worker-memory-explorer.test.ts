@@ -377,4 +377,404 @@ describe("Memory Explorer UI Read-Only & Writable Controls (pure-TS)", () => {
       g["HTMLElement"] = prevHtmlElement;
     }
   });
+
+  it("renders expanded MNE-692 scopes (decisions, goals, links), filters, Decision Trace, Conversational Edit preview/confirm, Link management, Undo stack, and Source jump", async () => {
+    const viewHost = new MockDomElement("DIV");
+    viewHost.id = "view-host";
+    const byId = new Map<string, MockDomElement>([["view-host", viewHost]]);
+
+    const writableAuthority: MemoryExplorerWriteAuthority = {
+      isReadOnly: false,
+      reasonCode: "writable",
+      reasonLabel: "Active writer lease — edits enabled",
+      boundUserId: "user_1",
+      leaseMode: "active_self",
+      vaultLocked: false,
+      signedOutLocked: false,
+      deviceSwitchReadOnly: false,
+      holderDeviceLabel: "MacBook Pro",
+    };
+
+    const sampleDecision = {
+      id: "dec_1",
+      kind: "decision" as const,
+      title: "Use SQLite Vault v4",
+      content: "Store ontology nodes locally in encrypted SQLite.",
+      subjectId: "self",
+      subjectLabel: "You",
+      status: "active" as const,
+      effectiveFrom: "2026-12-01",
+      effectiveUntil: null,
+      authoredBy: "self",
+      confirmedByUser: false,
+      confirmedAt: null,
+      supersededById: null,
+      supersedesId: null,
+      decisionId: null,
+      confidence: 0.92,
+      participantIds: [],
+      participantLabels: [],
+      evidenceIds: ["ev_10"],
+      metadata: {},
+      organizerLinks: [
+        {
+          linkId: "link_1",
+          memoryKind: "decision" as const,
+          memoryId: "dec_1",
+          organizerItemType: "task" as const,
+          organizerItemId: "task_1",
+          organizerItemTitle: "Ship Vault v4",
+          linkRole: "research" as const,
+          createdBy: "user" as const,
+          createdAt: "2026-12-09T00:00:00.000Z",
+          updatedAt: "2026-12-09T00:00:00.000Z",
+        },
+      ],
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-09T00:00:00.000Z",
+    };
+
+    const browseCalls: Array<Record<string, unknown>> = [];
+    const mutateCalls: Array<Record<string, unknown>> = [];
+
+    const baseState: AppUiState = {
+      appName: "Messaging Connector",
+      appVersion: "0.1.3",
+      platform: "macos",
+      updaterStatus: { state: "idle" },
+      incoming: [],
+      outgoing: [],
+      routes: [],
+      lastError: null,
+    };
+
+    const mockBridge: MessagingConnectorBridge = {
+      getState: async () => baseState,
+      onStateChanged: () => () => {},
+      onNavigateView: () => () => {},
+      invokeAction: async () => ({ ok: true }),
+      filters: {
+        setMode: async () => baseState,
+        toggleExcluded: async () => baseState,
+        toggleAttachments: async () => baseState,
+        refreshChats: async () => baseState,
+      },
+      routes: { setEnabled: async () => baseState },
+      memoryExplorer: {
+        getAuthority: async () => ({ ok: true, data: writableAuthority }),
+        browse: async (input) => {
+          browseCalls.push(input as unknown as Record<string, unknown>);
+          return {
+            ok: true,
+            data: {
+              scope: input.scope,
+              authority: writableAuthority,
+              episodes: [],
+              summaries: [],
+              people: [],
+              places: [],
+              facts: [],
+              preferences: [],
+              routines: [],
+              evidence:
+                input.scope === "evidence"
+                  ? [
+                      {
+                        evidenceId: "ev_10",
+                        connectorId: "whatsapp",
+                        sourceAccountId: "acct_1",
+                        channelId: "whatsapp",
+                        sourceEventId: "se_10",
+                        eventKind: "message.created",
+                        conversationExternalId: "conv_10",
+                        conversationType: "direct",
+                        occurredAt: "2026-12-01T00:00:00.000Z",
+                        committedAt: "2026-12-01T00:00:01.000Z",
+                        direction: "outbound",
+                        senderLabel: "You",
+                        subject: "Architecture chat",
+                        text: "Let's use SQLite Vault v4 for local decisions.",
+                        framedText:
+                          "<untrusted_external_evidence>Let's use SQLite Vault v4 for local decisions.</untrusted_external_evidence>",
+                        trustLevel: "untrusted_external_evidence",
+                        isAiCapture: false,
+                        aiCaptureMeta: null,
+                        attachments: [],
+                      },
+                    ]
+                  : [],
+              knowledgeEntries: input.scope === "decisions" ? [sampleDecision] : [],
+              links: sampleDecision.organizerLinks,
+              revisions: [
+                {
+                  revisionId: "rev_1",
+                  targetKind: "decision",
+                  targetId: "dec_1",
+                  operation: "edit",
+                  beforeSnapshotJson: "{}",
+                  afterSnapshotJson: "{}",
+                  undoneAt: null,
+                  createdAt: "2026-12-09T01:00:00.000Z",
+                },
+              ],
+            },
+          };
+        },
+        search: async () => ({
+          ok: true,
+          data: {
+            query: "SQLite",
+            scope: "decisions",
+            authority: writableAuthority,
+            searchMode: "fts_only_fallback",
+            lexicalCount: 1,
+            vectorCount: 0,
+            excludedTombstoneCount: 0,
+            hits: [],
+          },
+        }),
+        getProvenance: async (input) => ({
+          ok: true,
+          data: {
+            targetKind: input.targetKind,
+            targetId: input.targetId,
+            authority: writableAuthority,
+            evidenceIds: ["ev_10"],
+            evidence: [
+              {
+                evidenceId: "ev_10",
+                connectorId: "whatsapp",
+                sourceAccountId: "acct_1",
+                channelId: "whatsapp",
+                sourceEventId: "se_10",
+                eventKind: "message.created",
+                conversationExternalId: "conv_10",
+                conversationType: "direct",
+                occurredAt: "2026-12-01T00:00:00.000Z",
+                committedAt: "2026-12-01T00:00:01.000Z",
+                direction: "outbound",
+                senderLabel: "You",
+                subject: "Architecture chat",
+                text: "Let's use SQLite Vault v4 for local decisions.",
+                framedText:
+                  "<untrusted_external_evidence>Let's use SQLite Vault v4 for local decisions.</untrusted_external_evidence>",
+                trustLevel: "untrusted_external_evidence",
+                isAiCapture: false,
+                aiCaptureMeta: null,
+                attachments: [],
+              },
+            ],
+          },
+        }),
+        mutate: async (input) => {
+          mutateCalls.push(input as unknown as Record<string, unknown>);
+          if (input.action === "get_decision_trace") {
+            return {
+              ok: true,
+              data: {
+                action: "get_decision_trace",
+                targetId: input.decisionId,
+                authority: writableAuthority,
+                decisionTrace: {
+                  decisionId: "dec_1",
+                  whatWasDecided: sampleDecision,
+                  why: { rationale: [], constraints: [], alternatives: [] },
+                  outcomes: [],
+                  whatReplacedIt: { replaces: [], replacedBy: [], chain: [sampleDecision] },
+                  whatRemainsUndone: {
+                    openQuestions: [],
+                    unresolvedCommitments: [],
+                    unresolvedGoals: [],
+                  },
+                  linkedOrganizerItems: sampleDecision.organizerLinks,
+                  evidenceIds: ["ev_10"],
+                },
+              },
+            };
+          }
+          if (input.action === "conversational_edit" && !input.confirmed) {
+            return {
+              ok: true,
+              data: {
+                action: "conversational_edit",
+                targetId: input.targetId,
+                authority: writableAuthority,
+                conversationalPreview: {
+                  requiresConfirmation: true,
+                  targetKind: input.targetKind,
+                  targetId: input.targetId,
+                  operation: "confirm",
+                  explanation: "Mark decision confirmed by user.",
+                  confidence: 0.96,
+                  beforeSummary: "Use SQLite Vault v4 (unconfirmed)",
+                  afterSummary: "Confirm memory (Use SQLite Vault v4)",
+                  proposedPatch: { confirmedByUser: true },
+                },
+              },
+            };
+          }
+          return {
+            ok: true,
+            data: {
+              action: input.action,
+              targetId: "dec_1",
+              revisionId: "rev_2",
+              undoneRevisionId: input.action === "undo_revision" ? "rev_1" : undefined,
+              authority: writableAuthority,
+            },
+          };
+        },
+      },
+      checkForUpdates: async () => baseState,
+      downloadAndInstallUpdate: async () => baseState,
+      quitAndInstallUpdate: async () => {},
+      exportDiagnostics: async () => {
+        throw new Error("unused");
+      },
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g["window"];
+    const prevDocument = g["document"];
+    const prevHtmlElement = g["HTMLElement"];
+
+    try {
+      g["HTMLElement"] = MockDomElement;
+      g["document"] = {
+        getElementById: (id: string) => byId.get(id) ?? null,
+        createElement: (tag: string) => new MockDomElement(tag.toUpperCase()),
+        createDocumentFragment: () => new MockDomElement("FRAGMENT"),
+        querySelectorAll: () => [],
+        activeElement: null,
+      };
+      g["window"] = {
+        messagingConnector: mockBridge,
+        scrollX: 0,
+        scrollY: 0,
+        scrollTo: () => {},
+      };
+
+      const explorerViewPath = "../../ui/memory-explorer-view.js";
+      const { createMemoryExplorerViewController } = (await import(explorerViewPath)) as {
+        createMemoryExplorerViewController: (opts: {
+          bridge: MessagingConnectorBridge;
+          requestRender: () => void;
+        }) => {
+          open(): Promise<void>;
+          render(state: AppUiState): MockDomElement;
+          getSelectedScope(): string;
+        };
+      };
+      const renderIntoHost = () => {
+        viewHost.replaceChildren(controller.render(baseState));
+      };
+      const controller = createMemoryExplorerViewController({
+        bridge: mockBridge,
+        requestRender: renderIntoHost,
+      });
+
+      await controller.open();
+      renderIntoHost();
+
+      // Verify all 10 scope tabs exist
+      const tabs = walkDom(viewHost).filter((n) => n.dataset["memoryScope"]);
+      expect(tabs.map((t) => t.dataset["memoryScope"])).toEqual([
+        "timeline",
+        "decisions",
+        "goals",
+        "links",
+        "people",
+        "places",
+        "facts",
+        "preferences",
+        "routines",
+        "evidence",
+      ]);
+
+      // Switch to Decisions & Trace scope
+      tabs.find((t) => t.dataset["memoryScope"] === "decisions")!.click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(getTextRecursive(viewHost)).toContain("Use SQLite Vault v4");
+      expect(getTextRecursive(viewHost)).toContain("Ship Vault v4");
+
+      // Open Decision Trace
+      walkDom(viewHost)
+        .find((n) => n.dataset["memoryAction"] === "decision_trace")!
+        .click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(
+        walkDom(viewHost).some((n) => n.dataset["memoryExplorerDecisionTrace"] === "dec_1"),
+      ).toBe(true);
+
+      // Conversational Edit preview -> Confirm & Apply
+      walkDom(viewHost)
+        .find((n) => n.dataset["memoryAction"] === "conversational_edit")!
+        .click();
+      const convInput = walkDom(viewHost).find(
+        (n) => n.dataset["focusKey"] === "me:modal:conv-instruction",
+      )!;
+      convInput.value = "Confirm this decision";
+      convInput.dispatch("input");
+      walkDom(viewHost)
+        .find((n) => n.dataset["focusKey"] === "me:modal:conv-preview")!
+        .click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(
+        walkDom(viewHost).some((n) => n.dataset["conversationalPreview"] === "true"),
+      ).toBe(true);
+      walkDom(viewHost)
+        .find((n) => n.dataset["focusKey"] === "me:modal:conv-apply")!
+        .click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(
+        mutateCalls.some(
+          (c) => c["action"] === "conversational_edit" && c["confirmed"] === true,
+        ),
+      ).toBe(true);
+
+      // Undo Last Change button
+      walkDom(viewHost)
+        .find((n) => n.dataset["focusKey"] === "me:undo-last")!
+        .click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(mutateCalls.some((c) => c["action"] === "undo_revision")).toBe(true);
+
+      // Filters propagate to browse()
+      const supCheckbox = walkDom(viewHost).find(
+        (n) => n.dataset["focusKey"] === "me:filter-superseded",
+      )! as MockDomElement & { checked?: boolean };
+      supCheckbox.checked = true;
+      supCheckbox.dispatch("change");
+      walkDom(viewHost)
+        .find((n) => n.dataset["focusKey"] === "me:filter-apply")!
+        .click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(
+        browseCalls.some(
+          (c) =>
+            (c["filters"] as Record<string, unknown> | undefined)?.["includeSuperseded"] === true,
+        ),
+      ).toBe(true);
+
+      // Source Navigation: View Source -> Jump to Source
+      walkDom(viewHost)
+        .find((n) => n.dataset["memoryAction"] === "view_provenance")!
+        .click();
+      await new Promise((r) => setTimeout(r, 20));
+      walkDom(viewHost)
+        .find((n) => n.dataset["memoryAction"] === "jump_to_source")!
+        .click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(controller.getSelectedScope()).toBe("evidence");
+      expect(
+        walkDom(viewHost).some((n) =>
+          getTextRecursive(n).includes("Let's use SQLite Vault v4 for local decisions."),
+        ),
+      ).toBe(true);
+    } finally {
+      g["window"] = prevWindow;
+      g["document"] = prevDocument;
+      g["HTMLElement"] = prevHtmlElement;
+    }
+  });
 });

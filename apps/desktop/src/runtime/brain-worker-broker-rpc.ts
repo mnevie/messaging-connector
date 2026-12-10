@@ -14,11 +14,19 @@ import {
   type LocalMcpToolName,
   type VaultAccessStateResolver,
 } from "@mnevie/brain-context";
-import type {
-  BrainStoragePort,
-  SearchIndexPort,
-  VaultCaptureEndpoint,
+import {
+  SearchDocumentKindSchema,
+  type BrainStoragePort,
+  type SearchDocumentKind,
+  type SearchIndexPort,
+  type VaultCaptureEndpoint,
 } from "@mnevie/brain-ports";
+import type {
+  KnowledgeEntryRecord,
+  MemoryOrganizerLinkRecord,
+  V4BrainContextQueryExtension,
+  V4BrainStoragePortExtension,
+} from "./brain-worker-memory-explorer.js";
 
 const BROKER_READ_THROUGH_METHODS = [
   "mcp.tool.invoke",
@@ -45,7 +53,16 @@ export const BrokerMcpToolInvokePayloadSchema = z
 
 export const BrokerExplorerQueryPayloadSchema = z
   .object({
-    action: z.enum(["overview", "scope", "search", "provenance", "entity", "evidence"]),
+    action: z.enum([
+      "overview",
+      "scope",
+      "search",
+      "provenance",
+      "entity",
+      "evidence",
+      "decision_trace",
+      "links",
+    ]),
     targetType: z.enum(["user", "person", "circle"]).optional(),
     targetId: z.string().min(1).max(256).nullable().optional(),
     granularity: z.string().min(1).max(64).nullable().optional(),
@@ -60,12 +77,28 @@ export const BrokerExplorerQueryPayloadSchema = z
         "routine",
         "summary",
         "commitment",
+        "goal",
+        "constraint",
+        "alternative",
+        "decision",
+        "rationale",
+        "outcome",
+        "open_question",
+        "knowledge_entry",
         "event_candidate",
         "person",
         "evidence",
       ])
       .optional(),
     memoryTypes: z.array(z.string().min(1).max(64)).max(20).optional(),
+    includeSuperseded: z.boolean().optional(),
+    confirmationStatus: z.enum(["all", "confirmed", "unconfirmed"]).optional(),
+    effectiveFrom: z.string().max(64).optional(),
+    effectiveUntil: z.string().max(64).optional(),
+    organizerItemId: z.string().min(1).max(256).optional(),
+    organizerItemType: z
+      .enum(["task", "subtask", "event", "list", "list_item", "reminder"])
+      .optional(),
     includeSourceExcerpts: z.boolean().optional(),
     maxSources: z.number().int().positive().max(20).optional(),
     limit: z.number().int().positive().max(200).optional(),
@@ -83,17 +116,54 @@ export const BrokerExplorerMutatePayloadSchema = z
       "delete_source",
       "correct",
       "suppress",
+      "confirm",
+      "merge",
+      "link_organizer_item",
+      "unlink_organizer_item",
+      "retarget_organizer_link",
+      "undo_revision",
     ]),
     targetType: z
-      .enum(["memory", "fact", "preference", "routine", "episode", "evidence"])
+      .enum([
+        "memory",
+        "fact",
+        "preference",
+        "routine",
+        "episode",
+        "evidence",
+        "knowledge_entry",
+        "goal",
+        "constraint",
+        "alternative",
+        "decision",
+        "rationale",
+        "outcome",
+        "commitment",
+        "open_question",
+      ])
       .default("memory"),
     targetId: z.string().min(1).max(256),
     summary: z.string().min(1).max(8000).optional(),
+    title: z.string().min(1).max(1000).optional(),
+    content: z.string().min(1).max(16000).optional(),
     themes: z.array(z.string().min(1).max(128)).max(50).optional(),
     predicate: z.string().min(1).max(256).optional(),
     value: z.string().max(4000).optional(),
     reason: z.string().min(1).max(1000).optional(),
     evidenceId: z.string().min(1).max(256).optional(),
+    confirmed: z.boolean().optional(),
+    primaryId: z.string().min(1).max(256).optional(),
+    secondaryId: z.string().min(1).max(256).optional(),
+    linkId: z.string().min(1).max(256).optional(),
+    organizerItemType: z
+      .enum(["task", "subtask", "event", "list", "list_item", "reminder"])
+      .optional(),
+    organizerItemId: z.string().min(1).max(256).optional(),
+    organizerItemTitle: z.string().max(500).nullable().optional(),
+    linkRole: z
+      .enum(["research", "origin", "decision_context", "constraint", "outcome"])
+      .optional(),
+    revisionId: z.string().min(1).max(256).optional(),
   })
   .strict();
 
@@ -642,53 +712,178 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
     }
 
     const storage = ports.getStorage();
+    const extStorage = storage as BrainStoragePort & V4BrainStoragePortExtension;
     const searchIndex = ports.getSearchIndex();
     const contextQueries = ports.getContextQueries?.();
+    const v4ContextQueries = contextQueries as
+      | (typeof contextQueries & V4BrainContextQueryExtension)
+      | undefined;
     const queryPayload = parsed.data;
 
     if (queryPayload.action === "search") {
-      const hybrid = new LocalHybridSearchEngine({
+      const hybridOpts = {
         searchIndex,
         tombstones: storage.tombstones,
         facts: storage.facts,
+        ...(extStorage.knowledgeEntries ? { knowledgeEntries: extStorage.knowledgeEntries } : {}),
         isOnlineAndAuthenticated: () => true,
-      });
-      const validKinds = new Set([
-        "evidence",
-        "episode",
-        "fact",
-        "preference",
-        "routine",
-        "person",
-        "summary",
-      ]);
-      const mappedKinds = (queryPayload.memoryTypes ?? [])
-        .map((mt) => (mt === "memory" || mt === "event_candidate" ? "episode" : mt))
-        .filter((mt): mt is "evidence" | "episode" | "fact" | "preference" | "routine" | "person" | "summary" =>
-          validKinds.has(mt),
-        );
+      };
+      const hybrid = new LocalHybridSearchEngine(
+        hybridOpts as ConstructorParameters<typeof LocalHybridSearchEngine>[0],
+      );
+      const requestedTypes = (queryPayload.memoryTypes ?? []).map((mt) =>
+        mt === "memory" || mt === "event_candidate" ? "episode" : mt,
+      );
+      const nativeKinds = requestedTypes.filter(
+        (mt): mt is SearchDocumentKind => SearchDocumentKindSchema.safeParse(mt).success,
+      );
+      const hasOnlyNativeKinds =
+        requestedTypes.length > 0 && nativeKinds.length === requestedTypes.length;
       const res = await hybrid.search({
         query: queryPayload.query ?? "",
-        ...(mappedKinds.length > 0 ? { kinds: mappedKinds } : {}),
+        ...(hasOnlyNativeKinds ? { kinds: nativeKinds } : {}),
         limit: queryPayload.limit ?? 25,
       });
+
+      const requestedSet = requestedTypes.length > 0 ? new Set(requestedTypes) : null;
+      const knowledgeEntries: KnowledgeEntryRecord[] = extStorage.knowledgeEntries
+        ? await extStorage.knowledgeEntries.list({ includeSuperseded: true, limit: 500 })
+        : [];
+      const knowledgeById = new Map(knowledgeEntries.map((k) => [k.id, k]));
+
+      const mappedHits = res.hits
+        .map((hit) => {
+          const k = knowledgeById.get(hit.docId);
+          const effectiveKind = k ? k.kind : hit.kind;
+          return {
+            id: hit.docId,
+            memoryType: effectiveKind,
+            title: k?.title ?? null,
+            summary: hit.snippet ?? "",
+            framedExcerpt: hit.framedSnippet ?? null,
+            trustLevel: hit.isUntrustedSource ? "untrusted_external_evidence" : undefined,
+            occurredAt: hit.occurredAt ?? k?.effectiveFrom ?? null,
+            score: hit.score,
+            deviceMessageUri: `mnevie://vault/${encodeURIComponent(effectiveKind)}/${encodeURIComponent(hit.docId)}`,
+            evidenceIds: hit.provenanceIds,
+          };
+        })
+        .filter((hit) => {
+          const k = knowledgeById.get(hit.id);
+          if (k) {
+            if (k.status === "retracted") return false;
+            if (!queryPayload.includeSuperseded && k.status === "superseded") return false;
+          }
+          return !requestedSet ? true : requestedSet.has(hit.memoryType);
+        });
+
+      if (knowledgeEntries.length > 0 && queryPayload.query?.trim()) {
+        const needle = queryPayload.query.trim().toLowerCase();
+        const existingHitIds = new Set(mappedHits.map((h) => h.id));
+        for (const k of knowledgeEntries) {
+          if (existingHitIds.has(k.id)) continue;
+          if (!queryPayload.includeSuperseded && k.status === "superseded") continue;
+          if (k.status === "retracted") continue;
+          if (requestedSet && !requestedSet.has(k.kind) && !requestedSet.has("knowledge_entry")) {
+            continue;
+          }
+          if (`${k.title} ${k.content}`.toLowerCase().includes(needle)) {
+            mappedHits.push({
+              id: k.id,
+              memoryType: k.kind,
+              title: k.title,
+              summary: `${k.title}: ${k.content}`.slice(0, 200),
+              framedExcerpt: null,
+              trustLevel: undefined,
+              occurredAt: k.effectiveFrom ?? k.updatedAt,
+              score: 0.5,
+              deviceMessageUri: `mnevie://vault/${encodeURIComponent(k.kind)}/${encodeURIComponent(k.id)}`,
+              evidenceIds: [...k.evidenceIds],
+            });
+          }
+        }
+      }
+
       return {
         status: 200,
         body: {
           searchMode: res.searchMode,
-          hits: res.hits.map((hit) => ({
-            id: hit.docId,
-            memoryType: hit.kind,
-            title: null,
-            summary: hit.snippet ?? "",
-            framedExcerpt: hit.framedSnippet ?? null,
-            trustLevel: hit.isUntrustedSource ? "untrusted_external_evidence" : undefined,
-            occurredAt: hit.occurredAt ?? null,
-            score: hit.score,
-            deviceMessageUri: `mnevie://vault/${encodeURIComponent(hit.kind)}/${encodeURIComponent(hit.docId)}`,
-            evidenceIds: hit.provenanceIds,
-          })),
+          hits: mappedHits.slice(0, queryPayload.limit ?? 25),
         },
+      };
+    }
+
+    if (queryPayload.action === "decision_trace") {
+      const targetId = queryPayload.memoryId ?? queryPayload.targetId ?? "";
+      if (!targetId) {
+        return {
+          status: 400,
+          body: { error: "invalid_schema", message: "decision_trace requires memoryId or targetId" },
+        };
+      }
+      if (v4ContextQueries?.queryDecisionTrace) {
+        const trace = await v4ContextQueries.queryDecisionTrace({
+          decisionId: targetId,
+          includeSuperseded: true,
+        });
+        const matched = trace?.decisions?.[0] ?? null;
+        if (trace && matched) {
+          return {
+            status: 200,
+            body: {
+              decisionId: targetId,
+              decision: matched.decision,
+              rationale: matched.rationale,
+              constraints: matched.constraints,
+              alternatives: matched.alternatives,
+              outcomes: matched.outcomes,
+              openQuestions: trace.undone.openQuestions,
+              linkedOrganizerItems: matched.linkedOrganizerItems,
+              supersessionChain: matched.supersessionChain,
+              trace,
+            },
+          };
+        }
+      }
+      const entries = extStorage.knowledgeEntries
+        ? await extStorage.knowledgeEntries.list({ includeSuperseded: true, limit: 500 })
+        : [];
+      const links = extStorage.memoryOrganizerLinks
+        ? await extStorage.memoryOrganizerLinks.list({ limit: 500 })
+        : [];
+      const decision = entries.find((e) => e.id === targetId) ?? null;
+      const related = entries.filter((e) => e.decisionId === targetId);
+      return {
+        status: 200,
+        body: {
+          decisionId: targetId,
+          decision,
+          rationale: related.filter((e) => e.kind === "rationale"),
+          constraints: related.filter((e) => e.kind === "constraint"),
+          alternatives: related.filter((e) => e.kind === "alternative"),
+          outcomes: related.filter((e) => e.kind === "outcome"),
+          openQuestions: entries.filter((e) => e.kind === "open_question" && e.status === "active"),
+          linkedOrganizerItems: links.filter((l) => l.memoryId === targetId),
+        },
+      };
+    }
+
+    if (queryPayload.action === "links") {
+      const links: MemoryOrganizerLinkRecord[] = extStorage.memoryOrganizerLinks
+        ? await extStorage.memoryOrganizerLinks.list({
+            ...(queryPayload.memoryId ? { memoryId: queryPayload.memoryId } : {}),
+            ...(queryPayload.organizerItemId
+              ? { organizerItemId: queryPayload.organizerItemId }
+              : {}),
+            ...(queryPayload.organizerItemType
+              ? { organizerItemType: queryPayload.organizerItemType }
+              : {}),
+            limit: queryPayload.limit ?? 100,
+          })
+        : [];
+      return {
+        status: 200,
+        body: { links },
       };
     }
 
@@ -768,16 +963,18 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
     if (queryPayload.action === "provenance") {
       const memoryId = queryPayload.memoryId ?? "";
       let evidenceIds: string[] = [];
-      const [ep, fact, pref, routine] = await Promise.all([
+      const [ep, fact, pref, routine, knowledge] = await Promise.all([
         storage.episodes.get(memoryId),
         storage.facts.get(memoryId),
         storage.preferences.get(memoryId),
         storage.routines.get(memoryId),
+        extStorage.knowledgeEntries ? extStorage.knowledgeEntries.get(memoryId) : Promise.resolve(null),
       ]);
       if (ep) evidenceIds = ep.evidenceIds;
       else if (fact) evidenceIds = fact.evidenceIds;
       else if (pref) evidenceIds = pref.evidenceIds;
       else if (routine) evidenceIds = routine.evidenceIds;
+      else if (knowledge) evidenceIds = knowledge.evidenceIds;
 
       const maxSources = queryPayload.maxSources ?? 5;
       const slicedIds = evidenceIds.slice(0, maxSources);
@@ -821,14 +1018,19 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
     }
 
     // Default: scope / overview
-    const [episodes, facts, preferences, routines, people, summaries] = await Promise.all([
-      storage.episodes.list(),
-      storage.facts.list(),
-      storage.preferences.list(),
-      storage.routines.list(),
-      storage.people.list(),
-      storage.summaries.list(),
-    ]);
+    const [episodes, facts, preferences, routines, people, summaries, knowledgeEntries, organizerLinks] =
+      await Promise.all([
+        storage.episodes.list(),
+        storage.facts.list(),
+        storage.preferences.list(),
+        storage.routines.list(),
+        storage.people.list(),
+        storage.summaries.list(),
+        extStorage.knowledgeEntries ? extStorage.knowledgeEntries.list({ limit: 500 }) : Promise.resolve([]),
+        extStorage.memoryOrganizerLinks
+          ? extStorage.memoryOrganizerLinks.list({ limit: 500 })
+          : Promise.resolve([]),
+      ]);
 
     const personFilterId = queryPayload.targetType === "person" ? queryPayload.targetId ?? null : null;
     const filteredEpisodes = personFilterId
@@ -837,6 +1039,19 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
     const filteredFacts = personFilterId
       ? facts.filter((f) => f.subjectId === personFilterId)
       : facts;
+    const filteredKnowledge = knowledgeEntries.filter((k) => {
+      if (k.status === "retracted") return false;
+      if (!queryPayload.includeSuperseded && k.status === "superseded") return false;
+      if (personFilterId && k.subjectId !== personFilterId && !k.participantIds.includes(personFilterId)) {
+        return false;
+      }
+      if (queryPayload.confirmationStatus === "confirmed" && !k.confirmedByUser) return false;
+      if (queryPayload.confirmationStatus === "unconfirmed" && k.confirmedByUser) return false;
+      return true;
+    });
+    const commitments = filteredKnowledge.filter((k) => k.kind === "commitment");
+    const decisions = filteredKnowledge.filter((k) => k.kind === "decision");
+    const goals = filteredKnowledge.filter((k) => k.kind === "goal");
 
     return {
       status: 200,
@@ -846,7 +1061,11 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
           totalFacts: filteredFacts.length,
           totalPreferences: preferences.length,
           totalRoutines: routines.length,
-          totalCommitments: 0,
+          totalCommitments: commitments.length,
+          totalDecisions: decisions.length,
+          totalGoals: goals.length,
+          totalKnowledgeEntries: filteredKnowledge.length,
+          totalLinks: organizerLinks.length,
           totalEpisodes: filteredEpisodes.length,
         },
         scopeData: {
@@ -882,7 +1101,9 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
           })),
           preferences: preferences.slice(0, 100),
           routines: routines.slice(0, 100),
-          commitments: [],
+          commitments: commitments.slice(0, 100),
+          knowledgeEntries: filteredKnowledge.slice(0, 100),
+          organizerLinks: organizerLinks.slice(0, 100),
           episodes: filteredEpisodes.slice(0, 50).map((e) => ({
             id: e.id,
             title: e.title ?? null,
@@ -966,9 +1187,59 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
     }
 
     const storage = ports.getStorage();
+    const extStorage = storage as BrainStoragePort & V4BrainStoragePortExtension;
     const searchIndex = ports.getSearchIndex();
     const nowIso = new Date(nowFn()).toISOString();
     const mutation = parsed.data;
+
+    if (mutation.action === "link_organizer_item" && extStorage.memoryOrganizerLinks) {
+      if (!mutation.organizerItemType || !mutation.organizerItemId) {
+        return {
+          status: 400,
+          body: { error: "invalid_schema", message: "organizerItemType and organizerItemId required" },
+        };
+      }
+      const link = await extStorage.memoryOrganizerLinks.upsert({
+        linkId: mutation.linkId ?? `link_${randomUUID()}`,
+        memoryKind: (mutation.targetType === "memory" ? "episode" : mutation.targetType) as MemoryOrganizerLinkRecord["memoryKind"],
+        memoryId: mutation.targetId,
+        organizerItemType: mutation.organizerItemType,
+        organizerItemId: mutation.organizerItemId,
+        organizerItemTitle: mutation.organizerItemTitle ?? undefined,
+        linkRole: mutation.linkRole ?? "research",
+        createdBy: "user",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      return { status: 200, body: { ok: true, applied: true, targetId: link.linkId, action: mutation.action, link } };
+    }
+
+    if (mutation.action === "unlink_organizer_item" && extStorage.memoryOrganizerLinks) {
+      const linkId = mutation.linkId ?? mutation.targetId;
+      const deleted = await extStorage.memoryOrganizerLinks.delete(linkId);
+      return { status: 200, body: { ok: true, applied: deleted, targetId: linkId, action: mutation.action } };
+    }
+
+    if (mutation.action === "retarget_organizer_link" && extStorage.memoryOrganizerLinks) {
+      const linkId = mutation.linkId ?? mutation.targetId;
+      const existing = await extStorage.memoryOrganizerLinks.get(linkId);
+      if (!existing) {
+        return { status: 404, body: { error: "not_found", message: "Link not found" } };
+      }
+      const updated = await extStorage.memoryOrganizerLinks.upsert({
+        ...existing,
+        organizerItemType: mutation.organizerItemType ?? existing.organizerItemType,
+        organizerItemId: mutation.organizerItemId ?? existing.organizerItemId,
+        organizerItemTitle:
+          (mutation.organizerItemTitle !== undefined
+            ? mutation.organizerItemTitle
+            : existing.organizerItemTitle) ?? undefined,
+        linkRole: mutation.linkRole ?? existing.linkRole,
+        updatedAt: nowIso,
+      });
+      return { status: 200, body: { ok: true, applied: true, targetId: updated.linkId, action: mutation.action, link: updated } };
+    }
+
     const isDeleteSource = mutation.action === "delete_source";
     const isDelete =
       isDeleteSource ||
@@ -978,7 +1249,7 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
       mutation.action === "mark_no_longer_true";
 
     let deletedOrUpdated = false;
-    let claimText = mutation.summary ?? mutation.value ?? mutation.targetId;
+    let claimText = mutation.summary ?? mutation.value ?? mutation.title ?? mutation.targetId;
     let blockedEvidenceIds: string[] = mutation.evidenceId ? [mutation.evidenceId] : [];
     let subjectId: string | undefined;
 
@@ -987,6 +1258,59 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
       deletedOrUpdated = await storage.deleteEvidence(evidenceId);
       blockedEvidenceIds = [evidenceId];
       claimText = `evidence:${evidenceId}`;
+    }
+
+    const isKnowledgeTarget =
+      mutation.targetType === "knowledge_entry" ||
+      mutation.targetType === "memory" ||
+      [
+        "goal",
+        "constraint",
+        "alternative",
+        "decision",
+        "rationale",
+        "outcome",
+        "commitment",
+        "open_question",
+      ].includes(mutation.targetType);
+
+    if (!deletedOrUpdated && isKnowledgeTarget && extStorage.knowledgeEntries) {
+      const existingKnowledge = await extStorage.knowledgeEntries.get(mutation.targetId);
+      if (existingKnowledge) {
+        claimText = `${existingKnowledge.title}: ${existingKnowledge.content}`;
+        blockedEvidenceIds = existingKnowledge.evidenceIds;
+        subjectId = existingKnowledge.subjectId;
+        if (isDelete) {
+          await extStorage.knowledgeEntries.upsert({
+            ...existingKnowledge,
+            status: "retracted",
+            updatedAt: nowIso,
+          });
+          deletedOrUpdated = true;
+        } else if (mutation.action === "confirm") {
+          const confirmed = mutation.confirmed ?? true;
+          await extStorage.knowledgeEntries.upsert({
+            ...existingKnowledge,
+            confirmedByUser: confirmed,
+            confirmedAt: confirmed ? nowIso : undefined,
+            updatedAt: nowIso,
+          });
+          deletedOrUpdated = true;
+        } else if (
+          mutation.title !== undefined ||
+          mutation.content !== undefined ||
+          mutation.summary !== undefined ||
+          mutation.value !== undefined
+        ) {
+          await extStorage.knowledgeEntries.upsert({
+            ...existingKnowledge,
+            title: mutation.title ?? existingKnowledge.title,
+            content: mutation.content ?? mutation.summary ?? mutation.value ?? existingKnowledge.content,
+            updatedAt: nowIso,
+          });
+          deletedOrUpdated = true;
+        }
+      }
     }
 
     const existingFact =
