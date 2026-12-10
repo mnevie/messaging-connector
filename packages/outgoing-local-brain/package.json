@@ -20,7 +20,7 @@
     "test:pure": "vitest run src/local-brain-outgoing.pure.test.ts --testTimeout=30000"
   },
   "dependencies": {
-    "@mnevie/brain-ports": "0.1.0",
+    "@mnevie/brain-ports": "0.1.1",
     "@mnevie/connector-core": "workspace:*",
     "@mnevie/connector-kit": "0.1.0",
     "@mnevie/ingestion-protocol": "0.2.0",
