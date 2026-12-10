@@ -14,6 +14,11 @@ import type {
 } from "../ui/ipc-types.js";
 import type { ParentPortLike, WorkerProcessTransport } from "./brain-ipc-protocol.js";
 import { BrainWorkerHost } from "./brain-worker-host.js";
+import {
+  BrainWorkerMemoryExplorerService,
+  evaluateVaultWriteAuthority,
+} from "./brain-worker-memory-explorer.js";
+import { exportOpenVaultFromWorker } from "./brain-worker-open-export.js";
 import { createBrainWorkerController } from "./brain-worker.js";
 import { startDesktopHostService } from "./desktop-host-service.js";
 
@@ -790,5 +795,160 @@ describe("MNE-687 Desktop Memory Explorer SQLite Integration", () => {
       await host.stop();
       ctrl.dispose();
     }
+  });
+
+  it("(c) persists v4 knowledge_entries, memory_organizer_links, memory_revisions, and v4 Open Export counts on encrypted SQLite Vault", async () => {
+    const vaultDir = makeTempDir("mnevie-me-sqlite-v4-");
+    const exportDir = makeTempDir("mnevie-me-open-v4-");
+    const dbPath = path.join(vaultDir, "vault.sqlite");
+    const dekHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    const storage = SqliteBrainStorage.open({
+      dbPath,
+      encryptionKeyHexOrBuffer: dekHex,
+      vaultId: "vault-v4-test",
+    });
+    const searchIndex = new SqliteSearchIndex({ db: storage.db });
+
+    try {
+      // Seed v4 DDL tables cleanly if running against 0.1.2 SQLite schema
+      storage.db.exec(`
+        CREATE TABLE IF NOT EXISTS knowledge_entries (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          title TEXT NOT NULL,
+          content TEXT NOT NULL,
+          subject_id TEXT NOT NULL DEFAULT 'self',
+          status TEXT NOT NULL DEFAULT 'active',
+          effective_from TEXT,
+          effective_until TEXT,
+          authored_by TEXT,
+          confirmed_by_user INTEGER NOT NULL DEFAULT 0,
+          confirmed_at TEXT,
+          superseded_by_id TEXT,
+          supersedes_id TEXT,
+          decision_id TEXT,
+          confidence REAL NOT NULL DEFAULT 0.85,
+          participant_ids_json TEXT NOT NULL DEFAULT '[]',
+          evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS memory_organizer_links (
+          link_id TEXT PRIMARY KEY,
+          memory_kind TEXT NOT NULL,
+          memory_id TEXT NOT NULL,
+          organizer_item_type TEXT NOT NULL,
+          organizer_item_id TEXT NOT NULL,
+          organizer_item_title TEXT,
+          link_role TEXT NOT NULL DEFAULT 'research',
+          created_by TEXT NOT NULL DEFAULT 'user',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE (memory_kind, memory_id, organizer_item_type, organizer_item_id)
+        );
+        CREATE TABLE IF NOT EXISTS memory_revisions (
+          revision_id TEXT PRIMARY KEY,
+          target_kind TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          operation TEXT NOT NULL,
+          before_snapshot_json TEXT NOT NULL,
+          after_snapshot_json TEXT NOT NULL,
+          undone_at TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS compaction_checkpoints (
+          scope_key TEXT PRIMARY KEY,
+          last_compacted_period_key TEXT,
+          oldest_evidence_at TEXT,
+          newest_evidence_at TEXT,
+          compacted_window_count INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+
+      const nowIso = "2026-12-10T10:00:00.000Z";
+      storage.db
+        .prepare(
+          `INSERT INTO knowledge_entries (
+             id, kind, title, content, subject_id, status,
+             confirmed_by_user, confidence, participant_ids_json, evidence_ids_json, metadata_json,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "dec_sql_1",
+          "decision",
+          "Ship Local SQLite v4",
+          "Keep encrypted SQLite vault as source of truth.",
+          "self",
+          "active",
+          0,
+          0.95,
+          "[]",
+          "[]",
+          "{}",
+          nowIso,
+          nowIso,
+        );
+
+      const service = new BrainWorkerMemoryExplorerService({
+        getStorage: () => storage,
+        getSearchIndex: () => searchIndex,
+        getSqliteDb: () => storage.db,
+        getAuthority: () =>
+          evaluateVaultWriteAuthority({
+            boundUserId: "user_sql",
+            leaseMode: "active_self",
+            vaultLocked: false,
+            signedOutLocked: false,
+            deviceSwitchReadOnly: false,
+          }),
+      });
+
+      const editRes = await service.mutate({
+        action: "edit",
+        targetKind: "decision",
+        targetId: "dec_sql_1",
+        patch: { title: "Ship Encrypted SQLite v4", confirmedByUser: true },
+      });
+      expect(editRes.revisionId).toBeTruthy();
+
+      await service.mutate({
+        action: "link_organizer_item",
+        memoryKind: "decision",
+        memoryId: "dec_sql_1",
+        organizerItemType: "task",
+        organizerItemId: "task_sql_1",
+        organizerItemTitle: "Verify SQLite v4",
+      });
+
+      const browseDecisions = await service.browse({ scope: "decisions" });
+      expect(browseDecisions.knowledgeEntries).toHaveLength(1);
+      expect(browseDecisions.knowledgeEntries?.[0]?.title).toBe("Ship Encrypted SQLite v4");
+      expect(browseDecisions.knowledgeEntries?.[0]?.organizerLinks).toHaveLength(1);
+      expect(browseDecisions.revisions?.length).toBeGreaterThanOrEqual(2);
+
+      // Undo the link and then undo the edit -> restores original title
+      await service.mutate({ action: "undo_revision" });
+      await service.mutate({ action: "undo_revision" });
+      const afterUndo = await service.browse({ scope: "decisions" });
+      expect(afterUndo.knowledgeEntries?.[0]?.title).toBe("Ship Local SQLite v4");
+      expect(afterUndo.knowledgeEntries?.[0]?.organizerLinks).toHaveLength(0);
+    } finally {
+      storage.close();
+    }
+
+    const openExportRes = await exportOpenVaultFromWorker({
+      dbPath,
+      encryptionKeyHexOrBuffer: dekHex,
+      vaultId: "vault-v4-test",
+      outputDir: exportDir,
+    });
+    expect(openExportRes.ok).toBe(true);
+    expect(openExportRes.v4Counts.knowledgeEntries).toBe(1);
+    expect(openExportRes.v4Counts.memoryRevisions).toBe(2);
   });
 });

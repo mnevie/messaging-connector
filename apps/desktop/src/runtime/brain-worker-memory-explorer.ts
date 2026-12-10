@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import type Database from "better-sqlite3-multiple-ciphers";
+import { z } from "zod";
 import {
   LocalHybridSearchEngine,
   frameUntrustedEvidence,
@@ -9,19 +10,21 @@ import {
   D22ReassessmentService,
   ForgetWithSuppressionService,
 } from "@mnevie/brain-memory";
-import type {
-  BrainStoragePort,
-  EmbeddingPort,
-  InferencePort,
-  OrganizerPort,
-  SearchDocumentKind,
-  SearchIndexPort,
-  StoredEvidenceRecord,
-  VaultEpisode,
-  VaultFact,
-  VaultPerson,
-  VaultPreference,
-  VaultRoutine,
+import {
+  SearchDocumentKindSchema,
+  type BrainStoragePort,
+  type EmbeddingPort,
+  type InferencePort,
+  type OrganizerPort,
+  type SearchDocumentKind,
+  type SearchIndexPort,
+  type StoredEvidenceRecord,
+  type VaultEpisode,
+  type VaultFact,
+  type VaultPerson,
+  type VaultPreference,
+  type VaultRoutine,
+  type VaultTombstone,
 } from "@mnevie/brain-ports";
 import {
   SqliteContextQueryAdapter,
@@ -29,18 +32,31 @@ import {
 } from "@mnevie/brain-storage-sqlite";
 import type {
   MemoryExplorerAttachmentMeta,
+  MemoryExplorerBrowseFilters,
   MemoryExplorerBrowseInput,
   MemoryExplorerBrowseResult,
+  MemoryExplorerConversationalPreview,
+  MemoryExplorerDecisionTraceView,
+  MemoryExplorerEditPatch,
+  MemoryExplorerEditableTargetKind,
   MemoryExplorerEpisodeView,
   MemoryExplorerEvidenceView,
   MemoryExplorerFactView,
+  MemoryExplorerKnowledgeEntryView,
+  MemoryExplorerKnowledgeKind,
+  MemoryExplorerKnowledgeStatus,
+  MemoryExplorerLinkMemoryKind,
+  MemoryExplorerLinkRole,
   MemoryExplorerMutateInput,
   MemoryExplorerMutateResult,
+  MemoryExplorerOrganizerItemType,
+  MemoryExplorerOrganizerLinkView,
   MemoryExplorerPersonView,
   MemoryExplorerPlaceView,
   MemoryExplorerPreferenceView,
   MemoryExplorerProvenanceInput,
   MemoryExplorerProvenanceResult,
+  MemoryExplorerRevisionView,
   MemoryExplorerRoutineView,
   MemoryExplorerScope,
   MemoryExplorerSearchHitView,
@@ -134,13 +150,358 @@ export function assertVaultWritable(authority: MemoryExplorerWriteAuthority): vo
   throw Object.assign(new Error(authority.reasonLabel), { code: errorCode });
 }
 
+export type VaultKnowledgeKind = MemoryExplorerKnowledgeKind;
+export type VaultKnowledgeStatus = MemoryExplorerKnowledgeStatus;
+export type OrganizerItemType = MemoryExplorerOrganizerItemType;
+
+export interface KnowledgeEntryRecord {
+  id: string;
+  kind: VaultKnowledgeKind;
+  title: string;
+  content: string;
+  subjectId: string;
+  status: VaultKnowledgeStatus;
+  effectiveFrom?: string | null;
+  effectiveUntil?: string | null;
+  authoredBy?: string | null;
+  confirmedByUser: boolean;
+  confirmedAt?: string | null;
+  supersededById?: string | null;
+  supersedesId?: string | null;
+  decisionId?: string | null;
+  confidence: number;
+  participantIds: string[];
+  evidenceIds: string[];
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryOrganizerLinkRecord {
+  linkId: string;
+  memoryKind: MemoryExplorerLinkMemoryKind;
+  memoryId: string;
+  organizerItemType: OrganizerItemType;
+  organizerItemId: string;
+  organizerItemTitle?: string | null;
+  linkRole: MemoryExplorerLinkRole;
+  createdBy: "user" | "pipeline" | "mobile_capture";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type MemoryRevisionOperation =
+  | "edit"
+  | "merge"
+  | "supersede"
+  | "link"
+  | "unlink"
+  | "conversational_edit"
+  | "confirm"
+  | "forget"
+  | "retract";
+
+export interface MemoryRevisionRecord {
+  revisionId: string;
+  targetKind: string;
+  targetId: string;
+  operation: MemoryRevisionOperation;
+  beforeSnapshotJson: string;
+  afterSnapshotJson: string;
+  undoneAt?: string | null;
+  createdAt: string;
+}
+
+export interface CompactionCheckpointRecord {
+  scopeKey: string;
+  lastCompactedPeriodKey?: string | null;
+  oldestEvidenceAt?: string | null;
+  newestEvidenceAt?: string | null;
+  compactedWindowCount: number;
+  status: "idle" | "running" | "completed" | "paused" | "failed" | string;
+  updatedAt: string;
+}
+
+export interface V4BrainStoragePortExtension {
+  knowledgeEntries?: {
+    upsert(record: KnowledgeEntryRecord): Promise<KnowledgeEntryRecord>;
+    get(id: string): Promise<KnowledgeEntryRecord | null>;
+    list(filter?: {
+      kind?: VaultKnowledgeKind;
+      status?: VaultKnowledgeStatus;
+      subjectId?: string;
+      decisionId?: string;
+      supersededById?: string;
+      supersedesId?: string;
+      confirmedByUser?: boolean;
+      includeSuperseded?: boolean;
+      limit?: number;
+    }): Promise<KnowledgeEntryRecord[]>;
+    delete(id: string): Promise<boolean>;
+  };
+  memoryOrganizerLinks?: {
+    upsert(record: MemoryOrganizerLinkRecord): Promise<MemoryOrganizerLinkRecord>;
+    get(linkId: string): Promise<MemoryOrganizerLinkRecord | null>;
+    list(filter?: {
+      memoryKind?: MemoryExplorerLinkMemoryKind;
+      memoryId?: string;
+      organizerItemType?: OrganizerItemType;
+      organizerItemId?: string;
+      linkRole?: MemoryExplorerLinkRole;
+      limit?: number;
+    }): Promise<MemoryOrganizerLinkRecord[]>;
+    delete(linkId: string): Promise<boolean>;
+    deleteByOrganizerItem?(organizerItemType: OrganizerItemType, organizerItemId: string): Promise<number>;
+    deleteByMemory?(memoryKind: MemoryExplorerLinkMemoryKind, memoryId: string): Promise<number>;
+  };
+  memoryRevisions?: {
+    append(record: MemoryRevisionRecord): Promise<MemoryRevisionRecord>;
+    upsert?(record: MemoryRevisionRecord): Promise<MemoryRevisionRecord>;
+    get(revisionId: string): Promise<MemoryRevisionRecord | null>;
+    list(filter?: {
+      targetKind?: string;
+      targetId?: string;
+      operation?: MemoryRevisionOperation;
+      includeUndone?: boolean;
+      limit?: number;
+    }): Promise<MemoryRevisionRecord[]>;
+    markUndone?(revisionId: string, undoneAt: string): Promise<MemoryRevisionRecord | null>;
+  };
+  compactionCheckpoints?: {
+    upsert(record: CompactionCheckpointRecord): Promise<CompactionCheckpointRecord>;
+    get(scopeKey: string): Promise<CompactionCheckpointRecord | null>;
+    list(): Promise<CompactionCheckpointRecord[]>;
+  };
+}
+
+export interface V4BrainContextQueryExtension {
+  listKnowledgeEntries?(filter?: {
+    kind?: VaultKnowledgeKind;
+    decisionId?: string;
+    includeSuperseded?: boolean;
+    limit?: number;
+  }): Promise<KnowledgeEntryRecord[]>;
+  listMemoryOrganizerLinks?(filter?: {
+    memoryKind?: MemoryExplorerLinkMemoryKind;
+    memoryId?: string;
+    organizerItemType?: OrganizerItemType;
+    organizerItemId?: string;
+    limit?: number;
+  }): Promise<MemoryOrganizerLinkRecord[]>;
+  queryDecisionTrace?(params?: {
+    decisionId?: string;
+    query?: string;
+    subjectId?: string;
+    includeSuperseded?: boolean;
+    limit?: number;
+  }): Promise<{
+    decisions: Array<{
+      decision: KnowledgeEntryRecord;
+      rationale: KnowledgeEntryRecord[];
+      constraints: KnowledgeEntryRecord[];
+      alternatives: KnowledgeEntryRecord[];
+      outcomes: KnowledgeEntryRecord[];
+      supersessionChain: KnowledgeEntryRecord[];
+      replacedBy: KnowledgeEntryRecord | null;
+      supersedes: KnowledgeEntryRecord | null;
+      linkedOrganizerItems: MemoryOrganizerLinkRecord[];
+    }>;
+    undone: {
+      openQuestions: KnowledgeEntryRecord[];
+      activeCommitments: KnowledgeEntryRecord[];
+      unresolvedGoals: KnowledgeEntryRecord[];
+    };
+    linkedOrganizerItems: MemoryOrganizerLinkRecord[];
+    totalMatchedDecisions: number;
+  } | null>;
+}
+
+export interface V4HistoricalCompactionPort {
+  compactHistoricalWindows?(options?: {
+    nowMs?: number;
+    scopeKey?: string;
+    granularities?: readonly ("monthly" | "quarterly" | "yearly")[];
+    maxPeriodsPerRun?: number;
+    consolidateFineGrainedSummaries?: boolean;
+    dryRun?: boolean;
+  }): Promise<{
+    scopeKey: string;
+    status: "completed" | "skipped_paused" | "no_eligible_periods";
+    compactedPeriodKeys: string[];
+    compactedWindowCount: number;
+    checkpoint?: CompactionCheckpointRecord | null;
+  }>;
+  compactHistoricalPeriods?(input?: {
+    nowIso?: string;
+    maxPeriods?: number;
+    horizonDays?: number;
+  }): Promise<{
+    compactedCount: number;
+    lastCompactedPeriodKey?: string | null;
+    summaryIds?: string[];
+  }>;
+}
+
+export interface CompactionSchedulerTickInput {
+  pauseMode: "active" | "paused_processing" | "paused_all";
+  onBattery: boolean;
+  lowDiskSpace: boolean;
+  liveQueued: number;
+  backfillQueued: number;
+  storage: BrainStoragePort;
+  compactionService?: V4HistoricalCompactionPort;
+  sqliteDb?: Database.Database | null;
+  now?: () => number;
+}
+
+export interface CompactionSchedulerTickResult {
+  executed: boolean;
+  skippedReason?:
+    | "paused"
+    | "on_battery"
+    | "low_disk_space"
+    | "higher_priority_lane_busy"
+    | "service_unavailable";
+  compactedCount: number;
+  checkpoint?: CompactionCheckpointRecord | null;
+}
+
+/**
+ * P3 Background Multi-Year Historical Compaction tick helper.
+ * Strictly yields to live and 14-day backfill lanes, pause modes, battery, and low-disk guards.
+ */
+export async function runCompactionSchedulerTick(
+  input: CompactionSchedulerTickInput,
+): Promise<CompactionSchedulerTickResult> {
+  if (input.pauseMode !== "active") {
+    return { executed: false, skippedReason: "paused", compactedCount: 0 };
+  }
+  if (input.onBattery) {
+    return { executed: false, skippedReason: "on_battery", compactedCount: 0 };
+  }
+  if (input.lowDiskSpace) {
+    return { executed: false, skippedReason: "low_disk_space", compactedCount: 0 };
+  }
+  if (input.liveQueued > 0 || input.backfillQueued > 0) {
+    return { executed: false, skippedReason: "higher_priority_lane_busy", compactedCount: 0 };
+  }
+  if (!input.compactionService) {
+    return { executed: false, skippedReason: "service_unavailable", compactedCount: 0 };
+  }
+
+  const nowMs = (input.now ?? (() => Date.now()))();
+  const nowIso = new Date(nowMs).toISOString();
+  let compactedDelta = 0;
+  let lastPeriod: string | null = null;
+  let serviceCheckpoint: CompactionCheckpointRecord | null = null;
+
+  if (input.compactionService.compactHistoricalWindows) {
+    const res = await input.compactionService.compactHistoricalWindows({
+      nowMs,
+      scopeKey: "global_historical",
+    });
+    compactedDelta = res.compactedWindowCount;
+    lastPeriod = res.compactedPeriodKeys[res.compactedPeriodKeys.length - 1] ?? null;
+    serviceCheckpoint = res.checkpoint ?? null;
+  } else if (input.compactionService.compactHistoricalPeriods) {
+    const res = await input.compactionService.compactHistoricalPeriods({ nowIso });
+    compactedDelta = res.compactedCount;
+    lastPeriod = res.lastCompactedPeriodKey ?? null;
+  }
+
+  if (serviceCheckpoint) {
+    return {
+      executed: true,
+      compactedCount: compactedDelta,
+      checkpoint: serviceCheckpoint,
+    };
+  }
+
+  const ext = input.storage as BrainStoragePort & V4BrainStoragePortExtension;
+  let prevCheckpoint: CompactionCheckpointRecord | null = null;
+  if (ext.compactionCheckpoints) {
+    prevCheckpoint = await ext.compactionCheckpoints.get("global_historical");
+  } else if (input.sqliteDb && hasSqliteTable(input.sqliteDb, "compaction_checkpoints")) {
+    const row = input.sqliteDb
+      .prepare("SELECT * FROM compaction_checkpoints WHERE scope_key = ?")
+      .get("global_historical") as
+      | {
+          scope_key: string;
+          last_compacted_period_key: string | null;
+          oldest_evidence_at: string | null;
+          newest_evidence_at: string | null;
+          compacted_window_count: number;
+          status: string;
+          updated_at: string;
+        }
+      | undefined;
+    if (row) {
+      prevCheckpoint = {
+        scopeKey: row.scope_key,
+        lastCompactedPeriodKey: row.last_compacted_period_key,
+        oldestEvidenceAt: row.oldest_evidence_at,
+        newestEvidenceAt: row.newest_evidence_at,
+        compactedWindowCount: row.compacted_window_count,
+        status: row.status,
+        updatedAt: row.updated_at,
+      };
+    }
+  }
+
+  let checkpoint: CompactionCheckpointRecord = {
+    scopeKey: "global_historical",
+    lastCompactedPeriodKey: lastPeriod ?? prevCheckpoint?.lastCompactedPeriodKey ?? null,
+    oldestEvidenceAt: prevCheckpoint?.oldestEvidenceAt ?? null,
+    newestEvidenceAt: prevCheckpoint?.newestEvidenceAt ?? null,
+    compactedWindowCount: (prevCheckpoint?.compactedWindowCount ?? 0) + compactedDelta,
+    status: "idle",
+    updatedAt: nowIso,
+  };
+
+  if (ext.compactionCheckpoints) {
+    checkpoint = await ext.compactionCheckpoints.upsert(checkpoint);
+  } else if (input.sqliteDb && hasSqliteTable(input.sqliteDb, "compaction_checkpoints")) {
+    input.sqliteDb
+      .prepare(
+        `INSERT INTO compaction_checkpoints (
+           scope_key, last_compacted_period_key, oldest_evidence_at, newest_evidence_at,
+           compacted_window_count, status, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(scope_key) DO UPDATE SET
+           last_compacted_period_key = excluded.last_compacted_period_key,
+           oldest_evidence_at = excluded.oldest_evidence_at,
+           newest_evidence_at = excluded.newest_evidence_at,
+           compacted_window_count = excluded.compacted_window_count,
+           status = excluded.status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        checkpoint.scopeKey,
+        checkpoint.lastCompactedPeriodKey ?? null,
+        checkpoint.oldestEvidenceAt ?? null,
+        checkpoint.newestEvidenceAt ?? null,
+        checkpoint.compactedWindowCount,
+        checkpoint.status,
+        checkpoint.updatedAt,
+      );
+  }
+
+  return {
+    executed: true,
+    compactedCount: compactedDelta,
+    checkpoint,
+  };
+}
+
 export interface BrainWorkerMemoryExplorerDeps {
   getStorage: () => BrainStoragePort;
   getSearchIndex: () => SearchIndexPort;
   getSqliteDb?: () => Database.Database | null;
   getOrganizer?: () => OrganizerPort | undefined;
+  getContextQueries?: () => V4BrainContextQueryExtension | undefined;
   getEmbeddingPort?: () => EmbeddingPort | undefined;
   getInferencePort?: () => InferencePort | undefined;
+  getCompactionService?: () => V4HistoricalCompactionPort | undefined;
   isOnlineAndAuthenticated?: () => boolean;
   getAuthority: () => MemoryExplorerWriteAuthority;
   onProfileMutated?: () => void;
@@ -197,29 +558,110 @@ function formatRoutineClaim(routine: VaultRoutine): string {
   return `User routine: ${routine.title} (${routine.cadence})`;
 }
 
+const KNOWLEDGE_KIND_SET: ReadonlySet<string> = new Set<VaultKnowledgeKind>([
+  "goal",
+  "constraint",
+  "alternative",
+  "decision",
+  "rationale",
+  "outcome",
+  "commitment",
+  "open_question",
+]);
+
+const DECISION_SCOPE_KINDS: ReadonlyArray<VaultKnowledgeKind> = [
+  "decision",
+  "rationale",
+  "alternative",
+  "outcome",
+];
+
+const GOAL_SCOPE_KINDS: ReadonlyArray<VaultKnowledgeKind> = [
+  "goal",
+  "constraint",
+  "commitment",
+  "open_question",
+];
+
+function isKnowledgeKind(value: string): value is VaultKnowledgeKind {
+  return KNOWLEDGE_KIND_SET.has(value);
+}
+
+function resolveSafeSearchDocKind(preferred: string): SearchDocumentKind {
+  if (SearchDocumentKindSchema.safeParse(preferred).success) {
+    return preferred as SearchDocumentKind;
+  }
+  return "summary";
+}
+
 function mapScopeToSearchKinds(
   scope?: MemoryExplorerScope | "all",
-): SearchDocumentKind[] | undefined {
+): { kinds?: SearchDocumentKind[]; knowledgeKinds?: VaultKnowledgeKind[] } {
   switch (scope) {
     case undefined:
     case "all":
-      return undefined;
+    case "links":
+      return {};
     case "timeline":
-      return ["episode", "summary"];
+      return { kinds: ["episode", "summary"] };
     case "people":
-      return ["person"];
+      return { kinds: ["person"] };
     case "places":
-      return ["fact", "episode"];
+      return { kinds: ["fact", "episode"] };
     case "facts":
-      return ["fact"];
+      return { kinds: ["fact"] };
     case "preferences":
-      return ["preference"];
+      return { kinds: ["preference"] };
     case "routines":
-      return ["routine"];
+      return { kinds: ["routine"] };
     case "evidence":
-      return ["evidence"];
+      return { kinds: ["evidence"] };
+    case "decisions": {
+      const native = DECISION_SCOPE_KINDS.filter((k) => SearchDocumentKindSchema.safeParse(k).success);
+      return {
+        ...(native.length === DECISION_SCOPE_KINDS.length
+          ? { kinds: native as unknown as SearchDocumentKind[] }
+          : {}),
+        knowledgeKinds: [...DECISION_SCOPE_KINDS],
+      };
+    }
+    case "goals": {
+      const native = GOAL_SCOPE_KINDS.filter((k) => SearchDocumentKindSchema.safeParse(k).success);
+      return {
+        ...(native.length === GOAL_SCOPE_KINDS.length
+          ? { kinds: native as unknown as SearchDocumentKind[] }
+          : {}),
+        knowledgeKinds: [...GOAL_SCOPE_KINDS],
+      };
+    }
   }
 }
+
+const ConversationalEditProposalSchema = z.object({
+  operation: z.enum(["edit", "supersede", "retract", "confirm"]).default("edit"),
+  explanation: z.string().min(1),
+  confidence: z.number().min(0).max(1).default(0.85),
+  patch: z
+    .object({
+      title: z.string().optional(),
+      content: z.string().optional(),
+      summary: z.string().optional(),
+      predicate: z.string().optional(),
+      objectValue: z.string().optional(),
+      category: z.string().optional(),
+      key: z.string().optional(),
+      value: z.string().optional(),
+      cadence: z.string().optional(),
+      active: z.boolean().optional(),
+      status: z
+        .enum(["active", "superseded", "resolved", "completed", "abandoned", "retracted"])
+        .optional(),
+      effectiveFrom: z.string().nullable().optional(),
+      effectiveUntil: z.string().nullable().optional(),
+      confirmedByUser: z.boolean().optional(),
+    })
+    .default({}),
+});
 
 function parseEvidencePayload(payloadJson: string): {
   text: string;
@@ -329,6 +771,9 @@ function humanizePlaceName(entityId: string): string {
 export class BrainWorkerMemoryExplorerService {
   private readonly deps: BrainWorkerMemoryExplorerDeps;
   private readonly nowFn: () => number;
+  private readonly fallbackKnowledge = new Map<string, KnowledgeEntryRecord>();
+  private readonly fallbackLinks = new Map<string, MemoryOrganizerLinkRecord>();
+  private readonly fallbackRevisions = new Map<string, MemoryRevisionRecord>();
 
   constructor(deps: BrainWorkerMemoryExplorerDeps) {
     this.deps = deps;
@@ -337,6 +782,774 @@ export class BrainWorkerMemoryExplorerService {
 
   getAuthority(): MemoryExplorerWriteAuthority {
     return this.deps.getAuthority();
+  }
+
+  private getExtendedStorage(): BrainStoragePort & V4BrainStoragePortExtension {
+    return this.deps.getStorage() as BrainStoragePort & V4BrainStoragePortExtension;
+  }
+
+  private parseJsonArray(raw: string | null | undefined): string[] {
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private parseJsonRecord(raw: string | null | undefined): Record<string, unknown> {
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private rowToKnowledgeEntry(row: Record<string, unknown>): KnowledgeEntryRecord {
+    return {
+      id: String(row["id"]),
+      kind: String(row["kind"]) as VaultKnowledgeKind,
+      title: String(row["title"] ?? ""),
+      content: String(row["content"] ?? ""),
+      subjectId: String(row["subject_id"] ?? "self"),
+      status: String(row["status"] ?? "active") as VaultKnowledgeStatus,
+      effectiveFrom: typeof row["effective_from"] === "string" ? row["effective_from"] : null,
+      effectiveUntil: typeof row["effective_until"] === "string" ? row["effective_until"] : null,
+      authoredBy: typeof row["authored_by"] === "string" ? row["authored_by"] : null,
+      confirmedByUser: Boolean(Number(row["confirmed_by_user"] ?? 0)),
+      confirmedAt: typeof row["confirmed_at"] === "string" ? row["confirmed_at"] : null,
+      supersededById:
+        typeof row["superseded_by_id"] === "string" ? row["superseded_by_id"] : null,
+      supersedesId: typeof row["supersedes_id"] === "string" ? row["supersedes_id"] : null,
+      decisionId: typeof row["decision_id"] === "string" ? row["decision_id"] : null,
+      confidence: Number(row["confidence"] ?? 0.85),
+      participantIds: this.parseJsonArray(row["participant_ids_json"] as string | undefined),
+      evidenceIds: this.parseJsonArray(row["evidence_ids_json"] as string | undefined),
+      metadata: this.parseJsonRecord(row["metadata_json"] as string | undefined),
+      createdAt: String(row["created_at"]),
+      updatedAt: String(row["updated_at"]),
+    };
+  }
+
+  private rowToOrganizerLink(row: Record<string, unknown>): MemoryOrganizerLinkRecord {
+    return {
+      linkId: String(row["link_id"]),
+      memoryKind: String(row["memory_kind"]) as MemoryExplorerLinkMemoryKind,
+      memoryId: String(row["memory_id"]),
+      organizerItemType: String(row["organizer_item_type"]) as OrganizerItemType,
+      organizerItemId: String(row["organizer_item_id"]),
+      organizerItemTitle:
+        typeof row["organizer_item_title"] === "string" ? row["organizer_item_title"] : null,
+      linkRole: String(row["link_role"] ?? "research") as MemoryExplorerLinkRole,
+      createdBy: String(row["created_by"] ?? "user") as "user" | "pipeline" | "mobile_capture",
+      createdAt: String(row["created_at"]),
+      updatedAt: String(row["updated_at"]),
+    };
+  }
+
+  private rowToRevision(row: Record<string, unknown>): MemoryRevisionRecord {
+    return {
+      revisionId: String(row["revision_id"]),
+      targetKind: String(row["target_kind"]),
+      targetId: String(row["target_id"]),
+      operation: String(row["operation"]) as MemoryRevisionOperation,
+      beforeSnapshotJson: String(row["before_snapshot_json"]),
+      afterSnapshotJson: String(row["after_snapshot_json"]),
+      undoneAt: typeof row["undone_at"] === "string" ? row["undone_at"] : null,
+      createdAt: String(row["created_at"]),
+    };
+  }
+
+  private async getKnowledgeEntry(id: string): Promise<KnowledgeEntryRecord | null> {
+    const ext = this.getExtendedStorage();
+    if (ext.knowledgeEntries) {
+      return ext.knowledgeEntries.get(id);
+    }
+    const db = this.deps.getSqliteDb?.() ?? null;
+    if (db && hasSqliteTable(db, "knowledge_entries")) {
+      const row = db
+        .prepare("SELECT * FROM knowledge_entries WHERE id = ?")
+        .get(id) as Record<string, unknown> | undefined;
+      return row ? this.rowToKnowledgeEntry(row) : null;
+    }
+    return this.fallbackKnowledge.get(id) ?? null;
+  }
+
+  private async listKnowledgeEntries(filter?: {
+    kind?: VaultKnowledgeKind;
+    status?: VaultKnowledgeStatus;
+    decisionId?: string;
+    includeSuperseded?: boolean;
+    limit?: number;
+  }): Promise<KnowledgeEntryRecord[]> {
+    const ext = this.getExtendedStorage();
+    if (ext.knowledgeEntries) {
+      return ext.knowledgeEntries.list({
+        ...filter,
+        includeSuperseded: filter?.includeSuperseded ?? true,
+      });
+    }
+    const db = this.deps.getSqliteDb?.() ?? null;
+    let items: KnowledgeEntryRecord[];
+    if (db && hasSqliteTable(db, "knowledge_entries")) {
+      const rows = db
+        .prepare("SELECT * FROM knowledge_entries ORDER BY updated_at DESC, id ASC")
+        .all() as Record<string, unknown>[];
+      items = rows.map((r) => this.rowToKnowledgeEntry(r));
+    } else {
+      items = Array.from(this.fallbackKnowledge.values());
+    }
+    if (filter?.kind) items = items.filter((i) => i.kind === filter.kind);
+    if (filter?.status) items = items.filter((i) => i.status === filter.status);
+    if (filter?.decisionId) items = items.filter((i) => i.decisionId === filter.decisionId);
+    items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+    return filter?.limit ? items.slice(0, filter.limit) : items;
+  }
+
+  private async upsertKnowledgeEntry(entry: KnowledgeEntryRecord): Promise<KnowledgeEntryRecord> {
+    const ext = this.getExtendedStorage();
+    if (ext.knowledgeEntries) {
+      return ext.knowledgeEntries.upsert(entry);
+    }
+    const db = this.deps.getSqliteDb?.() ?? null;
+    if (db && hasSqliteTable(db, "knowledge_entries")) {
+      db.prepare(
+        `INSERT INTO knowledge_entries (
+           id, kind, title, content, subject_id, status,
+           effective_from, effective_until, authored_by,
+           confirmed_by_user, confirmed_at, superseded_by_id, supersedes_id, decision_id,
+           confidence, participant_ids_json, evidence_ids_json, metadata_json,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           kind = excluded.kind,
+           title = excluded.title,
+           content = excluded.content,
+           subject_id = excluded.subject_id,
+           status = excluded.status,
+           effective_from = excluded.effective_from,
+           effective_until = excluded.effective_until,
+           authored_by = excluded.authored_by,
+           confirmed_by_user = excluded.confirmed_by_user,
+           confirmed_at = excluded.confirmed_at,
+           superseded_by_id = excluded.superseded_by_id,
+           supersedes_id = excluded.supersedes_id,
+           decision_id = excluded.decision_id,
+           confidence = excluded.confidence,
+           participant_ids_json = excluded.participant_ids_json,
+           evidence_ids_json = excluded.evidence_ids_json,
+           metadata_json = excluded.metadata_json,
+           updated_at = excluded.updated_at`,
+      ).run(
+        entry.id,
+        entry.kind,
+        entry.title,
+        entry.content,
+        entry.subjectId,
+        entry.status,
+        entry.effectiveFrom ?? null,
+        entry.effectiveUntil ?? null,
+        entry.authoredBy ?? null,
+        entry.confirmedByUser ? 1 : 0,
+        entry.confirmedAt ?? null,
+        entry.supersededById ?? null,
+        entry.supersedesId ?? null,
+        entry.decisionId ?? null,
+        entry.confidence,
+        JSON.stringify(entry.participantIds),
+        JSON.stringify(entry.evidenceIds),
+        JSON.stringify(entry.metadata ?? {}),
+        entry.createdAt,
+        entry.updatedAt,
+      );
+      return structuredClone(entry);
+    }
+    this.fallbackKnowledge.set(entry.id, structuredClone(entry));
+    return structuredClone(entry);
+  }
+
+  private async listOrganizerLinks(filter?: {
+    memoryKind?: MemoryExplorerLinkMemoryKind;
+    memoryId?: string;
+    organizerItemType?: OrganizerItemType;
+    organizerItemId?: string;
+    limit?: number;
+  }): Promise<MemoryOrganizerLinkRecord[]> {
+    const ext = this.getExtendedStorage();
+    if (ext.memoryOrganizerLinks) {
+      return ext.memoryOrganizerLinks.list(filter);
+    }
+    const db = this.deps.getSqliteDb?.() ?? null;
+    let items: MemoryOrganizerLinkRecord[];
+    if (db && hasSqliteTable(db, "memory_organizer_links")) {
+      const rows = db
+        .prepare("SELECT * FROM memory_organizer_links ORDER BY updated_at DESC, link_id ASC")
+        .all() as Record<string, unknown>[];
+      items = rows.map((r) => this.rowToOrganizerLink(r));
+    } else {
+      items = Array.from(this.fallbackLinks.values());
+    }
+    if (filter?.memoryKind) items = items.filter((l) => l.memoryKind === filter.memoryKind);
+    if (filter?.memoryId) items = items.filter((l) => l.memoryId === filter.memoryId);
+    if (filter?.organizerItemType) {
+      items = items.filter((l) => l.organizerItemType === filter.organizerItemType);
+    }
+    if (filter?.organizerItemId) {
+      items = items.filter((l) => l.organizerItemId === filter.organizerItemId);
+    }
+    items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.linkId.localeCompare(b.linkId));
+    return filter?.limit ? items.slice(0, filter.limit) : items;
+  }
+
+  private async getOrganizerLink(linkId: string): Promise<MemoryOrganizerLinkRecord | null> {
+    const ext = this.getExtendedStorage();
+    if (ext.memoryOrganizerLinks) {
+      return ext.memoryOrganizerLinks.get(linkId);
+    }
+    const db = this.deps.getSqliteDb?.() ?? null;
+    if (db && hasSqliteTable(db, "memory_organizer_links")) {
+      const row = db
+        .prepare("SELECT * FROM memory_organizer_links WHERE link_id = ?")
+        .get(linkId) as Record<string, unknown> | undefined;
+      return row ? this.rowToOrganizerLink(row) : null;
+    }
+    return this.fallbackLinks.get(linkId) ?? null;
+  }
+
+  private async upsertOrganizerLink(
+    record: MemoryOrganizerLinkRecord,
+  ): Promise<MemoryOrganizerLinkRecord> {
+    const existingAll = await this.listOrganizerLinks({
+      memoryKind: record.memoryKind,
+      memoryId: record.memoryId,
+      organizerItemType: record.organizerItemType,
+      organizerItemId: record.organizerItemId,
+    });
+    const duplicate = existingAll.find((l) => l.linkId !== record.linkId);
+    const effectiveRecord: MemoryOrganizerLinkRecord = duplicate
+      ? {
+          ...record,
+          linkId: duplicate.linkId,
+          createdAt: duplicate.createdAt,
+        }
+      : record;
+
+    const ext = this.getExtendedStorage();
+    if (ext.memoryOrganizerLinks) {
+      return ext.memoryOrganizerLinks.upsert(effectiveRecord);
+    }
+    const db = this.deps.getSqliteDb?.() ?? null;
+    if (db && hasSqliteTable(db, "memory_organizer_links")) {
+      db.prepare(
+        `INSERT INTO memory_organizer_links (
+           link_id, memory_kind, memory_id, organizer_item_type, organizer_item_id,
+           organizer_item_title, link_role, created_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(memory_kind, memory_id, organizer_item_type, organizer_item_id) DO UPDATE SET
+           organizer_item_title = excluded.organizer_item_title,
+           link_role = excluded.link_role,
+           updated_at = excluded.updated_at`,
+      ).run(
+        effectiveRecord.linkId,
+        effectiveRecord.memoryKind,
+        effectiveRecord.memoryId,
+        effectiveRecord.organizerItemType,
+        effectiveRecord.organizerItemId,
+        effectiveRecord.organizerItemTitle ?? null,
+        effectiveRecord.linkRole,
+        effectiveRecord.createdBy,
+        effectiveRecord.createdAt,
+        effectiveRecord.updatedAt,
+      );
+      return structuredClone(effectiveRecord);
+    }
+    this.fallbackLinks.set(effectiveRecord.linkId, structuredClone(effectiveRecord));
+    return structuredClone(effectiveRecord);
+  }
+
+  private async deleteOrganizerLink(linkId: string): Promise<boolean> {
+    const ext = this.getExtendedStorage();
+    if (ext.memoryOrganizerLinks) {
+      return ext.memoryOrganizerLinks.delete(linkId);
+    }
+    const db = this.deps.getSqliteDb?.() ?? null;
+    if (db && hasSqliteTable(db, "memory_organizer_links")) {
+      const info = db.prepare("DELETE FROM memory_organizer_links WHERE link_id = ?").run(linkId);
+      return info.changes > 0;
+    }
+    return this.fallbackLinks.delete(linkId);
+  }
+
+  private async recordRevision(params: {
+    targetKind: string;
+    targetId: string;
+    operation: MemoryRevisionOperation;
+    beforeSnapshot: unknown;
+    afterSnapshot: unknown;
+    nowIso: string;
+  }): Promise<MemoryRevisionRecord> {
+    const rev: MemoryRevisionRecord = {
+      revisionId: `rev_${crypto.randomUUID()}`,
+      targetKind: params.targetKind,
+      targetId: params.targetId,
+      operation: params.operation,
+      beforeSnapshotJson: JSON.stringify(params.beforeSnapshot),
+      afterSnapshotJson: JSON.stringify(params.afterSnapshot),
+      undoneAt: null,
+      createdAt: params.nowIso,
+    };
+    const ext = this.getExtendedStorage();
+    if (ext.memoryRevisions) {
+      if (typeof ext.memoryRevisions.append === "function") {
+        return ext.memoryRevisions.append(rev);
+      }
+      if (typeof ext.memoryRevisions.upsert === "function") {
+        return ext.memoryRevisions.upsert(rev);
+      }
+    }
+    const db = this.deps.getSqliteDb?.() ?? null;
+    if (db && hasSqliteTable(db, "memory_revisions")) {
+      db.prepare(
+        `INSERT INTO memory_revisions (
+           revision_id, target_kind, target_id, operation,
+           before_snapshot_json, after_snapshot_json, undone_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        rev.revisionId,
+        rev.targetKind,
+        rev.targetId,
+        rev.operation,
+        rev.beforeSnapshotJson,
+        rev.afterSnapshotJson,
+        null,
+        rev.createdAt,
+      );
+      return rev;
+    }
+    this.fallbackRevisions.set(rev.revisionId, structuredClone(rev));
+    return rev;
+  }
+
+  async listRevisions(limit = 30): Promise<MemoryExplorerRevisionView[]> {
+    const ext = this.getExtendedStorage();
+    let items: MemoryRevisionRecord[];
+    if (ext.memoryRevisions) {
+      items = await ext.memoryRevisions.list({ includeUndone: true, limit });
+    } else {
+      const db = this.deps.getSqliteDb?.() ?? null;
+      if (db && hasSqliteTable(db, "memory_revisions")) {
+        const rows = db
+          .prepare("SELECT * FROM memory_revisions ORDER BY created_at DESC, rowid DESC LIMIT ?")
+          .all(limit) as Record<string, unknown>[];
+        items = rows.map((r) => this.rowToRevision(r));
+      } else {
+        items = Array.from(this.fallbackRevisions.values());
+      }
+    }
+    return [...items]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.revisionId.localeCompare(a.revisionId))
+      .slice(0, limit)
+      .map((r) => ({
+        revisionId: r.revisionId,
+        targetKind: r.targetKind,
+        targetId: r.targetId,
+        operation: r.operation,
+        beforeSnapshotJson: r.beforeSnapshotJson,
+        afterSnapshotJson: r.afterSnapshotJson,
+        undoneAt: r.undoneAt ?? null,
+        createdAt: r.createdAt,
+      }));
+  }
+
+  private async markRevisionUndone(
+    revisionId: string,
+    undoneAt: string,
+  ): Promise<MemoryRevisionRecord | null> {
+    const ext = this.getExtendedStorage();
+    if (ext.memoryRevisions?.markUndone) {
+      return ext.memoryRevisions.markUndone(revisionId, undoneAt);
+    }
+    if (ext.memoryRevisions?.upsert) {
+      const existing = await ext.memoryRevisions.get(revisionId);
+      if (!existing) return null;
+      return ext.memoryRevisions.upsert({ ...existing, undoneAt });
+    }
+    const db = this.deps.getSqliteDb?.() ?? null;
+    if (db && hasSqliteTable(db, "memory_revisions")) {
+      db.prepare("UPDATE memory_revisions SET undone_at = ? WHERE revision_id = ?").run(
+        undoneAt,
+        revisionId,
+      );
+      const row = db
+        .prepare("SELECT * FROM memory_revisions WHERE revision_id = ?")
+        .get(revisionId) as Record<string, unknown> | undefined;
+      return row ? this.rowToRevision(row) : null;
+    }
+    const existing = this.fallbackRevisions.get(revisionId);
+    if (!existing) return null;
+    const updated = { ...existing, undoneAt };
+    this.fallbackRevisions.set(revisionId, updated);
+    return structuredClone(updated);
+  }
+
+  /**
+   * Lifecycle invariant: completing, archiving, or deleting an Organizer item NEVER deletes
+   * or mutates linked Vault research/memories or removes memory_organizer_links.
+   */
+  async reconcileOrganizerItemLifecycle(event: {
+    organizerItemType: OrganizerItemType;
+    organizerItemId: string;
+    lifecycleStatus: "completed" | "archived" | "deleted";
+    organizerItemTitle?: string | null;
+  }): Promise<{
+    preservedLinkCount: number;
+    preservedMemoryIds: string[];
+  }> {
+    const links = await this.listOrganizerLinks({
+      organizerItemType: event.organizerItemType,
+      organizerItemId: event.organizerItemId,
+    });
+    if (event.organizerItemTitle) {
+      const nowIso = new Date(this.nowFn()).toISOString();
+      for (const link of links) {
+        await this.upsertOrganizerLink({
+          ...link,
+          organizerItemTitle: event.organizerItemTitle,
+          updatedAt: nowIso,
+        });
+      }
+    }
+    return {
+      preservedLinkCount: links.length,
+      preservedMemoryIds: links.map((l) => l.memoryId),
+    };
+  }
+
+  async runCompactionTick(params: {
+    pauseMode: "active" | "paused_processing" | "paused_all";
+    onBattery: boolean;
+    lowDiskSpace: boolean;
+    liveQueued: number;
+    backfillQueued: number;
+  }): Promise<CompactionSchedulerTickResult> {
+    return runCompactionSchedulerTick({
+      ...params,
+      storage: this.deps.getStorage(),
+      compactionService: this.deps.getCompactionService?.(),
+      sqliteDb: this.deps.getSqliteDb?.() ?? null,
+      now: this.nowFn,
+    });
+  }
+
+  private toKnowledgeView(
+    entry: KnowledgeEntryRecord,
+    personMap: ReadonlyMap<string, VaultPerson>,
+    linksByMemoryKey: ReadonlyMap<string, MemoryExplorerOrganizerLinkView[]>,
+  ): MemoryExplorerKnowledgeEntryView {
+    return {
+      id: entry.id,
+      kind: entry.kind,
+      title: entry.title,
+      content: entry.content,
+      subjectId: entry.subjectId,
+      subjectLabel: this.resolveEntityLabel(entry.subjectId, personMap),
+      status: entry.status,
+      effectiveFrom: entry.effectiveFrom ?? null,
+      effectiveUntil: entry.effectiveUntil ?? null,
+      authoredBy: entry.authoredBy ?? null,
+      confirmedByUser: entry.confirmedByUser,
+      confirmedAt: entry.confirmedAt ?? null,
+      supersededById: entry.supersededById ?? null,
+      supersedesId: entry.supersedesId ?? null,
+      decisionId: entry.decisionId ?? null,
+      confidence: entry.confidence,
+      participantIds: [...entry.participantIds],
+      participantLabels: entry.participantIds.map((id) => this.resolveEntityLabel(id, personMap)),
+      evidenceIds: [...entry.evidenceIds],
+      metadata: { ...(entry.metadata ?? {}) },
+      organizerLinks: linksByMemoryKey.get(`${entry.kind}:${entry.id}`) ?? [],
+      createdAt: entry.createdAt,
+      updatedAt: entry.updatedAt,
+    };
+  }
+
+  private matchesFilters(
+    candidate: {
+      kind?: string;
+      status?: string;
+      confirmedByUser?: boolean;
+      effectiveFrom?: string | null;
+      effectiveUntil?: string | null;
+      occurredAt?: string | null;
+      links?: ReadonlyArray<MemoryExplorerOrganizerLinkView>;
+    },
+    filters?: MemoryExplorerBrowseFilters,
+  ): boolean {
+    if (!filters) {
+      return candidate.status !== "superseded" && candidate.status !== "retracted";
+    }
+    if (!filters.includeSuperseded && candidate.status === "superseded") {
+      return false;
+    }
+    if (candidate.status === "retracted" && filters.status !== "retracted") {
+      return false;
+    }
+    if (filters.status && filters.status !== "all" && candidate.status !== filters.status) {
+      return false;
+    }
+    if (filters.kind && filters.kind !== "all" && candidate.kind !== filters.kind) {
+      return false;
+    }
+    if (filters.confirmationStatus === "confirmed" && !candidate.confirmedByUser) {
+      return false;
+    }
+    if (filters.confirmationStatus === "unconfirmed" && candidate.confirmedByUser) {
+      return false;
+    }
+    const anchorDate =
+      candidate.effectiveFrom ?? candidate.occurredAt ?? candidate.effectiveUntil ?? null;
+    if (filters.effectiveFrom && anchorDate && anchorDate < filters.effectiveFrom) {
+      return false;
+    }
+    if (filters.effectiveUntil) {
+      const upperAnchor = candidate.effectiveUntil ?? candidate.effectiveFrom ?? candidate.occurredAt ?? null;
+      if (upperAnchor && upperAnchor > filters.effectiveUntil) {
+        return false;
+      }
+    }
+    if (filters.organizerItemId || filters.organizerItemType) {
+      const links = candidate.links ?? [];
+      const matched = links.some(
+        (l) =>
+          (!filters.organizerItemId || l.organizerItemId === filters.organizerItemId) &&
+          (!filters.organizerItemType || l.organizerItemType === filters.organizerItemType),
+      );
+      if (!matched) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private async upsertKnowledgeSearchDoc(entry: KnowledgeEntryRecord): Promise<void> {
+    const searchIndex = this.deps.getSearchIndex();
+    if (entry.status === "retracted" || entry.status === "superseded") {
+      await searchIndex.deleteDocument(entry.id);
+      return;
+    }
+    const text = `${entry.title}. ${entry.content}`;
+    await searchIndex.upsertDocument({
+      docId: entry.id,
+      kind: resolveSafeSearchDocKind(entry.kind),
+      title: entry.title,
+      text,
+      entityIds: [entry.subjectId, ...entry.participantIds],
+      provenanceIds: entry.evidenceIds,
+      occurredAt: entry.effectiveFrom ?? entry.updatedAt,
+      metadata: {
+        knowledgeKind: entry.kind,
+        status: entry.status,
+      },
+      embedding: await this.embedSafe(text),
+    });
+  }
+
+  private async buildLinksByMemoryKey(
+    allLinks?: readonly MemoryOrganizerLinkRecord[],
+  ): Promise<{
+    allViews: MemoryExplorerOrganizerLinkView[];
+    byMemoryKey: Map<string, MemoryExplorerOrganizerLinkView[]>;
+  }> {
+    const rawLinks = allLinks ?? (await this.listOrganizerLinks({ limit: 500 }));
+    const allViews: MemoryExplorerOrganizerLinkView[] = rawLinks.map((l) => ({
+      linkId: l.linkId,
+      memoryKind: l.memoryKind,
+      memoryId: l.memoryId,
+      organizerItemType: l.organizerItemType,
+      organizerItemId: l.organizerItemId,
+      organizerItemTitle: l.organizerItemTitle ?? null,
+      linkRole: l.linkRole,
+      createdBy: l.createdBy,
+      createdAt: l.createdAt,
+      updatedAt: l.updatedAt,
+    }));
+    const byMemoryKey = new Map<string, MemoryExplorerOrganizerLinkView[]>();
+    for (const v of allViews) {
+      const key = `${v.memoryKind}:${v.memoryId}`;
+      const list = byMemoryKey.get(key) ?? [];
+      list.push(v);
+      byMemoryKey.set(key, list);
+    }
+    return { allViews, byMemoryKey };
+  }
+
+  async getDecisionTrace(decisionId: string): Promise<MemoryExplorerDecisionTraceView> {
+    const [allEntries, personMap, linkBundle] = await Promise.all([
+      this.listKnowledgeEntries({ limit: 500 }),
+      this.resolvePersonMap(),
+      this.buildLinksByMemoryKey(),
+    ]);
+
+    const contextQueries = this.deps.getContextQueries?.();
+    if (contextQueries?.queryDecisionTrace) {
+      const native = await contextQueries.queryDecisionTrace({
+        decisionId,
+        includeSuperseded: true,
+      });
+      const entry = native?.decisions?.[0] ?? null;
+      if (native && entry) {
+        const toView = (e: KnowledgeEntryRecord) =>
+          this.toKnowledgeView(e, personMap, linkBundle.byMemoryKey);
+        const decisionView = toView(entry.decision);
+        const rationale = entry.rationale.map(toView);
+        const constraints = entry.constraints.map(toView);
+        const alternatives = entry.alternatives.map(toView);
+        const outcomes = entry.outcomes.map(toView);
+        const chain = entry.supersessionChain.map(toView);
+        const replaces = entry.supersedes ? [toView(entry.supersedes)] : [];
+        const replacedBy = entry.replacedBy ? [toView(entry.replacedBy)] : [];
+        const openQuestions = native.undone.openQuestions.map(toView);
+        const unresolvedCommitments = native.undone.activeCommitments.map(toView);
+        const unresolvedGoals = native.undone.unresolvedGoals.map(toView);
+        const linkedOrganizerItems = entry.linkedOrganizerItems.map((l) => ({
+          linkId: l.linkId,
+          memoryKind: l.memoryKind,
+          memoryId: l.memoryId,
+          organizerItemType: l.organizerItemType,
+          organizerItemId: l.organizerItemId,
+          organizerItemTitle: l.organizerItemTitle ?? null,
+          linkRole: l.linkRole,
+          createdBy: l.createdBy,
+          createdAt: l.createdAt,
+          updatedAt: l.updatedAt,
+        }));
+        const evSet = new Set<string>(decisionView.evidenceIds);
+        for (const group of [rationale, constraints, alternatives, outcomes]) {
+          for (const item of group) {
+            for (const eid of item.evidenceIds) evSet.add(eid);
+          }
+        }
+        return {
+          decisionId: decisionView.id,
+          whatWasDecided: decisionView,
+          why: { rationale, constraints, alternatives },
+          outcomes,
+          whatReplacedIt: { replaces, replacedBy, chain },
+          whatRemainsUndone: { openQuestions, unresolvedCommitments, unresolvedGoals },
+          linkedOrganizerItems,
+          evidenceIds: [...evSet],
+        };
+      }
+    }
+
+    const byId = new Map(allEntries.map((e) => [e.id, e]));
+    let rootEntry = byId.get(decisionId) ?? null;
+    if (rootEntry && rootEntry.kind !== "decision" && rootEntry.decisionId) {
+      rootEntry = byId.get(rootEntry.decisionId) ?? rootEntry;
+    }
+    const resolvedId = rootEntry?.id ?? decisionId;
+
+    // Traverse supersession chain backwards and forwards safely (cycle-guarded)
+    const replaces: KnowledgeEntryRecord[] = [];
+    const seenBack = new Set<string>([resolvedId]);
+    let cursorBack = rootEntry?.supersedesId ?? null;
+    while (cursorBack && !seenBack.has(cursorBack)) {
+      seenBack.add(cursorBack);
+      const prev = byId.get(cursorBack) ?? allEntries.find((e) => e.supersededById === cursorBack);
+      if (!prev) break;
+      replaces.unshift(prev);
+      cursorBack = prev.supersedesId ?? null;
+    }
+    if (replaces.length === 0) {
+      for (const e of allEntries) {
+        if (e.supersededById === resolvedId && !seenBack.has(e.id)) {
+          replaces.push(e);
+        }
+      }
+    }
+
+    const replacedBy: KnowledgeEntryRecord[] = [];
+    const seenFwd = new Set<string>([resolvedId]);
+    let cursorFwd = rootEntry?.supersededById ?? null;
+    while (cursorFwd && !seenFwd.has(cursorFwd)) {
+      seenFwd.add(cursorFwd);
+      const next = byId.get(cursorFwd);
+      if (!next) break;
+      replacedBy.push(next);
+      cursorFwd = next.supersededById ?? null;
+    }
+    if (replacedBy.length === 0) {
+      for (const e of allEntries) {
+        if (e.supersedesId === resolvedId && !seenFwd.has(e.id)) {
+          replacedBy.push(e);
+        }
+      }
+    }
+
+    const chainEntries = [
+      ...replaces,
+      ...(rootEntry ? [rootEntry] : []),
+      ...replacedBy,
+    ];
+    const chainIds = new Set(chainEntries.map((e) => e.id));
+    const rootEvSet = new Set(rootEntry?.evidenceIds ?? []);
+
+    const isRelated = (e: KnowledgeEntryRecord): boolean => {
+      if (e.decisionId && chainIds.has(e.decisionId)) return true;
+      if (e.evidenceIds.some((eid) => rootEvSet.has(eid))) return true;
+      return false;
+    };
+
+    const toView = (e: KnowledgeEntryRecord) =>
+      this.toKnowledgeView(e, personMap, linkBundle.byMemoryKey);
+
+    const rationale = allEntries.filter((e) => e.kind === "rationale" && isRelated(e)).map(toView);
+    const constraints = allEntries.filter((e) => e.kind === "constraint" && isRelated(e)).map(toView);
+    const alternatives = allEntries.filter((e) => e.kind === "alternative" && isRelated(e)).map(toView);
+    const outcomes = allEntries.filter((e) => e.kind === "outcome" && isRelated(e)).map(toView);
+
+    const openQuestions = allEntries
+      .filter((e) => e.kind === "open_question" && e.status === "active" && isRelated(e))
+      .map(toView);
+    const unresolvedCommitments = allEntries
+      .filter((e) => e.kind === "commitment" && e.status === "active" && isRelated(e))
+      .map(toView);
+    const unresolvedGoals = allEntries
+      .filter((e) => e.kind === "goal" && e.status === "active" && isRelated(e))
+      .map(toView);
+
+    const linkedOrganizerItems = linkBundle.allViews.filter(
+      (l) => chainIds.has(l.memoryId) || l.memoryId === resolvedId,
+    );
+
+    const allEvIds = new Set<string>(rootEntry?.evidenceIds ?? []);
+    for (const item of [...rationale, ...constraints, ...alternatives, ...outcomes]) {
+      for (const eid of item.evidenceIds) allEvIds.add(eid);
+    }
+
+    return {
+      decisionId: resolvedId,
+      whatWasDecided: rootEntry ? toView(rootEntry) : null,
+      why: { rationale, constraints, alternatives },
+      outcomes,
+      whatReplacedIt: {
+        replaces: replaces.map(toView),
+        replacedBy: replacedBy.map(toView),
+        chain: chainEntries.map(toView),
+      },
+      whatRemainsUndone: {
+        openQuestions,
+        unresolvedCommitments,
+        unresolvedGoals,
+      },
+      linkedOrganizerItems,
+      evidenceIds: [...allEvIds],
+    };
   }
 
   private async buildEvidenceViews(
@@ -501,6 +1714,11 @@ export class BrainWorkerMemoryExplorerService {
     const authority = this.getAuthority();
     const limit = Math.min(Math.max(input.limit ?? 100, 1), 500);
     const storage = this.deps.getStorage();
+    const filters = input.filters;
+    const [{ allViews: allLinks, byMemoryKey: linksByMemoryKey }, revisions] = await Promise.all([
+      this.buildLinksByMemoryKey(),
+      this.listRevisions(30),
+    ]);
 
     const empty: MemoryExplorerBrowseResult = {
       scope: input.scope,
@@ -513,6 +1731,10 @@ export class BrainWorkerMemoryExplorerService {
       preferences: [],
       routines: [],
       evidence: [],
+      knowledgeEntries: [],
+      links: allLinks,
+      revisions,
+      decisionTraces: [],
     };
 
     switch (input.scope) {
@@ -524,7 +1746,6 @@ export class BrainWorkerMemoryExplorerService {
         ]);
         const sortedEpisodes: MemoryExplorerEpisodeView[] = [...episodes]
           .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt) || a.id.localeCompare(b.id))
-          .slice(0, limit)
           .map((ep) => ({
             id: ep.id,
             ...(ep.windowId ? { windowId: ep.windowId } : {}),
@@ -536,9 +1757,23 @@ export class BrainWorkerMemoryExplorerService {
               this.resolveEntityLabel(id, personMap),
             ),
             evidenceIds: [...ep.evidenceIds],
+            organizerLinks: linksByMemoryKey.get(`episode:${ep.id}`) ?? [],
             createdAt: ep.createdAt,
             updatedAt: ep.updatedAt,
-          }));
+          }))
+          .filter((ep) =>
+            this.matchesFilters(
+              {
+                kind: "episode",
+                status: "active",
+                confirmedByUser: true,
+                occurredAt: ep.occurredAt,
+                links: ep.organizerLinks,
+              },
+              filters,
+            ),
+          )
+          .slice(0, limit);
 
         const sortedSummaries: MemoryExplorerSummaryView[] = summaries
           .filter((s) => s.status !== "retracted")
@@ -704,13 +1939,12 @@ export class BrainWorkerMemoryExplorerService {
 
       case "facts": {
         const [facts, personMap] = await Promise.all([
-          storage.facts.list({ limit }),
+          storage.facts.list({ limit: 500 }),
           this.resolvePersonMap(),
         ]);
         const factViews: MemoryExplorerFactView[] = facts
           .filter((f) => f.status !== "retracted")
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
-          .slice(0, limit)
           .map((f) => ({
             id: f.id,
             subjectId: f.subjectId,
@@ -720,17 +1954,30 @@ export class BrainWorkerMemoryExplorerService {
             confidence: f.confidence,
             evidenceIds: [...f.evidenceIds],
             status: f.status,
+            organizerLinks: linksByMemoryKey.get(`fact:${f.id}`) ?? [],
             createdAt: f.createdAt,
             updatedAt: f.updatedAt,
-          }));
+          }))
+          .filter((f) =>
+            this.matchesFilters(
+              {
+                kind: "fact",
+                status: f.status,
+                confirmedByUser: true,
+                occurredAt: f.updatedAt,
+                links: f.organizerLinks,
+              },
+              filters,
+            ),
+          )
+          .slice(0, limit);
         return { ...empty, facts: factViews };
       }
 
       case "preferences": {
-        const prefs = await storage.preferences.list({ limit });
+        const prefs = await storage.preferences.list({ limit: 500 });
         const prefViews: MemoryExplorerPreferenceView[] = [...prefs]
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
-          .slice(0, limit)
           .map((p) => ({
             id: p.id,
             category: p.category,
@@ -739,17 +1986,30 @@ export class BrainWorkerMemoryExplorerService {
             explicit: p.explicit,
             confidence: p.confidence,
             evidenceIds: [...p.evidenceIds],
+            organizerLinks: linksByMemoryKey.get(`preference:${p.id}`) ?? [],
             createdAt: p.createdAt,
             updatedAt: p.updatedAt,
-          }));
+          }))
+          .filter((p) =>
+            this.matchesFilters(
+              {
+                kind: "preference",
+                status: "active",
+                confirmedByUser: p.explicit,
+                occurredAt: p.updatedAt,
+                links: p.organizerLinks,
+              },
+              filters,
+            ),
+          )
+          .slice(0, limit);
         return { ...empty, preferences: prefViews };
       }
 
       case "routines": {
-        const routines = await storage.routines.list({ limit });
+        const routines = await storage.routines.list({ limit: 500 });
         const routineViews: MemoryExplorerRoutineView[] = [...routines]
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
-          .slice(0, limit)
           .map((r) => ({
             id: r.id,
             title: r.title,
@@ -757,10 +2017,100 @@ export class BrainWorkerMemoryExplorerService {
             confidence: r.confidence,
             evidenceIds: [...r.evidenceIds],
             active: r.active,
+            organizerLinks: linksByMemoryKey.get(`routine:${r.id}`) ?? [],
             createdAt: r.createdAt,
             updatedAt: r.updatedAt,
-          }));
+          }))
+          .filter((r) =>
+            this.matchesFilters(
+              {
+                kind: "routine",
+                status: r.active ? "active" : "superseded",
+                confirmedByUser: true,
+                occurredAt: r.updatedAt,
+                links: r.organizerLinks,
+              },
+              filters,
+            ),
+          )
+          .slice(0, limit);
         return { ...empty, routines: routineViews };
+      }
+
+      case "decisions":
+      case "goals": {
+        const targetKinds = new Set<VaultKnowledgeKind>(
+          input.scope === "decisions" ? DECISION_SCOPE_KINDS : GOAL_SCOPE_KINDS,
+        );
+        const [entries, personMap] = await Promise.all([
+          this.listKnowledgeEntries({ limit: 500 }),
+          this.resolvePersonMap(),
+        ]);
+        const knowledgeViews = entries
+          .filter((e) => targetKinds.has(e.kind))
+          .map((e) => this.toKnowledgeView(e, personMap, linksByMemoryKey))
+          .filter((e) =>
+            this.matchesFilters(
+              {
+                kind: e.kind,
+                status: e.status,
+                confirmedByUser: e.confirmedByUser,
+                effectiveFrom: e.effectiveFrom,
+                effectiveUntil: e.effectiveUntil,
+                occurredAt: e.updatedAt,
+                links: e.organizerLinks,
+              },
+              filters,
+            ),
+          )
+          .slice(0, limit);
+
+        const decisionTraces: MemoryExplorerDecisionTraceView[] = [];
+        if (input.scope === "decisions") {
+          const seenTraceIds = new Set<string>();
+          for (const k of knowledgeViews) {
+            const traceTarget = k.kind === "decision" ? k.id : k.decisionId;
+            if (traceTarget && !seenTraceIds.has(traceTarget)) {
+              seenTraceIds.add(traceTarget);
+              decisionTraces.push(await this.getDecisionTrace(traceTarget));
+            }
+          }
+        }
+        return {
+          ...empty,
+          knowledgeEntries: knowledgeViews,
+          decisionTraces,
+        };
+      }
+
+      case "links": {
+        const [entries, personMap] = await Promise.all([
+          this.listKnowledgeEntries({ limit: 500 }),
+          this.resolvePersonMap(),
+        ]);
+        const filteredLinks = allLinks
+          .filter((l) => {
+            if (filters?.organizerItemId && l.organizerItemId !== filters.organizerItemId) {
+              return false;
+            }
+            if (filters?.organizerItemType && l.organizerItemType !== filters.organizerItemType) {
+              return false;
+            }
+            if (filters?.kind && filters.kind !== "all" && l.memoryKind !== filters.kind) {
+              return false;
+            }
+            return true;
+          })
+          .slice(0, limit);
+        const linkedIds = new Set(filteredLinks.map((l) => l.memoryId));
+        const linkedKnowledge = entries
+          .filter((e) => linkedIds.has(e.id))
+          .map((e) => this.toKnowledgeView(e, personMap, linksByMemoryKey));
+        return {
+          ...empty,
+          knowledgeEntries: linkedKnowledge,
+          links: filteredLinks,
+        };
       }
 
       case "evidence": {
@@ -773,8 +2123,23 @@ export class BrainWorkerMemoryExplorerService {
               b.localIngestionSeq - a.localIngestionSeq,
           )
           .slice(0, limit);
-        const evidenceViews = await this.buildEvidenceViews(sorted);
-        return { ...empty, evidence: evidenceViews };
+        const evidenceViews = (await this.buildEvidenceViews(sorted)).map((ev) => ({
+          ...ev,
+          organizerLinks: linksByMemoryKey.get(`evidence:${ev.evidenceId}`) ?? [],
+        }));
+        const filteredEvidence = evidenceViews.filter((ev) => {
+          if (filters?.organizerItemId || filters?.organizerItemType) {
+            return (ev.organizerLinks ?? []).some(
+              (l) =>
+                (!filters.organizerItemId || l.organizerItemId === filters.organizerItemId) &&
+                (!filters.organizerItemType || l.organizerItemType === filters.organizerItemType),
+            );
+          }
+          if (filters?.effectiveFrom && ev.occurredAt < filters.effectiveFrom) return false;
+          if (filters?.effectiveUntil && ev.occurredAt > filters.effectiveUntil) return false;
+          return true;
+        });
+        return { ...empty, evidence: filteredEvidence };
       }
     }
   }
@@ -785,7 +2150,7 @@ export class BrainWorkerMemoryExplorerService {
     const searchIndex = this.deps.getSearchIndex();
     const scope = input.scope ?? "all";
     const limit = Math.min(Math.max(input.limit ?? 30, 1), 100);
-    const kinds = mapScopeToSearchKinds(scope);
+    const { kinds, knowledgeKinds } = mapScopeToSearchKinds(scope);
 
     const engine = new LocalHybridSearchEngine({
       searchIndex,
@@ -806,19 +2171,87 @@ export class BrainWorkerMemoryExplorerService {
       limit,
     });
 
-    const hits: MemoryExplorerSearchHitView[] = result.hits.map((h) => ({
-      docId: h.docId,
-      kind: h.kind,
-      score: h.score,
-      snippet: h.snippet,
-      ...(h.framedSnippet ? { framedSnippet: h.framedSnippet } : {}),
-      trustLevel: h.trustLevel,
-      isUntrustedSource: h.isUntrustedSource,
-      matchedBy: [...h.matchedBy],
-      provenanceIds: [...h.provenanceIds],
-      entityIds: [...h.entityIds],
-      ...(h.occurredAt ? { occurredAt: h.occurredAt } : {}),
-    }));
+    const [allKnowledge, linkBundle] = await Promise.all([
+      this.listKnowledgeEntries({ limit: 500 }),
+      this.buildLinksByMemoryKey(),
+    ]);
+    const knowledgeById = new Map(allKnowledge.map((k) => [k.id, k]));
+
+    const hits: MemoryExplorerSearchHitView[] = result.hits.map((h) => {
+      const linkedKnowledge = knowledgeById.get(h.docId);
+      const effectiveKind: MemoryExplorerSearchHitView["kind"] =
+        linkedKnowledge ? linkedKnowledge.kind : h.kind;
+      return {
+        docId: h.docId,
+        kind: effectiveKind,
+        score: h.score,
+        snippet: h.snippet,
+        ...(h.framedSnippet ? { framedSnippet: h.framedSnippet } : {}),
+        trustLevel: h.trustLevel,
+        isUntrustedSource: h.isUntrustedSource,
+        matchedBy: [...h.matchedBy],
+        provenanceIds: [...h.provenanceIds],
+        entityIds: [...h.entityIds],
+        ...(h.occurredAt ? { occurredAt: h.occurredAt } : {}),
+      };
+    });
+
+    // Ensure knowledge entries matching query are surfaced even on v0.1.2 SearchDocumentKindSchema
+    const needle = input.query.trim().toLowerCase();
+    const hitIdSet = new Set(hits.map((h) => h.docId));
+    if (needle.length > 0 && (!kinds || knowledgeKinds)) {
+      const allowedKinds = knowledgeKinds ? new Set(knowledgeKinds) : null;
+      for (const entry of allKnowledge) {
+        if (hitIdSet.has(entry.id)) continue;
+        if (allowedKinds && !allowedKinds.has(entry.kind)) continue;
+        if (entry.status === "retracted" || (!input.filters?.includeSuperseded && entry.status === "superseded")) {
+          continue;
+        }
+        const hay = `${entry.title} ${entry.content}`.toLowerCase();
+        if (hay.includes(needle)) {
+          hits.push({
+            docId: entry.id,
+            kind: entry.kind,
+            score: 0.5,
+            snippet: `${entry.title}: ${entry.content}`.slice(0, 200),
+            trustLevel: "canonical_memory",
+            isUntrustedSource: false,
+            matchedBy: ["lexical"],
+            provenanceIds: [...entry.evidenceIds],
+            entityIds: [entry.subjectId, ...entry.participantIds],
+            occurredAt: entry.effectiveFrom ?? entry.updatedAt,
+          });
+          hitIdSet.add(entry.id);
+        }
+      }
+    }
+
+    const filteredHits = hits.filter((hit) => {
+      if (knowledgeKinds && !knowledgeKinds.includes(hit.kind as VaultKnowledgeKind)) {
+        return false;
+      }
+      if (scope === "links") {
+        const links = linkBundle.byMemoryKey.get(`${hit.kind}:${hit.docId}`) ?? [];
+        if (links.length === 0) return false;
+      }
+      if (input.filters) {
+        const entry = knowledgeById.get(hit.docId);
+        const links = linkBundle.byMemoryKey.get(`${hit.kind}:${hit.docId}`) ?? [];
+        return this.matchesFilters(
+          {
+            kind: hit.kind,
+            status: entry?.status ?? "active",
+            confirmedByUser: entry?.confirmedByUser ?? true,
+            effectiveFrom: entry?.effectiveFrom,
+            effectiveUntil: entry?.effectiveUntil,
+            occurredAt: hit.occurredAt,
+            links,
+          },
+          input.filters,
+        );
+      }
+      return true;
+    });
 
     return {
       query: input.query,
@@ -831,7 +2264,7 @@ export class BrainWorkerMemoryExplorerService {
       lexicalCount: result.lexicalCount,
       vectorCount: result.vectorCount,
       excludedTombstoneCount: result.excludedTombstoneCount,
-      hits,
+      hits: filteredHits.slice(0, limit),
     };
   }
 
@@ -859,6 +2292,9 @@ export class BrainWorkerMemoryExplorerService {
     } else if (input.targetKind === "relationship") {
       const rel = await storage.relationships.get(input.targetId);
       for (const eid of rel?.evidenceIds ?? []) evidenceIdSet.add(eid);
+    } else if (input.targetKind === "knowledge_entry" || isKnowledgeKind(input.targetKind)) {
+      const entry = await this.getKnowledgeEntry(input.targetId);
+      for (const eid of entry?.evidenceIds ?? []) evidenceIdSet.add(eid);
     } else if (input.targetKind === "search_hit") {
       const db = this.deps.getSqliteDb?.() ?? null;
       if (db && hasSqliteTable(db, "search_documents")) {
@@ -873,13 +2309,14 @@ export class BrainWorkerMemoryExplorerService {
         }
       }
       if (evidenceIdSet.size === 0) {
-        const [ep, fact, pref, routine] = await Promise.all([
+        const [ep, fact, pref, routine, knowledge] = await Promise.all([
           storage.episodes.get(input.targetId),
           storage.facts.get(input.targetId),
           storage.preferences.get(input.targetId),
           storage.routines.get(input.targetId),
+          this.getKnowledgeEntry(input.targetId),
         ]);
-        for (const item of [ep, fact, pref, routine]) {
+        for (const item of [ep, fact, pref, routine, knowledge]) {
           for (const eid of item?.evidenceIds ?? []) evidenceIdSet.add(eid);
         }
       }
@@ -944,8 +2381,421 @@ export class BrainWorkerMemoryExplorerService {
     }
   }
 
+  private async reindexLegacyRecord(
+    targetKind: "fact" | "preference" | "routine" | "episode",
+    record: VaultFact | VaultPreference | VaultRoutine | VaultEpisode,
+    themes?: string[],
+  ): Promise<void> {
+    const searchIndex = this.deps.getSearchIndex();
+    if (targetKind === "fact") {
+      const f = record as VaultFact;
+      if (f.status !== "active") {
+        await searchIndex.deleteDocument(f.id);
+        return;
+      }
+      const claim = formatFactClaim(f);
+      await searchIndex.upsertDocument({
+        docId: f.id,
+        kind: "fact",
+        title: `${f.predicate.replace(/_/g, " ")}: ${f.objectValue}`,
+        text: claim,
+        entityIds: [f.subjectId],
+        provenanceIds: f.evidenceIds,
+        occurredAt: f.updatedAt,
+        embedding: await this.embedSafe(claim),
+      });
+    } else if (targetKind === "preference") {
+      const p = record as VaultPreference;
+      const claim = formatPreferenceClaim(p);
+      await searchIndex.upsertDocument({
+        docId: p.id,
+        kind: "preference",
+        title: `${p.category}: ${p.key}`,
+        text: claim,
+        entityIds: ["self"],
+        provenanceIds: p.evidenceIds,
+        occurredAt: p.updatedAt,
+        embedding: await this.embedSafe(claim),
+      });
+    } else if (targetKind === "routine") {
+      const r = record as VaultRoutine;
+      if (!r.active) {
+        await searchIndex.deleteDocument(r.id);
+        return;
+      }
+      const claim = formatRoutineClaim(r);
+      await searchIndex.upsertDocument({
+        docId: r.id,
+        kind: "routine",
+        title: r.title,
+        text: claim,
+        entityIds: ["self"],
+        provenanceIds: r.evidenceIds,
+        occurredAt: r.updatedAt,
+        embedding: await this.embedSafe(claim),
+      });
+    } else {
+      const ep = record as VaultEpisode;
+      const themeSuffix = themes && themes.length > 0 ? ` [themes: ${themes.join(", ")}]` : "";
+      await searchIndex.upsertDocument({
+        docId: ep.id,
+        kind: "episode",
+        title: ep.title,
+        text: `${ep.title}. ${ep.summary}${themeSuffix}`,
+        entityIds: ["self", ...ep.participantIds],
+        provenanceIds: ep.evidenceIds,
+        occurredAt: ep.occurredAt,
+        embedding: await this.embedSafe(`${ep.title} ${ep.summary}${themeSuffix}`),
+      });
+    }
+  }
+
+  private async applyEditMutation(
+    targetKind: MemoryExplorerEditableTargetKind,
+    targetId: string,
+    patch: MemoryExplorerEditPatch,
+    authority: MemoryExplorerWriteAuthority,
+    nowIso: string,
+    operationOverride?: MemoryRevisionOperation,
+  ): Promise<MemoryExplorerMutateResult> {
+    const storage = this.deps.getStorage();
+    const searchIndex = this.deps.getSearchIndex();
+
+    if (targetKind === "knowledge_entry" || isKnowledgeKind(targetKind)) {
+      const existing = await this.getKnowledgeEntry(targetId);
+      if (!existing) {
+        throw Object.assign(new Error(`Knowledge entry "${targetId}" not found.`), {
+          code: "not_found",
+        });
+      }
+      const nextConfirmed =
+        typeof patch.confirmedByUser === "boolean"
+          ? patch.confirmedByUser
+          : existing.confirmedByUser;
+      const updated: KnowledgeEntryRecord = await this.upsertKnowledgeEntry({
+        ...existing,
+        title:
+          patch.title !== undefined && patch.title.trim() ? patch.title.trim() : existing.title,
+        content:
+          patch.content !== undefined && patch.content.trim()
+            ? patch.content.trim()
+            : patch.summary !== undefined && patch.summary.trim()
+              ? patch.summary.trim()
+              : existing.content,
+        subjectId:
+          patch.subjectId !== undefined && patch.subjectId.trim()
+            ? patch.subjectId.trim()
+            : existing.subjectId,
+        status: patch.status ?? existing.status,
+        effectiveFrom:
+          patch.effectiveFrom !== undefined ? patch.effectiveFrom : (existing.effectiveFrom ?? null),
+        effectiveUntil:
+          patch.effectiveUntil !== undefined
+            ? patch.effectiveUntil
+            : (existing.effectiveUntil ?? null),
+        authoredBy:
+          patch.authoredBy !== undefined ? patch.authoredBy : (existing.authoredBy ?? null),
+        confirmedByUser: nextConfirmed,
+        confirmedAt:
+          nextConfirmed && !existing.confirmedByUser
+            ? nowIso
+            : nextConfirmed
+              ? (existing.confirmedAt ?? nowIso)
+              : null,
+        supersededById:
+          patch.supersededById !== undefined
+            ? patch.supersededById
+            : (existing.supersededById ?? null),
+        supersedesId:
+          patch.supersedesId !== undefined ? patch.supersedesId : (existing.supersedesId ?? null),
+        decisionId:
+          patch.decisionId !== undefined ? patch.decisionId : (existing.decisionId ?? null),
+        confidence:
+          typeof patch.confidence === "number"
+            ? Math.max(0, Math.min(1, patch.confidence))
+            : existing.confidence,
+        updatedAt: nowIso,
+      });
+
+      await this.upsertKnowledgeSearchDoc(updated);
+      if (updated.supersededById) {
+        await searchIndex.upsertGraphEdges([
+          {
+            edgeId: stableHashId("edge", `${updated.id}:SUPERSEDED_BY:${updated.supersededById}`),
+            fromEntityId: updated.id,
+            toEntityId: updated.supersededById,
+            relationType: "SUPERSEDED_BY",
+            weight: 1,
+            provenanceIds: updated.evidenceIds,
+            updatedAt: nowIso,
+          },
+        ]);
+      }
+
+      const op: MemoryRevisionOperation =
+        operationOverride ?? (patch.supersededById || patch.status === "superseded" ? "supersede" : "edit");
+      const rev = await this.recordRevision({
+        targetKind: existing.kind,
+        targetId: existing.id,
+        operation: op,
+        beforeSnapshot: { kind: "knowledge_entry", record: existing },
+        afterSnapshot: { kind: "knowledge_entry", record: updated },
+        nowIso,
+      });
+
+      this.deps.onProfileMutated?.();
+      return {
+        action: "edit",
+        targetId: updated.id,
+        revisionId: rev.revisionId,
+        authority,
+        profileSyncTriggered: true,
+      };
+    }
+
+    switch (targetKind) {
+      case "fact": {
+        const existing = await storage.facts.get(targetId);
+        if (!existing) {
+          throw Object.assign(new Error(`Fact "${targetId}" not found.`), {
+            code: "not_found",
+          });
+        }
+        const nextSubjectId =
+          patch.subjectId !== undefined && patch.subjectId.trim()
+            ? patch.subjectId.trim()
+            : existing.subjectId;
+        const nextPredicate =
+          patch.predicate !== undefined && patch.predicate.trim()
+            ? patch.predicate.trim()
+            : existing.predicate;
+        const nextObjectValue =
+          patch.objectValue !== undefined && patch.objectValue.trim()
+            ? patch.objectValue.trim()
+            : existing.objectValue;
+        const nextConfidence =
+          typeof patch.confidence === "number"
+            ? Math.max(0, Math.min(1, patch.confidence))
+            : existing.confidence;
+        const nextStatus =
+          patch.status === "active" || patch.status === "superseded" || patch.status === "retracted"
+            ? patch.status
+            : existing.status;
+
+        const updated: VaultFact = await storage.facts.upsert({
+          ...existing,
+          subjectId: nextSubjectId,
+          predicate: nextPredicate,
+          objectValue: nextObjectValue,
+          status: nextStatus,
+          confidence: nextConfidence,
+          updatedAt: nowIso,
+        });
+
+        await this.reindexLegacyRecord("fact", updated);
+
+        const resolveTargetEntityId = (pred: string, val: string): string | undefined => {
+          if (["lives_in", "located_in", "based_in", "frequents"].includes(pred)) {
+            return slugEntityId("place", val);
+          }
+          if (["works_at", "studies_at", "member_of"].includes(pred)) {
+            return slugEntityId("org", val);
+          }
+          return undefined;
+        };
+        const oldEntity = resolveTargetEntityId(existing.predicate, existing.objectValue);
+        const newEntity = resolveTargetEntityId(updated.predicate, updated.objectValue);
+        if (
+          oldEntity &&
+          (oldEntity !== newEntity ||
+            existing.subjectId !== updated.subjectId ||
+            existing.predicate !== updated.predicate)
+        ) {
+          await searchIndex.deleteGraphEdges?.({
+            edgeIds: [stableHashId("edge", `${existing.subjectId}:${existing.predicate}:${oldEntity}`)],
+          });
+        }
+        if (newEntity) {
+          await searchIndex.upsertGraphEdges([
+            {
+              edgeId: stableHashId("edge", `${updated.subjectId}:${updated.predicate}:${newEntity}`),
+              fromEntityId: updated.subjectId,
+              toEntityId: newEntity,
+              relationType: updated.predicate.toUpperCase(),
+              weight: updated.confidence,
+              provenanceIds: updated.evidenceIds,
+              updatedAt: nowIso,
+            },
+          ]);
+        }
+
+        const rev = await this.recordRevision({
+          targetKind: "fact",
+          targetId: existing.id,
+          operation: operationOverride ?? "edit",
+          beforeSnapshot: { kind: "fact", record: existing },
+          afterSnapshot: { kind: "fact", record: updated },
+          nowIso,
+        });
+
+        this.deps.onProfileMutated?.();
+        return {
+          action: "edit",
+          targetId: updated.id,
+          revisionId: rev.revisionId,
+          authority,
+          profileSyncTriggered: true,
+        };
+      }
+
+      case "preference": {
+        const existing = await storage.preferences.get(targetId);
+        if (!existing) {
+          throw Object.assign(new Error(`Preference "${targetId}" not found.`), {
+            code: "not_found",
+          });
+        }
+        const updated: VaultPreference = await storage.preferences.upsert({
+          ...existing,
+          category:
+            patch.category !== undefined && patch.category.trim()
+              ? patch.category.trim()
+              : existing.category,
+          key:
+            patch.key !== undefined && patch.key.trim() ? patch.key.trim() : existing.key,
+          value:
+            patch.value !== undefined && patch.value.trim() ? patch.value.trim() : existing.value,
+          explicit: typeof patch.explicit === "boolean" ? patch.explicit : true,
+          confidence:
+            typeof patch.confidence === "number"
+              ? Math.max(0, Math.min(1, patch.confidence))
+              : 1,
+          updatedAt: nowIso,
+        });
+
+        await this.reindexLegacyRecord("preference", updated);
+        await this.recordUserOverrideWatermark({
+          overrideKey: updated.key,
+          overrideValue: updated.value,
+        });
+        const rev = await this.recordRevision({
+          targetKind: "preference",
+          targetId: existing.id,
+          operation: operationOverride ?? "edit",
+          beforeSnapshot: { kind: "preference", record: existing },
+          afterSnapshot: { kind: "preference", record: updated },
+          nowIso,
+        });
+
+        this.deps.onProfileMutated?.();
+        return {
+          action: "edit",
+          targetId: updated.id,
+          revisionId: rev.revisionId,
+          authority,
+          profileSyncTriggered: true,
+        };
+      }
+
+      case "routine": {
+        const existing = await storage.routines.get(targetId);
+        if (!existing) {
+          throw Object.assign(new Error(`Routine "${targetId}" not found.`), {
+            code: "not_found",
+          });
+        }
+        const updated: VaultRoutine = await storage.routines.upsert({
+          ...existing,
+          title:
+            patch.title !== undefined && patch.title.trim() ? patch.title.trim() : existing.title,
+          cadence:
+            patch.cadence !== undefined && patch.cadence.trim()
+              ? patch.cadence.trim()
+              : existing.cadence,
+          active: typeof patch.active === "boolean" ? patch.active : existing.active,
+          confidence:
+            typeof patch.confidence === "number"
+              ? Math.max(0, Math.min(1, patch.confidence))
+              : existing.confidence,
+          updatedAt: nowIso,
+        });
+
+        await this.reindexLegacyRecord("routine", updated);
+        const rev = await this.recordRevision({
+          targetKind: "routine",
+          targetId: existing.id,
+          operation: operationOverride ?? "edit",
+          beforeSnapshot: { kind: "routine", record: existing },
+          afterSnapshot: { kind: "routine", record: updated },
+          nowIso,
+        });
+
+        this.deps.onProfileMutated?.();
+        return {
+          action: "edit",
+          targetId: updated.id,
+          revisionId: rev.revisionId,
+          authority,
+          profileSyncTriggered: true,
+        };
+      }
+
+      case "episode": {
+        const existing = await storage.episodes.get(targetId);
+        if (!existing) {
+          throw Object.assign(new Error(`Episode "${targetId}" not found.`), {
+            code: "not_found",
+          });
+        }
+        const updated: VaultEpisode = await storage.episodes.upsert({
+          ...existing,
+          title:
+            patch.title !== undefined && patch.title.trim() ? patch.title.trim() : existing.title,
+          summary:
+            patch.summary !== undefined && patch.summary.trim()
+              ? patch.summary.trim()
+              : existing.summary,
+          occurredAt:
+            patch.occurredAt !== undefined && patch.occurredAt.trim()
+              ? patch.occurredAt.trim()
+              : existing.occurredAt,
+          updatedAt: nowIso,
+        });
+
+        await this.reindexLegacyRecord("episode", updated, patch.themes);
+        const rev = await this.recordRevision({
+          targetKind: "episode",
+          targetId: existing.id,
+          operation: operationOverride ?? "edit",
+          beforeSnapshot: { kind: "episode", record: existing },
+          afterSnapshot: { kind: "episode", record: updated },
+          nowIso,
+        });
+
+        this.deps.onProfileMutated?.();
+        return {
+          action: "edit",
+          targetId: updated.id,
+          revisionId: rev.revisionId,
+          authority,
+          profileSyncTriggered: true,
+        };
+      }
+    }
+  }
+
   async mutate(input: MemoryExplorerMutateInput): Promise<MemoryExplorerMutateResult> {
     const authority = this.getAuthority();
+    if (input.action === "get_decision_trace") {
+      const trace = await this.getDecisionTrace(input.decisionId);
+      return {
+        action: "get_decision_trace",
+        targetId: input.decisionId,
+        authority,
+        decisionTrace: trace,
+      };
+    }
+
     assertVaultWritable(authority);
 
     const storage = this.deps.getStorage();
@@ -953,247 +2803,657 @@ export class BrainWorkerMemoryExplorerService {
     const nowIso = new Date(this.nowFn()).toISOString();
 
     if (input.action === "edit") {
-      switch (input.targetKind) {
-        case "fact": {
-          const existing = await storage.facts.get(input.targetId);
-          if (!existing) {
-            throw Object.assign(new Error(`Fact "${input.targetId}" not found.`), {
-              code: "not_found",
-            });
-          }
-          const nextSubjectId =
-            input.patch.subjectId !== undefined && input.patch.subjectId.trim()
-              ? input.patch.subjectId.trim()
-              : existing.subjectId;
-          const nextPredicate =
-            input.patch.predicate !== undefined && input.patch.predicate.trim()
-              ? input.patch.predicate.trim()
-              : existing.predicate;
-          const nextObjectValue =
-            input.patch.objectValue !== undefined && input.patch.objectValue.trim()
-              ? input.patch.objectValue.trim()
-              : existing.objectValue;
-          const nextConfidence =
-            typeof input.patch.confidence === "number"
-              ? Math.max(0, Math.min(1, input.patch.confidence))
-              : existing.confidence;
+      return this.applyEditMutation(input.targetKind, input.targetId, input.patch, authority, nowIso);
+    }
 
-          const updated: VaultFact = await storage.facts.upsert({
-            ...existing,
-            subjectId: nextSubjectId,
-            predicate: nextPredicate,
-            objectValue: nextObjectValue,
-            confidence: nextConfidence,
-            updatedAt: nowIso,
-          });
-
-          const claim = formatFactClaim(updated);
-          await searchIndex.upsertDocument({
-            docId: updated.id,
-            kind: "fact",
-            title: `${updated.predicate.replace(/_/g, " ")}: ${updated.objectValue}`,
-            text: claim,
-            entityIds: [updated.subjectId],
-            provenanceIds: updated.evidenceIds,
-            occurredAt: updated.updatedAt,
-            embedding: await this.embedSafe(claim),
-          });
-
-          const resolveTargetEntityId = (pred: string, val: string): string | undefined => {
-            if (["lives_in", "located_in", "based_in", "frequents"].includes(pred)) {
-              return slugEntityId("place", val);
-            }
-            if (["works_at", "studies_at", "member_of"].includes(pred)) {
-              return slugEntityId("org", val);
-            }
-            return undefined;
-          };
-          const oldEntity = resolveTargetEntityId(existing.predicate, existing.objectValue);
-          const newEntity = resolveTargetEntityId(updated.predicate, updated.objectValue);
-          if (oldEntity && (oldEntity !== newEntity || existing.subjectId !== updated.subjectId || existing.predicate !== updated.predicate)) {
-            await searchIndex.deleteGraphEdges?.({
-              edgeIds: [stableHashId("edge", `${existing.subjectId}:${existing.predicate}:${oldEntity}`)],
-            });
-          }
-          if (newEntity) {
-            await searchIndex.upsertGraphEdges([
-              {
-                edgeId: stableHashId("edge", `${updated.subjectId}:${updated.predicate}:${newEntity}`),
-                fromEntityId: updated.subjectId,
-                toEntityId: newEntity,
-                relationType: updated.predicate.toUpperCase(),
-                weight: updated.confidence,
-                provenanceIds: updated.evidenceIds,
-                updatedAt: nowIso,
-              },
-            ]);
-          }
-
-          this.deps.onProfileMutated?.();
-          return {
-            action: "edit",
-            targetId: updated.id,
-            authority,
-            profileSyncTriggered: true,
-          };
-        }
-
-        case "preference": {
-          const existing = await storage.preferences.get(input.targetId);
-          if (!existing) {
-            throw Object.assign(new Error(`Preference "${input.targetId}" not found.`), {
-              code: "not_found",
-            });
-          }
-          const updated: VaultPreference = await storage.preferences.upsert({
-            ...existing,
-            category:
-              input.patch.category !== undefined && input.patch.category.trim()
-                ? input.patch.category.trim()
-                : existing.category,
-            key:
-              input.patch.key !== undefined && input.patch.key.trim()
-                ? input.patch.key.trim()
-                : existing.key,
-            value:
-              input.patch.value !== undefined && input.patch.value.trim()
-                ? input.patch.value.trim()
-                : existing.value,
-            explicit:
-              typeof input.patch.explicit === "boolean"
-                ? input.patch.explicit
-                : true,
-            confidence:
-              typeof input.patch.confidence === "number"
-                ? Math.max(0, Math.min(1, input.patch.confidence))
-                : 1,
-            updatedAt: nowIso,
-          });
-
-          const claim = formatPreferenceClaim(updated);
-          await searchIndex.upsertDocument({
-            docId: updated.id,
-            kind: "preference",
-            title: `${updated.category}: ${updated.key}`,
-            text: claim,
-            entityIds: ["self"],
-            provenanceIds: updated.evidenceIds,
-            occurredAt: updated.updatedAt,
-            embedding: await this.embedSafe(claim),
-          });
-
-          await this.recordUserOverrideWatermark({
-            overrideKey: updated.key,
-            overrideValue: updated.value,
-          });
-          this.deps.onProfileMutated?.();
-          return {
-            action: "edit",
-            targetId: updated.id,
-            authority,
-            profileSyncTriggered: true,
-          };
-        }
-
-        case "routine": {
-          const existing = await storage.routines.get(input.targetId);
-          if (!existing) {
-            throw Object.assign(new Error(`Routine "${input.targetId}" not found.`), {
-              code: "not_found",
-            });
-          }
-          const updated: VaultRoutine = await storage.routines.upsert({
-            ...existing,
-            title:
-              input.patch.title !== undefined && input.patch.title.trim()
-                ? input.patch.title.trim()
-                : existing.title,
-            cadence:
-              input.patch.cadence !== undefined && input.patch.cadence.trim()
-                ? input.patch.cadence.trim()
-                : existing.cadence,
-            active:
-              typeof input.patch.active === "boolean" ? input.patch.active : existing.active,
-            confidence:
-              typeof input.patch.confidence === "number"
-                ? Math.max(0, Math.min(1, input.patch.confidence))
-                : existing.confidence,
-            updatedAt: nowIso,
-          });
-
-          if (updated.active) {
-            const claim = formatRoutineClaim(updated);
-            await searchIndex.upsertDocument({
-              docId: updated.id,
-              kind: "routine",
-              title: updated.title,
-              text: claim,
-              entityIds: ["self"],
-              provenanceIds: updated.evidenceIds,
-              occurredAt: updated.updatedAt,
-              embedding: await this.embedSafe(claim),
-            });
-          } else {
-            await searchIndex.deleteDocument(updated.id);
-          }
-
-          this.deps.onProfileMutated?.();
-          return {
-            action: "edit",
-            targetId: updated.id,
-            authority,
-            profileSyncTriggered: true,
-          };
-        }
-
-        case "episode": {
-          const existing = await storage.episodes.get(input.targetId);
-          if (!existing) {
-            throw Object.assign(new Error(`Episode "${input.targetId}" not found.`), {
-              code: "not_found",
-            });
-          }
-          const updated: VaultEpisode = await storage.episodes.upsert({
-            ...existing,
-            title:
-              input.patch.title !== undefined && input.patch.title.trim()
-                ? input.patch.title.trim()
-                : existing.title,
-            summary:
-              input.patch.summary !== undefined && input.patch.summary.trim()
-                ? input.patch.summary.trim()
-                : existing.summary,
-            occurredAt:
-              input.patch.occurredAt !== undefined && input.patch.occurredAt.trim()
-                ? input.patch.occurredAt.trim()
-                : existing.occurredAt,
-            updatedAt: nowIso,
-          });
-
-          const themeSuffix =
-            input.patch.themes && input.patch.themes.length > 0
-              ? ` [themes: ${input.patch.themes.join(", ")}]`
-              : "";
-          await searchIndex.upsertDocument({
-            docId: updated.id,
-            kind: "episode",
-            title: updated.title,
-            text: `${updated.title}. ${updated.summary}${themeSuffix}`,
-            entityIds: ["self", ...updated.participantIds],
-            provenanceIds: updated.evidenceIds,
-            occurredAt: updated.occurredAt,
-            embedding: await this.embedSafe(`${updated.title} ${updated.summary}${themeSuffix}`),
-          });
-
-          this.deps.onProfileMutated?.();
-          return {
-            action: "edit",
-            targetId: updated.id,
-            authority,
-            profileSyncTriggered: true,
-          };
-        }
+    if (input.action === "confirm") {
+      const existing = await this.getKnowledgeEntry(input.targetId);
+      if (!existing) {
+        throw Object.assign(new Error(`Knowledge entry "${input.targetId}" not found.`), {
+          code: "not_found",
+        });
       }
+      const confirmed = input.confirmed ?? true;
+      const updated = await this.upsertKnowledgeEntry({
+        ...existing,
+        confirmedByUser: confirmed,
+        confirmedAt: confirmed ? nowIso : null,
+        updatedAt: nowIso,
+      });
+      await this.upsertKnowledgeSearchDoc(updated);
+      const rev = await this.recordRevision({
+        targetKind: existing.kind,
+        targetId: existing.id,
+        operation: "confirm",
+        beforeSnapshot: { kind: "knowledge_entry", record: existing },
+        afterSnapshot: { kind: "knowledge_entry", record: updated },
+        nowIso,
+      });
+      this.deps.onProfileMutated?.();
+      return {
+        action: "confirm",
+        targetId: updated.id,
+        revisionId: rev.revisionId,
+        authority,
+        profileSyncTriggered: true,
+      };
+    }
+
+    if (input.action === "merge") {
+      if (input.primaryId === input.secondaryId) {
+        throw Object.assign(new Error("Cannot merge an entry into itself."), {
+          code: "invalid_merge",
+        });
+      }
+      const moveLinks = async (
+        fromKind: MemoryExplorerLinkMemoryKind,
+        fromId: string,
+        toKind: MemoryExplorerLinkMemoryKind,
+        toId: string,
+      ) => {
+        const secondaryLinks = await this.listOrganizerLinks({
+          memoryKind: fromKind,
+          memoryId: fromId,
+        });
+        const primaryLinks = await this.listOrganizerLinks({
+          memoryKind: toKind,
+          memoryId: toId,
+        });
+        const existingKeys = new Set(
+          primaryLinks.map((l) => `${l.organizerItemType}:${l.organizerItemId}`),
+        );
+        const createdLinkIds: string[] = [];
+        for (const sl of secondaryLinks) {
+          await this.deleteOrganizerLink(sl.linkId);
+          const key = `${sl.organizerItemType}:${sl.organizerItemId}`;
+          if (!existingKeys.has(key)) {
+            const moved = await this.upsertOrganizerLink({
+              ...sl,
+              linkId: `link_${crypto.randomUUID()}`,
+              memoryKind: toKind,
+              memoryId: toId,
+              updatedAt: nowIso,
+            });
+            createdLinkIds.push(moved.linkId);
+            existingKeys.add(key);
+          }
+        }
+        return { secondaryLinks, createdLinkIds };
+      };
+
+      if (input.targetKind === "knowledge_entry" || isKnowledgeKind(input.targetKind)) {
+        const [primary, secondary] = await Promise.all([
+          this.getKnowledgeEntry(input.primaryId),
+          this.getKnowledgeEntry(input.secondaryId),
+        ]);
+        if (!primary || !secondary) {
+          throw Object.assign(new Error("Merge primary or secondary knowledge entry not found."), {
+            code: "not_found",
+          });
+        }
+        const mergedEvidence = Array.from(new Set([...primary.evidenceIds, ...secondary.evidenceIds]));
+        const mergedParticipants = Array.from(
+          new Set([...primary.participantIds, ...secondary.participantIds]),
+        );
+        const { secondaryLinks, createdLinkIds } = await moveLinks(
+          secondary.kind,
+          secondary.id,
+          primary.kind,
+          primary.id,
+        );
+        const updatedPrimary = await this.upsertKnowledgeEntry({
+          ...primary,
+          evidenceIds: mergedEvidence,
+          participantIds: mergedParticipants,
+          supersedesId: primary.supersedesId ?? secondary.id,
+          metadata: {
+            ...(primary.metadata ?? {}),
+            mergedFromIds: [
+              ...(Array.isArray(primary.metadata?.["mergedFromIds"])
+                ? (primary.metadata?.["mergedFromIds"] as string[])
+                : []),
+              secondary.id,
+            ],
+          },
+          updatedAt: nowIso,
+        });
+        const updatedSecondary = await this.upsertKnowledgeEntry({
+          ...secondary,
+          status: "superseded",
+          supersededById: primary.id,
+          updatedAt: nowIso,
+        });
+        await Promise.all([
+          this.upsertKnowledgeSearchDoc(updatedPrimary),
+          this.upsertKnowledgeSearchDoc(updatedSecondary),
+          searchIndex.upsertGraphEdges([
+            {
+              edgeId: stableHashId("edge", `${secondary.id}:SUPERSEDED_BY:${primary.id}`),
+              fromEntityId: secondary.id,
+              toEntityId: primary.id,
+              relationType: "SUPERSEDED_BY",
+              weight: 1,
+              provenanceIds: mergedEvidence,
+              updatedAt: nowIso,
+            },
+          ]),
+        ]);
+
+        const rev = await this.recordRevision({
+          targetKind: primary.kind,
+          targetId: primary.id,
+          operation: "merge",
+          beforeSnapshot: {
+            kind: "merge_knowledge",
+            primary,
+            secondary,
+            secondaryLinks,
+            createdLinkIds,
+          },
+          afterSnapshot: {
+            kind: "merge_knowledge",
+            primary: updatedPrimary,
+            secondary: updatedSecondary,
+          },
+          nowIso,
+        });
+
+        this.deps.onProfileMutated?.();
+        return {
+          action: "merge",
+          targetId: primary.id,
+          mergedPrimaryId: primary.id,
+          mergedSecondaryId: secondary.id,
+          revisionId: rev.revisionId,
+          authority,
+          profileSyncTriggered: true,
+        };
+      }
+
+      if (input.targetKind === "fact") {
+        const [primary, secondary] = await Promise.all([
+          storage.facts.get(input.primaryId),
+          storage.facts.get(input.secondaryId),
+        ]);
+        if (!primary || !secondary) {
+          throw Object.assign(new Error("Merge primary or secondary fact not found."), {
+            code: "not_found",
+          });
+        }
+        const mergedEvidence = Array.from(new Set([...primary.evidenceIds, ...secondary.evidenceIds]));
+        const { secondaryLinks, createdLinkIds } = await moveLinks(
+          "fact",
+          secondary.id,
+          "fact",
+          primary.id,
+        );
+        const updatedPrimary = await storage.facts.upsert({
+          ...primary,
+          evidenceIds: mergedEvidence,
+          updatedAt: nowIso,
+        });
+        const updatedSecondary = await storage.facts.upsert({
+          ...secondary,
+          status: "superseded",
+          updatedAt: nowIso,
+        });
+        await Promise.all([
+          this.reindexLegacyRecord("fact", updatedPrimary),
+          this.reindexLegacyRecord("fact", updatedSecondary),
+        ]);
+        const rev = await this.recordRevision({
+          targetKind: "fact",
+          targetId: primary.id,
+          operation: "merge",
+          beforeSnapshot: {
+            kind: "merge_fact",
+            primary,
+            secondary,
+            secondaryLinks,
+            createdLinkIds,
+          },
+          afterSnapshot: {
+            kind: "merge_fact",
+            primary: updatedPrimary,
+            secondary: updatedSecondary,
+          },
+          nowIso,
+        });
+        this.deps.onProfileMutated?.();
+        return {
+          action: "merge",
+          targetId: primary.id,
+          mergedPrimaryId: primary.id,
+          mergedSecondaryId: secondary.id,
+          revisionId: rev.revisionId,
+          authority,
+          profileSyncTriggered: true,
+        };
+      }
+
+      if (input.targetKind === "episode") {
+        const [primary, secondary] = await Promise.all([
+          storage.episodes.get(input.primaryId),
+          storage.episodes.get(input.secondaryId),
+        ]);
+        if (!primary || !secondary) {
+          throw Object.assign(new Error("Merge primary or secondary episode not found."), {
+            code: "not_found",
+          });
+        }
+        const { secondaryLinks, createdLinkIds } = await moveLinks(
+          "episode",
+          secondary.id,
+          "episode",
+          primary.id,
+        );
+        const updatedPrimary = await storage.episodes.upsert({
+          ...primary,
+          evidenceIds: Array.from(new Set([...primary.evidenceIds, ...secondary.evidenceIds])),
+          participantIds: Array.from(
+            new Set([...primary.participantIds, ...secondary.participantIds]),
+          ),
+          updatedAt: nowIso,
+        });
+        await storage.episodes.delete(secondary.id);
+        await Promise.all([
+          this.reindexLegacyRecord("episode", updatedPrimary),
+          searchIndex.deleteDocument(secondary.id),
+        ]);
+        const rev = await this.recordRevision({
+          targetKind: "episode",
+          targetId: primary.id,
+          operation: "merge",
+          beforeSnapshot: {
+            kind: "merge_episode",
+            primary,
+            secondary,
+            secondaryLinks,
+            createdLinkIds,
+          },
+          afterSnapshot: { kind: "merge_episode", primary: updatedPrimary },
+          nowIso,
+        });
+        this.deps.onProfileMutated?.();
+        return {
+          action: "merge",
+          targetId: primary.id,
+          mergedPrimaryId: primary.id,
+          mergedSecondaryId: secondary.id,
+          revisionId: rev.revisionId,
+          authority,
+          profileSyncTriggered: true,
+        };
+      }
+
+      throw Object.assign(new Error(`Merge is not supported for targetKind "${input.targetKind}".`), {
+        code: "invalid_target_kind",
+      });
+    }
+
+    if (input.action === "link_organizer_item") {
+      // Strictly local Vault link: NEVER publishes private memory/research to Cloud spaces.
+      const link: MemoryOrganizerLinkRecord = await this.upsertOrganizerLink({
+        linkId: `link_${crypto.randomUUID()}`,
+        memoryKind: input.memoryKind,
+        memoryId: input.memoryId,
+        organizerItemType: input.organizerItemType,
+        organizerItemId: input.organizerItemId,
+        organizerItemTitle: input.organizerItemTitle ?? null,
+        linkRole: input.linkRole ?? "research",
+        createdBy: input.createdBy ?? "user",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      const rev = await this.recordRevision({
+        targetKind: input.memoryKind,
+        targetId: input.memoryId,
+        operation: "link",
+        beforeSnapshot: { kind: "link_create", linkId: link.linkId },
+        afterSnapshot: { kind: "link_create", link },
+        nowIso,
+      });
+      return {
+        action: "link_organizer_item",
+        targetId: link.linkId,
+        revisionId: rev.revisionId,
+        link: {
+          ...link,
+          organizerItemTitle: link.organizerItemTitle ?? null,
+        },
+        authority,
+      };
+    }
+
+    if (input.action === "unlink_organizer_item") {
+      let existing: MemoryOrganizerLinkRecord | null = null;
+      if (input.linkId) {
+        existing = await this.getOrganizerLink(input.linkId);
+      } else if (input.memoryKind && input.memoryId && input.organizerItemId) {
+        const matches = await this.listOrganizerLinks({
+          memoryKind: input.memoryKind,
+          memoryId: input.memoryId,
+          organizerItemType: input.organizerItemType,
+          organizerItemId: input.organizerItemId,
+        });
+        existing = matches[0] ?? null;
+      } else {
+        existing = await this.getOrganizerLink(input.targetId);
+      }
+      if (!existing) {
+        throw Object.assign(new Error("Organizer link not found."), { code: "not_found" });
+      }
+      await this.deleteOrganizerLink(existing.linkId);
+      const rev = await this.recordRevision({
+        targetKind: existing.memoryKind,
+        targetId: existing.memoryId,
+        operation: "unlink",
+        beforeSnapshot: { kind: "link_delete", link: existing },
+        afterSnapshot: { kind: "link_delete", linkId: existing.linkId },
+        nowIso,
+      });
+      return {
+        action: "unlink_organizer_item",
+        targetId: existing.linkId,
+        revisionId: rev.revisionId,
+        authority,
+      };
+    }
+
+    if (input.action === "retarget_organizer_link") {
+      const existing = await this.getOrganizerLink(input.linkId);
+      if (!existing) {
+        throw Object.assign(new Error(`Organizer link "${input.linkId}" not found.`), {
+          code: "not_found",
+        });
+      }
+      const updated = await this.upsertOrganizerLink({
+        ...existing,
+        organizerItemType: input.organizerItemType,
+        organizerItemId: input.organizerItemId,
+        organizerItemTitle:
+          input.organizerItemTitle !== undefined
+            ? input.organizerItemTitle
+            : (existing.organizerItemTitle ?? null),
+        linkRole: input.linkRole ?? existing.linkRole,
+        updatedAt: nowIso,
+      });
+      const rev = await this.recordRevision({
+        targetKind: existing.memoryKind,
+        targetId: existing.memoryId,
+        operation: "link",
+        beforeSnapshot: { kind: "link_retarget", link: existing },
+        afterSnapshot: { kind: "link_retarget", link: updated },
+        nowIso,
+      });
+      return {
+        action: "retarget_organizer_link",
+        targetId: updated.linkId,
+        revisionId: rev.revisionId,
+        link: {
+          ...updated,
+          organizerItemTitle: updated.organizerItemTitle ?? null,
+        },
+        authority,
+      };
+    }
+
+    if (input.action === "conversational_edit") {
+      const targetDescriptor = await (async (): Promise<{
+        beforeSummary: string;
+        recordJson: string;
+      }> => {
+        if (input.targetKind === "knowledge_entry" || isKnowledgeKind(input.targetKind)) {
+          const entry = await this.getKnowledgeEntry(input.targetId);
+          if (!entry) {
+            throw Object.assign(new Error(`Knowledge entry "${input.targetId}" not found.`), {
+              code: "not_found",
+            });
+          }
+          return {
+            beforeSummary: `[${entry.kind}] ${entry.title}: ${entry.content} (status=${entry.status})`,
+            recordJson: JSON.stringify(entry),
+          };
+        }
+        if (input.targetKind === "fact") {
+          const f = await storage.facts.get(input.targetId);
+          if (!f) throw Object.assign(new Error(`Fact "${input.targetId}" not found.`), { code: "not_found" });
+          return { beforeSummary: formatFactClaim(f), recordJson: JSON.stringify(f) };
+        }
+        if (input.targetKind === "preference") {
+          const p = await storage.preferences.get(input.targetId);
+          if (!p) throw Object.assign(new Error(`Preference "${input.targetId}" not found.`), { code: "not_found" });
+          return { beforeSummary: formatPreferenceClaim(p), recordJson: JSON.stringify(p) };
+        }
+        if (input.targetKind === "routine") {
+          const r = await storage.routines.get(input.targetId);
+          if (!r) throw Object.assign(new Error(`Routine "${input.targetId}" not found.`), { code: "not_found" });
+          return { beforeSummary: formatRoutineClaim(r), recordJson: JSON.stringify(r) };
+        }
+        const ep = await storage.episodes.get(input.targetId);
+        if (!ep) throw Object.assign(new Error(`Episode "${input.targetId}" not found.`), { code: "not_found" });
+        return { beforeSummary: `${ep.title}: ${ep.summary}`, recordJson: JSON.stringify(ep) };
+      })();
+
+      if (!input.confirmed) {
+        const inference = this.deps.getInferencePort?.();
+        if (!inference) {
+          throw Object.assign(
+            new Error("InferencePort is required to preview conversational edits."),
+            { code: "inference_unavailable" },
+          );
+        }
+        const structured = await inference.generateStructured({
+          modelProfile: "balanced",
+          schema: ConversationalEditProposalSchema,
+          messages: [
+            {
+              role: "system",
+              content:
+                "You translate a user's natural-language memory correction instruction into a structured patch against the exact memory record. Never invent evidence.",
+            },
+            {
+              role: "user",
+              content: JSON.stringify({
+                targetKind: input.targetKind,
+                targetId: input.targetId,
+                currentRecord: JSON.parse(targetDescriptor.recordJson),
+                instruction: input.instruction,
+              }),
+            },
+          ],
+          temperature: 0.1,
+          maxTokens: 600,
+        });
+        const proposed = structured.data;
+        const proposedOp = proposed.operation ?? "edit";
+        const proposedConf = proposed.confidence ?? 0.85;
+        const proposedPatch: MemoryExplorerEditPatch = {
+          ...((proposed.patch ?? {}) as MemoryExplorerEditPatch),
+        };
+        const afterSummary =
+          proposedOp === "retract"
+            ? `Retract memory (${proposed.explanation})`
+            : proposedOp === "confirm"
+              ? `Confirm memory (${targetDescriptor.beforeSummary})`
+              : `${targetDescriptor.beforeSummary} -> ${JSON.stringify(proposedPatch)}`;
+
+        const preview: MemoryExplorerConversationalPreview = {
+          requiresConfirmation: true,
+          targetKind: input.targetKind,
+          targetId: input.targetId,
+          operation: proposedOp,
+          explanation: proposed.explanation,
+          confidence: proposedConf,
+          beforeSummary: targetDescriptor.beforeSummary,
+          afterSummary,
+          proposedPatch,
+        };
+        return {
+          action: "conversational_edit",
+          targetId: input.targetId,
+          authority,
+          conversationalPreview: preview,
+        };
+      }
+
+      if (input.proposedOperation === "retract") {
+        return this.mutate({
+          action: "mark_no_longer_true",
+          targetKind: input.targetKind,
+          targetId: input.targetId,
+          claimText: input.instruction,
+        });
+      }
+
+      const patchToApply: MemoryExplorerEditPatch = {
+        ...(input.proposedPatch ?? {}),
+        ...(input.proposedOperation === "confirm" ? { confirmedByUser: true } : {}),
+      };
+      const applied = await this.applyEditMutation(
+        input.targetKind,
+        input.targetId,
+        patchToApply,
+        authority,
+        nowIso,
+        "conversational_edit",
+      );
+      return {
+        ...applied,
+        action: "conversational_edit",
+      };
+    }
+
+    if (input.action === "undo_revision") {
+      const revisions = await this.listRevisions(100);
+      const targetRev = input.revisionId
+        ? revisions.find((r) => r.revisionId === input.revisionId)
+        : revisions.find((r) => r.undoneAt === null);
+      if (!targetRev) {
+        throw Object.assign(new Error("No undoable memory revision found."), {
+          code: "not_found",
+        });
+      }
+      if (targetRev.undoneAt) {
+        throw Object.assign(new Error(`Revision "${targetRev.revisionId}" was already undone.`), {
+          code: "already_undone",
+        });
+      }
+
+      const snapshot = JSON.parse(targetRev.beforeSnapshotJson) as Record<string, unknown>;
+      const snapKind = String(snapshot["kind"] ?? "");
+
+      if (snapKind === "knowledge_entry") {
+        const rec = snapshot["record"] as KnowledgeEntryRecord;
+        const restored = await this.upsertKnowledgeEntry({ ...rec, updatedAt: nowIso });
+        await this.upsertKnowledgeSearchDoc(restored);
+      } else if (
+        snapKind === "fact" ||
+        snapKind === "preference" ||
+        snapKind === "routine" ||
+        snapKind === "episode"
+      ) {
+        const rec = snapshot["record"] as VaultFact | VaultPreference | VaultRoutine | VaultEpisode;
+        if (snapKind === "fact") {
+          await storage.facts.upsert({ ...(rec as VaultFact), updatedAt: nowIso });
+        } else if (snapKind === "preference") {
+          await storage.preferences.upsert({ ...(rec as VaultPreference), updatedAt: nowIso });
+        } else if (snapKind === "routine") {
+          await storage.routines.upsert({ ...(rec as VaultRoutine), updatedAt: nowIso });
+        } else {
+          await storage.episodes.upsert({ ...(rec as VaultEpisode), updatedAt: nowIso });
+        }
+        await this.reindexLegacyRecord(snapKind, rec);
+        if (typeof snapshot["tombstoneId"] === "string") {
+          await storage.tombstones.delete(snapshot["tombstoneId"]);
+        }
+      } else if (snapKind === "forget_knowledge") {
+        const rec = snapshot["record"] as KnowledgeEntryRecord;
+        const restored = await this.upsertKnowledgeEntry({ ...rec, updatedAt: nowIso });
+        await this.upsertKnowledgeSearchDoc(restored);
+        if (typeof snapshot["tombstoneId"] === "string") {
+          await storage.tombstones.delete(snapshot["tombstoneId"]);
+        }
+      } else if (snapKind === "merge_knowledge") {
+        const primary = snapshot["primary"] as KnowledgeEntryRecord;
+        const secondary = snapshot["secondary"] as KnowledgeEntryRecord;
+        const createdLinkIds = (snapshot["createdLinkIds"] as string[] | undefined) ?? [];
+        const secondaryLinks =
+          (snapshot["secondaryLinks"] as MemoryOrganizerLinkRecord[] | undefined) ?? [];
+        await Promise.all([
+          this.upsertKnowledgeEntry({ ...primary, updatedAt: nowIso }),
+          this.upsertKnowledgeEntry({ ...secondary, updatedAt: nowIso }),
+        ]);
+        for (const lid of createdLinkIds) {
+          await this.deleteOrganizerLink(lid);
+        }
+        for (const sl of secondaryLinks) {
+          await this.upsertOrganizerLink({ ...sl, updatedAt: nowIso });
+        }
+        await searchIndex.deleteGraphEdges?.({
+          edgeIds: [stableHashId("edge", `${secondary.id}:SUPERSEDED_BY:${primary.id}`)],
+        });
+        await Promise.all([
+          this.upsertKnowledgeSearchDoc(primary),
+          this.upsertKnowledgeSearchDoc(secondary),
+        ]);
+      } else if (snapKind === "merge_fact") {
+        const primary = snapshot["primary"] as VaultFact;
+        const secondary = snapshot["secondary"] as VaultFact;
+        const createdLinkIds = (snapshot["createdLinkIds"] as string[] | undefined) ?? [];
+        const secondaryLinks =
+          (snapshot["secondaryLinks"] as MemoryOrganizerLinkRecord[] | undefined) ?? [];
+        await Promise.all([
+          storage.facts.upsert({ ...primary, updatedAt: nowIso }),
+          storage.facts.upsert({ ...secondary, updatedAt: nowIso }),
+        ]);
+        for (const lid of createdLinkIds) {
+          await this.deleteOrganizerLink(lid);
+        }
+        for (const sl of secondaryLinks) {
+          await this.upsertOrganizerLink({ ...sl, updatedAt: nowIso });
+        }
+        await Promise.all([
+          this.reindexLegacyRecord("fact", primary),
+          this.reindexLegacyRecord("fact", secondary),
+        ]);
+      } else if (snapKind === "merge_episode") {
+        const primary = snapshot["primary"] as VaultEpisode;
+        const secondary = snapshot["secondary"] as VaultEpisode;
+        const createdLinkIds = (snapshot["createdLinkIds"] as string[] | undefined) ?? [];
+        const secondaryLinks =
+          (snapshot["secondaryLinks"] as MemoryOrganizerLinkRecord[] | undefined) ?? [];
+        await Promise.all([
+          storage.episodes.upsert({ ...primary, updatedAt: nowIso }),
+          storage.episodes.upsert({ ...secondary, updatedAt: nowIso }),
+        ]);
+        for (const lid of createdLinkIds) {
+          await this.deleteOrganizerLink(lid);
+        }
+        for (const sl of secondaryLinks) {
+          await this.upsertOrganizerLink({ ...sl, updatedAt: nowIso });
+        }
+        await Promise.all([
+          this.reindexLegacyRecord("episode", primary),
+          this.reindexLegacyRecord("episode", secondary),
+        ]);
+      } else if (snapKind === "link_create") {
+        const linkId = String(snapshot["linkId"]);
+        await this.deleteOrganizerLink(linkId);
+      } else if (snapKind === "link_delete" || snapKind === "link_retarget") {
+        const link = snapshot["link"] as MemoryOrganizerLinkRecord;
+        await this.upsertOrganizerLink({ ...link, updatedAt: nowIso });
+      }
+
+      await this.markRevisionUndone(targetRev.revisionId, nowIso);
+      this.deps.onProfileMutated?.();
+      return {
+        action: "undo_revision",
+        targetId: targetRev.targetId,
+        undoneRevisionId: targetRev.revisionId,
+        authority,
+        profileSyncTriggered: true,
+      };
     }
 
     if (
@@ -1208,21 +3468,85 @@ export class BrainWorkerMemoryExplorerService {
             ? "no_longer_true"
             : "forgotten";
 
-      const targetExists = await (async () => {
+      if (input.targetKind === "knowledge_entry" || isKnowledgeKind(input.targetKind)) {
+        const existing = await this.getKnowledgeEntry(input.targetId);
+        if (!existing && !input.claimText?.trim()) {
+          throw Object.assign(
+            new Error(`${input.targetKind} "${input.targetId}" not found.`),
+            { code: "not_found" },
+          );
+        }
+        const claimText =
+          input.claimText?.trim() ||
+          (existing ? `${existing.title}: ${existing.content}` : input.targetId);
+        const tombstone: VaultTombstone = await storage.tombstones.upsert({
+          id: `tomb_${crypto.randomUUID()}`,
+          claimText,
+          ...(existing?.subjectId ? { subjectId: existing.subjectId } : {}),
+          reason,
+          blockedEvidenceIds: existing?.evidenceIds ?? [],
+          createdAt: nowIso,
+        });
+        if (existing) {
+          const updated = await this.upsertKnowledgeEntry({
+            ...existing,
+            status: "retracted",
+            updatedAt: nowIso,
+          });
+          await this.upsertKnowledgeSearchDoc(updated);
+          const rev = await this.recordRevision({
+            targetKind: existing.kind,
+            targetId: existing.id,
+            operation: input.action === "forget" ? "forget" : "retract",
+            beforeSnapshot: {
+              kind: "forget_knowledge",
+              record: existing,
+              tombstoneId: tombstone.id,
+            },
+            afterSnapshot: {
+              kind: "forget_knowledge",
+              record: updated,
+              tombstoneId: tombstone.id,
+            },
+            nowIso,
+          });
+          this.deps.onProfileMutated?.();
+          return {
+            action: input.action,
+            targetId: input.targetId,
+            authority,
+            tombstoneId: tombstone.id,
+            revisionId: rev.revisionId,
+            deletedDerivedIds: [existing.id],
+            removedSearchDocIds: [existing.id],
+            profileSyncTriggered: true,
+          };
+        }
+        this.deps.onProfileMutated?.();
+        return {
+          action: input.action,
+          targetId: input.targetId,
+          authority,
+          tombstoneId: tombstone.id,
+          profileSyncTriggered: true,
+        };
+      }
+
+      const beforeRecord = await (async () => {
         switch (input.targetKind) {
           case "fact":
-            return Boolean(await storage.facts.get(input.targetId));
+            return storage.facts.get(input.targetId);
           case "preference":
-            return Boolean(await storage.preferences.get(input.targetId));
+            return storage.preferences.get(input.targetId);
           case "routine":
-            return Boolean(await storage.routines.get(input.targetId));
+            return storage.routines.get(input.targetId);
           case "relationship":
-            return Boolean(await storage.relationships.get(input.targetId));
+            return storage.relationships.get(input.targetId);
           case "episode":
-            return Boolean(await storage.episodes.get(input.targetId));
+            return storage.episodes.get(input.targetId);
         }
       })();
-      if (!targetExists && !input.claimText?.trim()) {
+      if (!beforeRecord && !input.claimText?.trim()) {
         throw Object.assign(
           new Error(`${input.targetKind} "${input.targetId}" not found.`),
           { code: "not_found" },
@@ -1249,6 +3573,33 @@ export class BrainWorkerMemoryExplorerService {
       for (const key of res.suppressedPreferenceKeys) {
         await this.recordUserOverrideWatermark({ suppressedKey: key });
       }
+
+      let revisionId: string | undefined;
+      if (
+        beforeRecord &&
+        (input.targetKind === "fact" ||
+          input.targetKind === "preference" ||
+          input.targetKind === "routine" ||
+          input.targetKind === "episode")
+      ) {
+        const rev = await this.recordRevision({
+          targetKind: input.targetKind,
+          targetId: input.targetId,
+          operation: input.action === "forget" ? "forget" : "retract",
+          beforeSnapshot: {
+            kind: input.targetKind,
+            record: beforeRecord,
+            tombstoneId: res.tombstone.id,
+          },
+          afterSnapshot: {
+            kind: input.targetKind,
+            deleted: true,
+            tombstoneId: res.tombstone.id,
+          },
+          nowIso,
+        });
+        revisionId = rev.revisionId;
+      }
       this.deps.onProfileMutated?.();
 
       return {
@@ -1256,6 +3607,7 @@ export class BrainWorkerMemoryExplorerService {
         targetId: input.targetId,
         authority,
         tombstoneId: res.tombstone.id,
+        ...(revisionId ? { revisionId } : {}),
         deletedDerivedIds: [
           ...res.removedFactIds,
           ...res.removedPreferenceIds,

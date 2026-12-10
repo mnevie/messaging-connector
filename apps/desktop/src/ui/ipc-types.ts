@@ -90,7 +90,135 @@ export type MemoryExplorerScope =
   | "facts"
   | "preferences"
   | "routines"
+  | "decisions"
+  | "goals"
+  | "links"
   | "evidence";
+
+export type MemoryExplorerKnowledgeKind =
+  | "goal"
+  | "constraint"
+  | "alternative"
+  | "decision"
+  | "rationale"
+  | "outcome"
+  | "commitment"
+  | "open_question";
+
+export type MemoryExplorerKnowledgeStatus =
+  | "active"
+  | "superseded"
+  | "resolved"
+  | "completed"
+  | "abandoned"
+  | "retracted";
+
+export type MemoryExplorerLinkMemoryKind =
+  | "episode"
+  | "fact"
+  | "preference"
+  | "routine"
+  | "summary"
+  | "evidence"
+  | MemoryExplorerKnowledgeKind;
+
+export type MemoryExplorerOrganizerItemType =
+  | "task"
+  | "subtask"
+  | "event"
+  | "list"
+  | "list_item"
+  | "reminder";
+
+export type MemoryExplorerLinkRole =
+  | "research"
+  | "origin"
+  | "decision_context"
+  | "constraint"
+  | "outcome";
+
+export interface MemoryExplorerOrganizerLinkView {
+  linkId: string;
+  memoryKind: MemoryExplorerLinkMemoryKind;
+  memoryId: string;
+  memoryTitle?: string | null;
+  organizerItemType: MemoryExplorerOrganizerItemType;
+  organizerItemId: string;
+  organizerItemTitle: string | null;
+  linkRole: MemoryExplorerLinkRole;
+  createdBy: "user" | "pipeline" | "mobile_capture";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryExplorerKnowledgeEntryView {
+  id: string;
+  kind: MemoryExplorerKnowledgeKind;
+  title: string;
+  content: string;
+  subjectId: string;
+  subjectLabel: string;
+  status: MemoryExplorerKnowledgeStatus;
+  effectiveFrom: string | null;
+  effectiveUntil: string | null;
+  authoredBy: string | null;
+  confirmedByUser: boolean;
+  confirmedAt: string | null;
+  supersededById: string | null;
+  supersedesId: string | null;
+  decisionId: string | null;
+  confidence: number;
+  participantIds: string[];
+  participantLabels: string[];
+  evidenceIds: string[];
+  metadata: Record<string, unknown>;
+  organizerLinks: MemoryExplorerOrganizerLinkView[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryExplorerDecisionTraceView {
+  decisionId: string;
+  whatWasDecided: MemoryExplorerKnowledgeEntryView | null;
+  why: {
+    rationale: MemoryExplorerKnowledgeEntryView[];
+    constraints: MemoryExplorerKnowledgeEntryView[];
+    alternatives: MemoryExplorerKnowledgeEntryView[];
+  };
+  outcomes: MemoryExplorerKnowledgeEntryView[];
+  whatReplacedIt: {
+    replaces: MemoryExplorerKnowledgeEntryView[];
+    replacedBy: MemoryExplorerKnowledgeEntryView[];
+    chain: MemoryExplorerKnowledgeEntryView[];
+  };
+  whatRemainsUndone: {
+    openQuestions: MemoryExplorerKnowledgeEntryView[];
+    unresolvedCommitments: MemoryExplorerKnowledgeEntryView[];
+    unresolvedGoals: MemoryExplorerKnowledgeEntryView[];
+  };
+  linkedOrganizerItems: MemoryExplorerOrganizerLinkView[];
+  evidenceIds: string[];
+}
+
+export interface MemoryExplorerRevisionView {
+  revisionId: string;
+  targetKind: string;
+  targetId: string;
+  operation:
+    | "edit"
+    | "merge"
+    | "supersede"
+    | "link"
+    | "unlink"
+    | "conversational_edit"
+    | "confirm"
+    | "forget"
+    | "retract";
+  beforeSnapshotJson: string;
+  afterSnapshotJson: string;
+  undoneAt: string | null;
+  createdAt: string;
+}
 
 export type MemoryExplorerReadOnlyReason =
   | "writable"
@@ -133,6 +261,7 @@ export interface MemoryExplorerEpisodeView {
   participantIds: string[];
   participantLabels: string[];
   evidenceIds: string[];
+  organizerLinks?: MemoryExplorerOrganizerLinkView[];
   createdAt: string;
   updatedAt: string;
 }
@@ -193,6 +322,7 @@ export interface MemoryExplorerFactView {
   confidence: number;
   evidenceIds: string[];
   status: "active" | "superseded" | "retracted";
+  organizerLinks?: MemoryExplorerOrganizerLinkView[];
   createdAt: string;
   updatedAt: string;
 }
@@ -205,6 +335,7 @@ export interface MemoryExplorerPreferenceView {
   explicit: boolean;
   confidence: number;
   evidenceIds: string[];
+  organizerLinks?: MemoryExplorerOrganizerLinkView[];
   createdAt: string;
   updatedAt: string;
 }
@@ -216,6 +347,7 @@ export interface MemoryExplorerRoutineView {
   confidence: number;
   evidenceIds: string[];
   active: boolean;
+  organizerLinks?: MemoryExplorerOrganizerLinkView[];
   createdAt: string;
   updatedAt: string;
 }
@@ -248,11 +380,31 @@ export interface MemoryExplorerEvidenceView {
     storedChars: number;
   } | null;
   attachments: MemoryExplorerAttachmentMeta[];
+  organizerLinks?: MemoryExplorerOrganizerLinkView[];
+}
+
+export interface MemoryExplorerBrowseFilters {
+  kind?:
+    | MemoryExplorerKnowledgeKind
+    | "fact"
+    | "preference"
+    | "routine"
+    | "episode"
+    | "summary"
+    | "all";
+  confirmationStatus?: "all" | "confirmed" | "unconfirmed";
+  effectiveFrom?: string;
+  effectiveUntil?: string;
+  includeSuperseded?: boolean;
+  organizerItemId?: string;
+  organizerItemType?: MemoryExplorerOrganizerItemType;
+  status?: MemoryExplorerKnowledgeStatus | "all";
 }
 
 export interface MemoryExplorerBrowseInput {
   scope: MemoryExplorerScope;
   limit?: number;
+  filters?: MemoryExplorerBrowseFilters;
 }
 
 export interface MemoryExplorerBrowseResult {
@@ -266,17 +418,30 @@ export interface MemoryExplorerBrowseResult {
   preferences: MemoryExplorerPreferenceView[];
   routines: MemoryExplorerRoutineView[];
   evidence: MemoryExplorerEvidenceView[];
+  knowledgeEntries?: MemoryExplorerKnowledgeEntryView[];
+  links?: MemoryExplorerOrganizerLinkView[];
+  revisions?: MemoryExplorerRevisionView[];
+  decisionTraces?: MemoryExplorerDecisionTraceView[];
 }
 
 export interface MemoryExplorerSearchInput {
   query: string;
   scope?: MemoryExplorerScope | "all";
   limit?: number;
+  filters?: MemoryExplorerBrowseFilters;
 }
 
 export interface MemoryExplorerSearchHitView {
   docId: string;
-  kind: "evidence" | "episode" | "fact" | "preference" | "routine" | "person" | "summary";
+  kind:
+    | "evidence"
+    | "episode"
+    | "fact"
+    | "preference"
+    | "routine"
+    | "person"
+    | "summary"
+    | MemoryExplorerKnowledgeKind;
   score: number;
   snippet: string;
   framedSnippet?: string;
@@ -301,7 +466,16 @@ export interface MemoryExplorerSearchResult {
 }
 
 export interface MemoryExplorerProvenanceInput {
-  targetKind: "episode" | "fact" | "preference" | "routine" | "relationship" | "evidence" | "search_hit";
+  targetKind:
+    | "episode"
+    | "fact"
+    | "preference"
+    | "routine"
+    | "relationship"
+    | "evidence"
+    | "search_hit"
+    | "knowledge_entry"
+    | MemoryExplorerKnowledgeKind;
   targetId: string;
   evidenceIds?: string[];
 }
@@ -316,6 +490,7 @@ export interface MemoryExplorerProvenanceResult {
 
 export interface MemoryExplorerEditPatch {
   title?: string;
+  content?: string;
   summary?: string;
   themes?: string[];
   occurredAt?: string;
@@ -329,18 +504,34 @@ export interface MemoryExplorerEditPatch {
   cadence?: string;
   active?: boolean;
   confidence?: number;
+  status?: MemoryExplorerKnowledgeStatus;
+  effectiveFrom?: string | null;
+  effectiveUntil?: string | null;
+  authoredBy?: string | null;
+  confirmedByUser?: boolean;
+  supersededById?: string | null;
+  supersedesId?: string | null;
+  decisionId?: string | null;
 }
+
+export type MemoryExplorerEditableTargetKind =
+  | "fact"
+  | "preference"
+  | "routine"
+  | "episode"
+  | "knowledge_entry"
+  | MemoryExplorerKnowledgeKind;
 
 export type MemoryExplorerMutateInput =
   | {
       action: "edit";
-      targetKind: "fact" | "preference" | "routine" | "episode";
+      targetKind: MemoryExplorerEditableTargetKind;
       targetId: string;
       patch: MemoryExplorerEditPatch;
     }
   | {
       action: "mark_incorrect" | "mark_no_longer_true" | "forget";
-      targetKind: "fact" | "preference" | "routine" | "relationship" | "episode";
+      targetKind: MemoryExplorerEditableTargetKind | "relationship";
       targetId: string;
       claimText?: string;
     }
@@ -349,13 +540,93 @@ export type MemoryExplorerMutateInput =
       targetKind?: "evidence";
       targetId: string;
       evidenceId?: string;
+    }
+  | {
+      action: "confirm";
+      targetKind: "knowledge_entry" | MemoryExplorerKnowledgeKind;
+      targetId: string;
+      confirmed?: boolean;
+    }
+  | {
+      action: "merge";
+      targetKind: MemoryExplorerEditableTargetKind;
+      primaryId: string;
+      secondaryId: string;
+      targetId?: string;
+    }
+  | {
+      action: "link_organizer_item";
+      memoryKind: MemoryExplorerLinkMemoryKind;
+      memoryId: string;
+      organizerItemType: MemoryExplorerOrganizerItemType;
+      organizerItemId: string;
+      organizerItemTitle?: string | null;
+      linkRole?: MemoryExplorerLinkRole;
+      createdBy?: "user" | "pipeline" | "mobile_capture";
+      targetId?: string;
+    }
+  | {
+      action: "unlink_organizer_item";
+      linkId?: string;
+      memoryKind?: MemoryExplorerLinkMemoryKind;
+      memoryId?: string;
+      organizerItemType?: MemoryExplorerOrganizerItemType;
+      organizerItemId?: string;
+      targetId: string;
+    }
+  | {
+      action: "retarget_organizer_link";
+      linkId: string;
+      organizerItemType: MemoryExplorerOrganizerItemType;
+      organizerItemId: string;
+      organizerItemTitle?: string | null;
+      linkRole?: MemoryExplorerLinkRole;
+      targetId?: string;
+    }
+  | {
+      action: "conversational_edit";
+      targetKind: MemoryExplorerEditableTargetKind;
+      targetId: string;
+      instruction: string;
+      confirmed?: boolean;
+      proposedPatch?: MemoryExplorerEditPatch;
+      proposedOperation?: "edit" | "supersede" | "retract" | "confirm";
+    }
+  | {
+      action: "undo_revision";
+      revisionId?: string;
+      targetId?: string;
+    }
+  | {
+      action: "get_decision_trace";
+      decisionId: string;
+      targetId?: string;
     };
+
+export interface MemoryExplorerConversationalPreview {
+  requiresConfirmation: true;
+  targetKind: MemoryExplorerEditableTargetKind;
+  targetId: string;
+  operation: "edit" | "supersede" | "retract" | "confirm";
+  explanation: string;
+  confidence: number;
+  beforeSummary: string;
+  afterSummary: string;
+  proposedPatch: MemoryExplorerEditPatch;
+}
 
 export interface MemoryExplorerMutateResult {
   action: MemoryExplorerMutateInput["action"];
   targetId: string;
   authority: MemoryExplorerWriteAuthority;
   tombstoneId?: string;
+  revisionId?: string;
+  undoneRevisionId?: string;
+  mergedPrimaryId?: string;
+  mergedSecondaryId?: string;
+  link?: MemoryExplorerOrganizerLinkView;
+  conversationalPreview?: MemoryExplorerConversationalPreview;
+  decisionTrace?: MemoryExplorerDecisionTraceView;
   deletedEvidenceIds?: string[];
   deletedDerivedIds?: string[];
   removedSearchDocIds?: string[];
@@ -644,6 +915,10 @@ export interface VaultOpenExportResultView {
     tombstones: number;
     checkpoints: number;
     calendarEvents: number;
+    knowledgeEntries?: number;
+    memoryOrganizerLinks?: number;
+    memoryRevisions?: number;
+    compactionCheckpoints?: number;
   };
 }
 
@@ -988,6 +1263,12 @@ export interface MessagingConnectorBridge {
     mutate(
       input: MemoryExplorerMutateInput,
     ): Promise<MemoryExplorerActionResult<MemoryExplorerMutateResult>>;
+    getDecisionTrace?(
+      decisionId: string,
+    ): Promise<MemoryExplorerActionResult<MemoryExplorerDecisionTraceView>>;
+    listRevisions?(
+      limit?: number,
+    ): Promise<MemoryExplorerActionResult<MemoryExplorerRevisionView[]>>;
   };
 
   checkForUpdates(): Promise<AppUiState>;
