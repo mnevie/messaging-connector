@@ -183,6 +183,38 @@ function assertNoOtlpContentOrSecretLeaks(value: unknown, path = "$"): void {
         throw new Error(`OTLP telemetry privacy violation at ${path}.${k}: forbidden key "${k}"`);
       }
       assertNoOtlpContentOrSecretLeaks(v, `${path}.${k}`);
+      if (k === "bytesValue" && typeof v === "string" && v.trim().length > 0) {
+        let decodedBytesText: string | null = null;
+        try {
+          const normalizedB64 = v.trim().replace(/-/g, "+").replace(/_/g, "/");
+          const padded = normalizedB64.padEnd(Math.ceil(normalizedB64.length / 4) * 4, "=");
+          const buf = Buffer.from(padded, "base64");
+          if (buf.byteLength > 0) {
+            decodedBytesText = buf.toString("utf8");
+          }
+        } catch {
+          // Ignore invalid base64 decode errors ONLY; never swallow privacy leak assertions below.
+        }
+        if (decodedBytesText !== null) {
+          assertContentFreeTelemetry(decodedBytesText, `${path}.bytesValue[decoded]`);
+          assertNoOtlpContentOrSecretLeaks(decodedBytesText, `${path}.bytesValue[decoded]`);
+          let decodedJson: unknown = null;
+          let hasDecodedJson = false;
+          try {
+            const parsed = JSON.parse(decodedBytesText) as unknown;
+            if (parsed && typeof parsed === "object") {
+              decodedJson = parsed;
+              hasDecodedJson = true;
+            }
+          } catch {
+            // Non-JSON payload; plain decoded string was already checked above.
+          }
+          if (hasDecodedJson) {
+            assertContentFreeTelemetry(decodedJson, `${path}.bytesValue[decodedJson]`);
+            assertNoOtlpContentOrSecretLeaks(decodedJson, `${path}.bytesValue[decodedJson]`);
+          }
+        }
+      }
     }
   }
 }

@@ -653,6 +653,53 @@ describe("MNE-693 Privacy Telemetry Guards & EvalConsentStore (pure-TS)", () => 
           },
         ],
       },
+      // Base64 bytesValue PII / secret / JSON bypass attempts
+      {
+        resourceLogs: [
+          {
+            scopeLogs: [
+              {
+                logRecords: [
+                  {
+                    body: {
+                      bytesValue: Buffer.from("alice.secret@example.org", "utf8").toString(
+                        "base64",
+                      ),
+                    },
+                    attributes: [],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        resourceLogs: [
+          {
+            scopeLogs: [
+              {
+                logRecords: [
+                  {
+                    body: { stringValue: "brain.shadow_parity" },
+                    attributes: [
+                      {
+                        key: "mnevie.brain.meta",
+                        value: {
+                          bytesValue: Buffer.from(
+                            JSON.stringify({ prompt: SENTINELS.prompt }),
+                            "utf8",
+                          ).toString("base64"),
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
     ];
     for (const env of leakyOtlpEnvelopes) {
       expect(() => assertOtlpPayloadContentFree(env)).toThrow();
