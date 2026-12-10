@@ -377,6 +377,8 @@ describe("BrainMigrationController & R3 / Authority Sync (pure-TS)", () => {
     // Execute 5-step migration
     const migRes = await controller.runMigration();
     expect(migRes.ok).toBe(true);
+    expect(migRes.data.inProgress).toBe(false);
+    expect(migRes.data.currentStep).toBe("idle");
     expect(migRes.data.migration?.status).toBe("activated");
     expect(migRes.data.migration?.brainAuthorityMode).toBe("desktop_primary");
     expect(migRes.data.migration?.legacyDataState).toBe("retained");
@@ -412,6 +414,8 @@ describe("BrainMigrationController & R3 / Authority Sync (pure-TS)", () => {
       confirmationPhrase: LEGACY_DATA_PURGE_CONFIRMATION_PHRASE,
     });
     expect(goodPurge.ok).toBe(true);
+    expect(goodPurge.data.inProgress).toBe(false);
+    expect(goodPurge.data.currentStep).toBe("idle");
     expect(goodPurge.data.migration?.legacyDataState).toBe("purged");
     expect(goodPurge.payload?.summary).toEqual({ evidence: 1, episodes: 1, facts: 1 });
   });
@@ -826,5 +830,122 @@ describe("BrainMigrationController & R3 / Authority Sync (pure-TS)", () => {
     } finally {
       await service.stop();
     }
+  });
+
+  it("MNE-699: resets inProgress and currentStep to idle before returning UI state on 401 and error/success paths", async () => {
+    const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let failAbort = true;
+    let failPurge = true;
+
+    const controller = new BrainMigrationController({
+      resolveCloudAuth: async () => ({
+        authBaseUrl: "https://cloud.example.test",
+        accessToken: "bearer-mig-token",
+      }),
+      getTargetDeviceId: () => "mac-1",
+      getTargetVaultId: () => "vault-1",
+      importSnapshotInBrainWorker: async () => {
+        throw new Error("should not be called");
+      },
+      fetchImpl: async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/api/mobile/brain/migration/start") {
+          return jsonResponse(401, { error: "unauthorized" });
+        }
+        if (url.pathname === "/api/mobile/brain/migration/status") {
+          return jsonResponse(200, {
+            migrationId: "mig-1",
+            status: "paused",
+            brainAuthorityMode: "cloud_legacy",
+            legacyDataState: "retained",
+            targetDeviceId: "mac-1",
+            targetVaultId: "vault-1",
+            snapshotSha256: null,
+            snapshotCounts: null,
+            verifiedCounts: null,
+            exportWatermarkAt: null,
+            pausedAt: "2026-12-10T01:00:00.000Z",
+            exportedAt: null,
+            verifiedAt: null,
+            activatedAt: null,
+            abortedAt: null,
+            legacyPurgedAt: null,
+            lastErrorCode: null,
+          });
+        }
+        if (url.pathname === "/api/mobile/brain/migration/abort") {
+          if (failAbort) {
+            return jsonResponse(500, { error: "internal_error", message: "abort failed" });
+          }
+          return jsonResponse(200, {
+            migrationId: "mig-1",
+            status: "aborted",
+            brainAuthorityMode: "cloud_legacy",
+            legacyDataState: "retained",
+            targetDeviceId: "mac-1",
+            targetVaultId: "vault-1",
+            snapshotSha256: null,
+            snapshotCounts: null,
+            verifiedCounts: null,
+            exportWatermarkAt: null,
+            pausedAt: "2026-12-10T01:00:00.000Z",
+            exportedAt: null,
+            verifiedAt: null,
+            activatedAt: null,
+            abortedAt: "2026-12-10T01:02:00.000Z",
+            legacyPurgedAt: null,
+            lastErrorCode: null,
+          });
+        }
+        if (url.pathname === "/api/mobile/brain/migration/purge-legacy") {
+          if (failPurge) {
+            return jsonResponse(500, { error: "internal_error", message: "purge failed" });
+          }
+          return jsonResponse(200, {
+            ok: true,
+            legacyDataState: "purged",
+            purgedAt: "2026-12-10T01:10:00.000Z",
+            summary: { evidence: 0 },
+          });
+        }
+        return jsonResponse(404, { error: "not_found" });
+      },
+    });
+
+    const startErr = await controller.runMigration();
+    expect(startErr.ok).toBe(false);
+    expect(startErr.errorCode).toBe("unauthorized");
+    expect(startErr.data.inProgress).toBe(false);
+    expect(startErr.data.currentStep).toBe("idle");
+
+    const abortErr = await controller.abortMigration({ reason: "test_err" });
+    expect(abortErr.ok).toBe(false);
+    expect(abortErr.data.inProgress).toBe(false);
+    expect(abortErr.data.currentStep).toBe("idle");
+
+    failAbort = false;
+    const abortOk = await controller.abortMigration({ reason: "test_ok" });
+    expect(abortOk.ok).toBe(true);
+    expect(abortOk.data.inProgress).toBe(false);
+    expect(abortOk.data.currentStep).toBe("idle");
+
+    await controller.onCloudAuthorityObserved("desktop_primary");
+    const purgeErr = await controller.purgeLegacyCloudData({
+      confirmDeleteLegacyCloudData: true,
+      confirmationPhrase: LEGACY_DATA_PURGE_CONFIRMATION_PHRASE,
+    });
+    expect(purgeErr.ok).toBe(false);
+    expect(purgeErr.data.inProgress).toBe(false);
+    expect(purgeErr.data.currentStep).toBe("idle");
+
+    failPurge = false;
+    const purgeOk = await controller.purgeLegacyCloudData({
+      confirmDeleteLegacyCloudData: true,
+      confirmationPhrase: LEGACY_DATA_PURGE_CONFIRMATION_PHRASE,
+    });
+    expect(purgeOk.ok).toBe(true);
+    expect(purgeOk.data.inProgress).toBe(false);
+    expect(purgeOk.data.currentStep).toBe("idle");
+    void userId;
   });
 });
