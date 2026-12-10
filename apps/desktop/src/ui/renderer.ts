@@ -37,7 +37,35 @@ declare global {
 const SAFE_QR_DATA_URL_REGEX =
   /^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/i;
 
-const bridge = window.messagingConnector;
+interface DesktopEvalParticipationUiState {
+  accountMode: "accountless" | "signed_in";
+  explicitUserChoice: boolean | null;
+  inheritedDefault: false;
+  effectiveOptIn: boolean;
+  retentionDays: number;
+  retentionExplanation: string;
+  redactionExplanation: string;
+  deletionProcedure: string;
+  lastSyncedAtIso?: string | null;
+  lastSyncError?: string | null;
+}
+
+interface BridgeWithEvalParticipation extends MessagingConnectorBridge {
+  evalParticipation?: {
+    getState(): Promise<{
+      ok: boolean;
+      data?: DesktopEvalParticipationUiState;
+      errorMessage?: string;
+    }>;
+    setEnabled(enabled: boolean): Promise<{
+      ok: boolean;
+      data?: DesktopEvalParticipationUiState;
+      errorMessage?: string;
+    }>;
+  };
+}
+
+const bridge = window.messagingConnector as BridgeWithEvalParticipation;
 
 let currentState: AppUiState | null = null;
 let activeView: DesktopNavView = { kind: "overview" };
@@ -105,6 +133,9 @@ let lastIssuedLocalToken: IssuedLocalAppTokenView | null = null;
 let newLocalAppClientIdDraft = "";
 let newLocalAppNameDraft = "";
 const newLocalAppCapsDraft = new Set<DesktopAppCapability>(["read_memories"]);
+let evalParticipationState: DesktopEvalParticipationUiState | null = null;
+let evalParticipationLoading = false;
+let evalParticipationFeedback: { tone: "ok" | "error"; message: string } | null = null;
 
 function reportAsyncUiError(err: unknown): void {
   uiTransientError = err instanceof Error ? err.message : String(err);
@@ -346,16 +377,30 @@ async function openSettingsView(): Promise<void> {
   uiTransientError = null;
   aiPermissionsFeedback = null;
   aiPermissionsLoading = true;
+  evalParticipationFeedback = null;
+  evalParticipationLoading = Boolean(bridge.evalParticipation);
   if (currentState) {
     render(currentState);
   }
   try {
     const api = bridge.aiPermissions;
-    if (api) {
-      const res = await api.getState();
-      aiPermissionsState = res.data;
-      if (!res.ok && res.errorMessage) {
-        aiPermissionsFeedback = { tone: "error", message: res.errorMessage };
+    const evalApi = bridge.evalParticipation;
+    const [permsRes, evalRes] = await Promise.all([
+      api ? api.getState() : Promise.resolve(null),
+      evalApi ? evalApi.getState() : Promise.resolve(null),
+    ]);
+    if (permsRes) {
+      aiPermissionsState = permsRes.data;
+      if (!permsRes.ok && permsRes.errorMessage) {
+        aiPermissionsFeedback = { tone: "error", message: permsRes.errorMessage };
+      }
+    }
+    if (evalRes) {
+      if (evalRes.data) {
+        evalParticipationState = evalRes.data;
+      }
+      if (!evalRes.ok && evalRes.errorMessage) {
+        evalParticipationFeedback = { tone: "error", message: evalRes.errorMessage };
       }
     }
   } catch (err) {
@@ -365,6 +410,7 @@ async function openSettingsView(): Promise<void> {
     };
   } finally {
     aiPermissionsLoading = false;
+    evalParticipationLoading = false;
     if (currentState) {
       render(currentState);
     }
@@ -2443,7 +2489,155 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
   diagCard.append(dHeader, dDesc, dActions, filePathEl, previewEl);
   frag.appendChild(diagCard);
 
+  frag.appendChild(renderEvalParticipationPrivacyCard(state, { compact: true }));
+
   return frag;
+}
+
+function renderEvalParticipationPrivacyCard(
+  state: AppUiState,
+  options: { compact?: boolean } = {},
+): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.dataset["evalConsentCard"] = "true";
+
+  const isSignedIn = Boolean(state.vaultLifecycle?.boundUserId) && !state.vaultLifecycle?.signedOutLocked;
+  const effectiveState: DesktopEvalParticipationUiState = evalParticipationState ?? {
+    accountMode: isSignedIn ? "signed_in" : "accountless",
+    explicitUserChoice: null,
+    inheritedDefault: false,
+    effectiveOptIn: false,
+    retentionDays: 30,
+    retentionExplanation:
+      "Off by default. Only when explicitly enabled on a signed-in account, redacted evaluation bundles may be retained for up to 30 days before automatic expiry.",
+    redactionExplanation:
+      "Telemetry sent to Dash0 is strictly content-free (zero prompts, messages, attachments, or tool payloads). Evaluation uploads scrub tokens, emails, phones, and gold answers before leaving your device.",
+    deletionProcedure:
+      "Toggle off here or in Web Settings -> Help improve Mnevie at any time to stop queued & future uploads immediately and purge derived evaluation bundles, or email privacy@mnevie.com.",
+  };
+  const isAccountless = !isSignedIn || effectiveState.accountMode === "accountless";
+  const effectiveOptIn = !isAccountless && effectiveState.effectiveOptIn;
+
+  const head = document.createElement("div");
+  head.className = "card-header";
+  const title = document.createElement("h2");
+  title.textContent = "Help Improve Mnevie (Evaluation Opt-In)";
+  const badge = createBadge(
+    isAccountless ? "warn" : effectiveOptIn ? "connected" : "ok",
+    isAccountless
+      ? "Blocked (Accountless)"
+      : effectiveOptIn
+        ? "Opted In (Redacted)"
+        : "Off by Default",
+  );
+  badge.dataset["evalConsentBadge"] = "true";
+  head.append(title, badge);
+  card.appendChild(head);
+
+  if (evalParticipationFeedback) {
+    const fb = document.createElement("div");
+    fb.className = `banner ${evalParticipationFeedback.tone === "ok" ? "ok" : "error"}`;
+    fb.textContent = evalParticipationFeedback.message;
+    card.appendChild(fb);
+  }
+
+  const desc = document.createElement("div");
+  desc.className = "sub";
+  desc.style.marginBottom = "10px";
+  desc.textContent = isAccountless
+    ? "Accountless Vaults never upload evaluation telemetry or artifacts. Sign in to manage optional redacted evaluation participation."
+    : effectiveState.redactionExplanation;
+  card.appendChild(desc);
+
+  if (!options.compact) {
+    const retNote = document.createElement("div");
+    retNote.className = "sub";
+    retNote.style.marginBottom = "6px";
+    retNote.textContent = `Retention: ${effectiveState.retentionExplanation}`;
+    card.appendChild(retNote);
+
+    const delNote = document.createElement("div");
+    delNote.className = "sub";
+    delNote.style.marginBottom = "10px";
+    delNote.textContent = `Opt-Out & Deletion: ${effectiveState.deletionProcedure}`;
+    card.appendChild(delNote);
+  }
+
+  const row = document.createElement("div");
+  row.className = "row";
+  row.style.justifyContent = "space-between";
+
+  const label = document.createElement("label");
+  label.className = "route-switch";
+  const toggle = document.createElement("input");
+  toggle.type = "checkbox";
+  toggle.setAttribute("role", "switch");
+  toggle.setAttribute("aria-label", "Help improve Mnevie with redacted evaluation uploads");
+  toggle.checked = effectiveOptIn;
+  toggle.disabled = isAccountless || evalParticipationLoading || !bridge.evalParticipation;
+  toggle.dataset["focusKey"] = "settings:eval-opt-in";
+  toggle.dataset["evalConsentToggle"] = "true";
+  toggle.addEventListener("change", () => {
+    const evalApi = bridge.evalParticipation;
+    if (!evalApi || isAccountless) {
+      toggle.checked = false;
+      return;
+    }
+    const nextEnabled = toggle.checked;
+    evalParticipationLoading = true;
+    void evalApi
+      .setEnabled(nextEnabled)
+      .then((res) => {
+        if (res.data) {
+          evalParticipationState = res.data;
+        }
+        evalParticipationFeedback = res.ok
+          ? {
+              tone: "ok",
+              message: nextEnabled
+                ? "Evaluation participation enabled (redacted, 30-day retention)."
+                : "Evaluation uploads disabled and queued uploads aborted.",
+            }
+          : {
+              tone: "error",
+              message: res.errorMessage ?? "Unable to update evaluation participation.",
+            };
+      })
+      .catch((err) => {
+        evalParticipationFeedback = {
+          tone: "error",
+          message: err instanceof Error ? err.message : String(err),
+        };
+      })
+      .finally(() => {
+        evalParticipationLoading = false;
+        if (currentState) render(currentState);
+      });
+  });
+
+  const toggleText = document.createElement("span");
+  toggleText.className = "sub";
+  toggleText.textContent = isAccountless
+    ? "Disabled in Accountless mode"
+    : effectiveOptIn
+      ? "Enabled (redacted)"
+      : "Disabled (default OFF)";
+  label.append(toggle, toggleText);
+  row.appendChild(label);
+
+  if (options.compact) {
+    const openSettingsBtn = document.createElement("button");
+    openSettingsBtn.type = "button";
+    openSettingsBtn.className = "btn";
+    openSettingsBtn.textContent = "Manage in AI Permissions →";
+    openSettingsBtn.dataset["focusKey"] = "diag:open-eval-settings";
+    openSettingsBtn.addEventListener("click", () => navigateTo({ kind: "settings" }));
+    row.appendChild(openSettingsBtn);
+  }
+
+  card.appendChild(row);
+  return card;
 }
 
 function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -3270,7 +3464,7 @@ function renderEmailForwardingView(state: AppUiState): DocumentFragment {
   return frag;
 }
 
-function renderSettingsView(_state: AppUiState): DocumentFragment {
+function renderSettingsView(state: AppUiState): DocumentFragment {
   const frag = document.createDocumentFragment();
   const permsApi = bridge.aiPermissions;
 
@@ -3727,6 +3921,7 @@ function renderSettingsView(_state: AppUiState): DocumentFragment {
   }
 
   frag.appendChild(cloudCard);
+  frag.appendChild(renderEvalParticipationPrivacyCard(state));
   return frag;
 }
 

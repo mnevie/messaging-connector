@@ -22,6 +22,79 @@ import {
 } from "@mnevie/brain-actions";
 import type { z } from "zod";
 
+const OTLP_EXTRA_FORBIDDEN_KEYS = new Set([
+  "attachment",
+  "attachments",
+  "filename",
+  "originalname",
+  "attachmentname",
+  "attachmenttext",
+  "toolargs",
+  "toolresult",
+  "toolcalls",
+  "rawinput",
+  "rawoutput",
+  "userinput",
+  "assistantoutput",
+  "errorstack",
+  "stack",
+  "authorization",
+  "token",
+  "cookie",
+  "apikey",
+  "secret",
+  "password",
+]);
+
+const OTLP_SECRET_PATTERNS = [
+  /\bBearer\s+[A-Za-z0-9_.-]{12,}/i,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+  /\bsk-[A-Za-z0-9_-]{20,}\b/,
+  /\bAIza[0-9A-Za-z_-]{30,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bre_[A-Za-z0-9_]{20,}\b/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+];
+
+function assertNoOtlpContentOrSecretLeaks(value: unknown, path = "$"): void {
+  if (value === null || value === undefined) return;
+  if (typeof value === "string") {
+    for (const pattern of OTLP_SECRET_PATTERNS) {
+      if (pattern.test(value)) {
+        throw new Error(`OTLP telemetry privacy violation at ${path}: secret/credential detected`);
+      }
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertNoOtlpContentOrSecretLeaks(value[i], `${path}[${i}]`);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    if (typeof rec["key"] === "string" && "value" in rec) {
+      const lastSeg = rec["key"].split(".").at(-1)?.toLowerCase().replace(/[^a-z0-9]/g, "") ?? "";
+      if (OTLP_EXTRA_FORBIDDEN_KEYS.has(lastSeg)) {
+        throw new Error(`OTLP telemetry privacy violation at ${path}.key: forbidden attribute "${rec["key"]}"`);
+      }
+    }
+    for (const [k, v] of Object.entries(rec)) {
+      const norm = k.toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (OTLP_EXTRA_FORBIDDEN_KEYS.has(norm)) {
+        throw new Error(`OTLP telemetry privacy violation at ${path}.${k}: forbidden key "${k}"`);
+      }
+      assertNoOtlpContentOrSecretLeaks(v, `${path}.${k}`);
+    }
+  }
+}
+
+export function assertOtlpPayloadContentFree(otlpPayload: unknown): void {
+  assertContentFreeTelemetry(otlpPayload);
+  assertNoOtlpContentOrSecretLeaks(otlpPayload);
+}
+
 export type BrainInferenceStage =
   | "extraction"
   | "consolidation"
@@ -686,7 +759,7 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
     };
 
     // Final defense-in-depth check on the full OTLP JSON payload before egress
-    assertContentFreeTelemetry(otlpBody);
+    assertOtlpPayloadContentFree(otlpBody);
 
     const baseUrl = rawBase.replace(/\/+$/, "");
     try {
@@ -700,7 +773,8 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
         signal: combineSignals(options.signal, 10_000),
       });
       if (!res.ok) {
-        this.onHttpStatus?.(res.status, null);
+        const errBody = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        this.onHttpStatus?.(res.status, errBody);
         return { sent: false, count: 0 };
       }
       return { sent: true, count: validatedEvents.length };
