@@ -1,6 +1,7 @@
 appId: com.mnevie.messaging-connector.smoke
-productName: MessagingConnectorSmoke
+productName: MnevieBrainSmoke
 electronVersion: "45.6.0"
+afterPack: scripts/after-pack.mjs
 asar: true
 asarUnpack:
   - "**/*.node"
@@ -19,16 +20,17 @@ extraResources:
 extraMetadata:
   main: dist/main.js
 mac:
+  icon: build/icon.icns
   target:
     - target: dir
       arch:
         - arm64
-        - x64
   hardenedRuntime: true
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.inherit.plist
   identity: null
 win:
+  icon: build/icon.ico
   target: dir
   signAndEditExecutable: false

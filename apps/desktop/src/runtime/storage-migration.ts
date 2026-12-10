@@ -39,6 +39,13 @@ export function resolveLegacyChannelCandidateDirs(baseDir: string, legacyName: s
     path.join(path.dirname(resolvedBase), "mnevie-desktop-connector", "channels", legacyName),
     path.join(
       path.dirname(path.dirname(resolvedBase)),
+      "Messaging Connector",
+      "mnevie-desktop-connector",
+      "channels",
+      legacyName,
+    ),
+    path.join(
+      path.dirname(path.dirname(resolvedBase)),
       "Mnevie Connector",
       "mnevie-desktop-connector",
       "channels",

@@ -1156,7 +1156,7 @@ export function createControlWindowController(
         height: 720,
         minWidth: 740,
         minHeight: 540,
-        title: "Messaging Connector",
+        title: "Mnevie Brain",
         webPreferences: {
           ...CONTROL_WINDOW_WEB_PREFERENCES,
           preload: preloadPath,

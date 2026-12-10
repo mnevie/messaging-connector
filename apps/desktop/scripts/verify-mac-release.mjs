@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const releaseDir = path.join(root, "release");
-const productName = "Messaging Connector";
+const productName = "Mnevie Brain";
 const args = process.argv.slice(2);
 const requireNotarization = args.includes("--require-notarization");
 const allowUnnotarizedSpctl = args.includes("--allow-unnotarized-spctl");
@@ -85,7 +85,6 @@ assert.ok(
 
 const verifiedArchs = new Set();
 const isArmHost = process.arch === "arm64";
-let rosettaChecked = false;
 
 for (const appPath of appBundles) {
   const relApp = path.relative(root, appPath);
@@ -115,6 +114,29 @@ for (const appPath of appBundles) {
   const lipoRes = runCmd("lipo", ["-archs", binPath]);
   assertOk(lipoRes, `lipo -archs ${relApp}`);
   const archs = lipoRes.stdout.trim().split(/\s+/).filter(Boolean);
+  assert.deepEqual(
+    archs,
+    ["arm64"],
+    `Expected arm64-only macOS executable for ${relApp}, got: ${archs.join(", ")}`,
+  );
+
+  const unpackedNodeModules = path.join(
+    appPath,
+    "Contents",
+    "Resources",
+    "app.asar.unpacked",
+    "node_modules",
+  );
+  assert.ok(
+    !fs.existsSync(path.join(unpackedNodeModules, "sqlite-vec-darwin-x64")),
+    `Unexpected Intel sqlite-vec-darwin-x64 in ${relApp}`,
+  );
+  assert.ok(
+    !fs.existsSync(
+      path.join(unpackedNodeModules, "better-sqlite3-multiple-ciphers", "prebuilds", "darwin-x64.node"),
+    ),
+    `Unexpected Intel darwin-x64.node in ${relApp}`,
+  );
 
   if (archs.includes("arm64") && isArmHost) {
     const smokeRes = runCmd(
@@ -134,47 +156,7 @@ for (const appPath of appBundles) {
     assertSmokeJson(smokeRes.stdout, `${relApp} (arm64)`, "arm64");
     verifiedArchs.add("arm64");
   }
-
-  if (archs.includes("x86_64")) {
-    if (isArmHost && !rosettaChecked) {
-      const rosettaProbe = runCmd("arch", ["-x86_64", "/usr/bin/true"], {}, 30_000);
-      assertOk(rosettaProbe, "Rosetta x86_64 pre-check (arch -x86_64 /usr/bin/true)");
-      console.log("Rosetta x86_64 pre-check passed (arch -x86_64 /usr/bin/true).");
-      rosettaChecked = true;
-    }
-
-    const smokeRes = isArmHost
-      ? runCmd(
-          "arch",
-          ["-x86_64", binPath, "--disable-gpu"],
-          {
-            MNEVIE_ELECTRON_SMOKE: "1",
-            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
-            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
-          },
-          360_000,
-        )
-      : runCmd(
-          binPath,
-          ["--disable-gpu"],
-          {
-            MNEVIE_ELECTRON_SMOKE: "1",
-            MNEVIE_ELECTRON_SMOKE_DEBUG: "1",
-            MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN: "1",
-            MNEVIE_ELECTRON_SMOKE_TIMEOUT_MS: "240000",
-          },
-          360_000,
-        );
-    if (smokeRes.stderr.trim()) {
-      console.log(`[${relApp} x64 stderr]\n${smokeRes.stderr.trim()}`);
-    }
-    assertOk(smokeRes, `smoke x64 ${relApp}`);
-    assertSmokeJson(smokeRes.stdout, `${relApp} (x64)`, "x64");
-    verifiedArchs.add("x64");
-  }
 }
 
 assert.ok(verifiedArchs.has("arm64") || !isArmHost, "Expected arm64 release bundle verification");
-assert.ok(verifiedArchs.has("x64"), "Expected x64 release bundle verification");
 console.log(`All macOS release bundles verified (${Array.from(verifiedArchs).join(", ")}).`);

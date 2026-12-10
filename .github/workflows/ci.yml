@@ -24,12 +24,6 @@ jobs:
       - run: pnpm run typecheck
       - run: pnpm run test
       - run: pnpm run package:smoke
-      - name: Ensure Rosetta 2 is available for x64 Electron smoke
-        if: runner.arch == 'ARM64'
-        run: |
-          if ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
-            softwareupdate --install-rosetta --agree-to-license || true
-          fi
       - run: pnpm run smoke:electron
 
   windows-pure-ts:

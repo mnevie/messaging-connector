@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const electronPath = require("electron");
 const entryPath = path.join(root, "dist", "main.js");
-const productName = "MessagingConnectorSmoke";
+const productName = "MnevieBrainSmoke";
 
 function runSmokeBinary(executablePath, args, extraEnv = {}, timeoutMs = 120_000) {
   const result = spawnSync(executablePath, args, {
@@ -212,6 +212,33 @@ if (fs.existsSync(releaseSmokeDir)) {
         continue;
       }
       if (hasArm64) {
+        assert.ok(
+          !hasX64,
+          `Unexpected x86_64 slice in packaged macOS binary ${relPath}: ${archs.join(", ")}`,
+        );
+        const appBundleDir = path.resolve(path.dirname(target.binary), "..", "..");
+        const unpackedNodeModules = path.join(
+          appBundleDir,
+          "Contents",
+          "Resources",
+          "app.asar.unpacked",
+          "node_modules",
+        );
+        assert.ok(
+          !fs.existsSync(path.join(unpackedNodeModules, "sqlite-vec-darwin-x64")),
+          `Unexpected Intel sqlite-vec-darwin-x64 in ${relPath}`,
+        );
+        assert.ok(
+          !fs.existsSync(
+            path.join(
+              unpackedNodeModules,
+              "better-sqlite3-multiple-ciphers",
+              "prebuilds",
+              "darwin-x64.node",
+            ),
+          ),
+          `Unexpected Intel darwin-x64.node in ${relPath}`,
+        );
         const stdout = runSmokeBinary(
           target.binary,
           ["--disable-gpu"],

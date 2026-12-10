@@ -7,7 +7,7 @@
       content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Messaging Connector</title>
+    <title>Mnevie Brain</title>
     <style>
       :root {
         color-scheme: light;
@@ -65,13 +65,12 @@
         width: 28px;
         height: 28px;
         border-radius: 8px;
-        background: var(--primary);
-        color: #fff;
+        background: #17345C;
+        overflow: hidden;
+        flex-shrink: 0;
         display: flex;
         align-items: center;
         justify-content: center;
-        font-weight: 700;
-        font-size: 14px;
       }
       .brand-title { font-weight: 700; font-size: 14px; }
       .brand-sub { font-size: 12px; color: var(--muted); }
@@ -641,9 +640,17 @@
       <aside class="sidebar">
         <div>
           <div class="brand">
-            <div class="brand-mark">M</div>
+            <div class="brand-mark" aria-hidden="true">
+              <svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 1024 1024" role="img" aria-label="Mnevie Brain">
+                <path fill="#17345C" d="M0 0H1024V1024H0Z"/>
+                <g transform="translate(192,362) scale(1.4349775784753362)">
+                  <path fill="#FAF7F1" d="M 4,155 L 55,48 C 75,7 114,-7 146,5 C 182,18 200,59 222,105 C 238,40 261,4 302,1 C 341,-3 372,17 391,57 L 441,155 C 453,182 438,208 413,208 C 393,208 380,198 371,180 L 322,72 L 292,153 C 278,193 253,208 222,208 C 190,208 173,191 161,164 L 127,80 L 86,178 C 77,199 63,210 39,208 C 10,206 -7,191 4,155 Z"/>
+                  <path fill="#7EE7C3" d="M 222,105 C 234,79 249,55 271,55 C 292,55 303,70 315,97 L 291,156 C 280,181 270,190 261,182 C 245,171 237,139 222,105 Z"/>
+                </g>
+              </svg>
+            </div>
             <div>
-              <div class="brand-title" id="brand-title">Messaging Connector</div>
+              <div class="brand-title" id="brand-title">Mnevie Brain</div>
               <div class="brand-sub" id="sidebar-meta">Loading…</div>
             </div>
           </div>

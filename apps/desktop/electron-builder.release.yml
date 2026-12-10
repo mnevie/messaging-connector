@@ -1,6 +1,7 @@
 appId: com.mnevie.messaging-connector
-productName: Messaging Connector
+productName: Mnevie Brain
 electronVersion: "45.6.0"
+afterPack: scripts/after-pack.mjs
 asar: true
 asarUnpack:
   - "**/*.node"
@@ -22,6 +23,7 @@ publish:
   - provider: generic
     url: https://github.com/mnevie/messaging-connector/releases/latest/download
 mac:
+  icon: build/icon.icns
   category: public.app-category.productivity
   hardenedRuntime: true
   gatekeeperAssess: false
@@ -31,12 +33,11 @@ mac:
     - target: dmg
       arch:
         - arm64
-        - x64
     - target: zip
       arch:
         - arm64
-        - x64
 win:
+  icon: build/icon.ico
   target:
     - nsis
     - dir

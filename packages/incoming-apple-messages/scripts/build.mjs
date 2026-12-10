@@ -32,6 +32,8 @@ if (platformKind === "macos" && fs.existsSync(swiftHelperSrc)) {
     "swiftc",
     [
       "-O",
+      "-target",
+      "arm64-apple-macos14.0",
       "-framework",
       "Contacts",
       "-framework",

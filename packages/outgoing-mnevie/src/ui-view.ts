@@ -94,8 +94,8 @@ function buildStatusBanners(input: MnevieUiStateInput): UiBlock[] {
       tone: "error",
       title: "Connector update required",
       body: input.updateRequiredMinVersion
-        ? `Please update Messaging Connector to version ${input.updateRequiredMinVersion} or newer to resume uploads.`
-        : "Please update Messaging Connector to resume uploads.",
+        ? `Please update Mnevie Brain to version ${input.updateRequiredMinVersion} or newer to resume uploads.`
+        : "Please update Mnevie Brain to resume uploads.",
     });
   } else if (input.takeoverDisplaced || input.status === "takeover_displaced") {
     banners.push({

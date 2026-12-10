@@ -142,7 +142,7 @@ import { SignOutLifecycleController } from "./sign-out-lifecycle.js";
 import { migrateLegacyChannelStorage } from "./storage-migration.js";
 import { VaultBindingManager } from "./vault-binding-manager.js";
 
-export const DESKTOP_CONNECTOR_APP_NAME = "Messaging Connector" as const;
+export const DESKTOP_CONNECTOR_APP_NAME = "Mnevie Brain" as const;
 export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as const;
 export const DESKTOP_CONNECTOR_VERSION = "0.2.0" as const;
 export const DEFAULT_DESKTOP_UPDATE_FEED_URL =

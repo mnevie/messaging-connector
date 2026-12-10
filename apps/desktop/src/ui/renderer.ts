@@ -1164,7 +1164,7 @@ function renderBrainGlobalBanners(brainStatus: BrainRuntimeUiStatus | undefined)
     const minVer = brainStatus.forcedUpdate?.minSupportedVersion ?? "latest";
     const reason =
       brainStatus.forcedUpdate?.reason ??
-      "This version of Mnevie Messaging Connector must be updated before syncing.";
+      "This version of Mnevie Brain must be updated before syncing.";
     body.textContent = `Minimum supported version: ${minVer}. ${reason}`;
 
     const actions = document.createElement("div");
