@@ -144,7 +144,7 @@ import { VaultBindingManager } from "./vault-binding-manager.js";
 
 export const DESKTOP_CONNECTOR_APP_NAME = "Messaging Connector" as const;
 export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as const;
-export const DESKTOP_CONNECTOR_VERSION = "0.1.1" as const;
+export const DESKTOP_CONNECTOR_VERSION = "0.2.0" as const;
 export const DEFAULT_DESKTOP_UPDATE_FEED_URL =
   "https://github.com/mnevie/messaging-connector/releases/latest/download" as const;
 export const DESTINATION_CONFIG_SECRET_PREFIX = "config:" as const;
