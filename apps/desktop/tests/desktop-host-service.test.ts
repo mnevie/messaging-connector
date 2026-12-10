@@ -355,8 +355,8 @@ describe("DesktopHostService", () => {
     try {
       expect(macHost.acquired).toBe(true);
       const state = macHost.getUiState();
-      expect(state.appName).toBe("Messaging Connector");
-      expect(DESKTOP_CONNECTOR_APP_NAME).toBe("Messaging Connector");
+      expect(state.appName).toBe("Mnevie Brain");
+      expect(DESKTOP_CONNECTOR_APP_NAME).toBe("Mnevie Brain");
       expect(DESKTOP_CONNECTOR_APP_ID).toBe("com.mnevie.messaging-connector");
       expect(DEFAULT_DESKTOP_UPDATE_FEED_URL).toBe(
         "https://github.com/mnevie/messaging-connector/releases/latest/download",
@@ -1532,7 +1532,7 @@ describe("DesktopHostService", () => {
     const uiDir = fileURLToPath(new URL("../src/ui", import.meta.url));
     const runtimeDir = fileURLToPath(new URL("../src/runtime", import.meta.url));
     const appHtml = fs.readFileSync(path.join(uiDir, "app.html"), "utf8");
-    expect(appHtml).toContain("<title>Messaging Connector</title>");
+    expect(appHtml).toContain("<title>Mnevie Brain</title>");
     expect(appHtml).toContain("Content-Security-Policy");
     expect(appHtml).toContain("default-src 'none'");
     expect(appHtml).toContain("script-src 'self'");

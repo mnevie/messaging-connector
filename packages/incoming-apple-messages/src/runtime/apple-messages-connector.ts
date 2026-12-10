@@ -497,7 +497,7 @@ export class AppleMessagesIncomingInstance implements IncomingConnectorInstance 
       if (this.ctx.notifications.isSupported()) {
         this.ctx.notifications.show({
           title: `${this.ctx.appName}: Apple Messages Offline`,
-          body: "Messages capture has been inactive for over 24 hours. Open Messaging Connector to check status.",
+          body: "Messages capture has been inactive for over 24 hours. Open Mnevie Brain to check status.",
         });
       }
     }

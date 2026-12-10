@@ -7,7 +7,7 @@ import { getPlatformKind } from "@mnevie/connector-kit/platform";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const releaseDir = path.join(root, "release");
-const productName = "Messaging Connector";
+const productName = "Mnevie Brain";
 const args = process.argv.slice(2);
 const requireSignature =
   args.includes("--require-signature") ||

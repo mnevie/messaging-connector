@@ -117,7 +117,7 @@ function buildStatusBanners(input: AppleMessagesUiStateInput): UiBlock[] {
       type: "banner",
       tone: "warn",
       title: "Apple Messages is only available on macOS",
-      body: input.unavailableReason ?? "Run Messaging Connector on a Mac to read the local Messages database.",
+      body: input.unavailableReason ?? "Run Mnevie Brain on a Mac to read the local Messages database.",
     });
     return banners;
   }
@@ -143,7 +143,7 @@ function buildStatusBanners(input: AppleMessagesUiStateInput): UiBlock[] {
       type: "banner",
       tone: "warn",
       title: "Full Disk Access required",
-      body: "Grant Full Disk Access to Messaging Connector in System Settings so it can read the local Messages database.",
+      body: "Grant Full Disk Access to Mnevie Brain in System Settings so it can read the local Messages database.",
       actions: [
         {
           actionId: "open_fda_settings",
