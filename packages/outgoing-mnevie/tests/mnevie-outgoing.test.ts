@@ -1186,4 +1186,216 @@ describe("@mnevie/outgoing-mnevie plugin", () => {
     expect(result).toEqual({ deletedEvents: 35_000, scrubbedConversations: 0 });
     expect(store.peekHeadSpoolEvents(10).map((r) => r.sourceEventId)).toEqual(["keep-msg-1"]);
   });
+
+  it("MNE-684: pauses legacy Cloud uploads cleanly on desktop_primary without clearing getCloudAuthContext()", async () => {
+    const baseDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-out-dp-"));
+    tempDirs.push(baseDir);
+    const paths = ensureAppDirectories(createDirectoryAppPaths(baseDir));
+    const secretStore = createInMemorySecretStore();
+    const platformInfo = getPlatformInfo();
+
+    let ingestCalls = 0;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes("/ingest/events")) {
+        ingestCalls += 1;
+        return new Response(JSON.stringify({ error: "brain_authority_desktop_primary" }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname.includes("/policy")) {
+        return new Response(
+          JSON.stringify({
+            installationId: "inst-dp-1",
+            generation: 1,
+            captureEnabled: true,
+            excludedConversationIds: [],
+            includeConversationIds: [],
+            filterMode: "opt_out",
+            attachmentPolicy: { enabled: false, maxBytes: 0, allowedMimeTypes: [] },
+            limits: { maxEventsPerBatch: 50, maxBatchBytes: 262144 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const instance = await MnevieOutgoingInstance.create({
+      connectorId: "mnevie",
+      appName: "Messaging Connector",
+      appVersion: "0.1.0",
+      platform: platformInfo.kind,
+      platformInfo,
+      config: {
+        baseUrl: "https://ingest.mnevie.test/v1",
+        authBaseUrl: "https://mnevie.test",
+        personalToken: "mnevie_test_token_123456",
+        fetchImpl: fakeFetch,
+      },
+      paths,
+      secretStore,
+      permissions: {
+        getSettingsUrl: (kind: "full_disk_access" | "contacts" | "notifications" | "startup_apps") =>
+          getPermissionSettingsUrl(kind, platformInfo.kind),
+        openSettings: async () => false,
+      },
+      notifications: createNoopNotificationAdapter(),
+      updater: createNoopUpdaterAdapter(),
+      openExternalUrl: async () => {},
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      onError: () => {},
+    });
+    cleanups.push(() => instance.stop());
+
+    await instance.registerSource({ id: "wa-dp", displayName: "WhatsApp", kind: "whatsapp" });
+    await instance.start();
+
+    const pauseRes = await instance.invokeAction("pause", { reason: "desktop_primary" });
+    expect(pauseRes.ok).toBe(true);
+    expect(instance.getSnapshot().status).toBe("paused");
+
+    // Ingesting or draining while desktop_primary paused makes zero /ingest/events calls
+    await instance.ingest("wa-dp", [
+      createSyntheticNormalizedIncomingEvent("wa-dp", {
+        sourceEventId: "dp-evt-1",
+        conversationExternalId: "conv-dp-1",
+        text: "Should not upload to legacy cloud",
+      }),
+    ]);
+    const drainRes = await instance.invokeAction("drain_now");
+    expect(drainRes.ok).toBe(true);
+    expect(ingestCalls).toBe(0);
+
+    // Resuming is blocked while desktop_primary locked
+    const resumeRes = await instance.invokeAction("resume");
+    expect(resumeRes.ok).toBe(false);
+    expect(resumeRes.errorCode).toBe("irreversible_authority_transition");
+
+    // Cloud auth context remains available for DirectOrganize, migration status/purge, email forwarding, AI permissions
+    const auth = await instance.getCloudAuthContext();
+    expect(auth).toEqual({
+      authBaseUrl: "https://mnevie.test",
+      accessToken: "mnevie_test_token_123456",
+    });
+  });
+
+  it("MNE-684: never drains pre-existing spooled events during startup when desktopPrimaryLocked is active", async () => {
+    const baseDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-out-dp-boot-"));
+    tempDirs.push(baseDir);
+    const paths = ensureAppDirectories(createDirectoryAppPaths(baseDir));
+    const secretStore = createInMemorySecretStore();
+    const platformInfo = getPlatformInfo();
+
+    // Pre-populate a spooled event in an earlier cloud_legacy run
+    let ingestCalls = 0;
+    const bootFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes("/ingest/events")) {
+        ingestCalls += 1;
+        return new Response(JSON.stringify({ error: "brain_authority_desktop_primary" }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.pathname.includes("/policy")) {
+        return new Response(
+          JSON.stringify({
+            installationId: "inst-dp-boot",
+            generation: 1,
+            captureEnabled: true,
+            excludedConversationIds: [],
+            includeConversationIds: [],
+            filterMode: "opt_out",
+            attachmentPolicy: { enabled: false, maxBytes: 0, allowedMimeTypes: [] },
+            limits: { maxEventsPerBatch: 50, maxBatchBytes: 262144 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const seedInstance = await MnevieOutgoingInstance.create({
+      connectorId: "mnevie",
+      appName: "Messaging Connector",
+      appVersion: "0.1.0",
+      platform: platformInfo.kind,
+      platformInfo,
+      config: {
+        baseUrl: "https://ingest.mnevie.test/v1",
+        authBaseUrl: "https://mnevie.test",
+        personalToken: "mnevie_boot_token_123456",
+        drainIntervalMs: 60_000,
+        fetchImpl: bootFetch,
+      },
+      paths,
+      secretStore,
+      permissions: {
+        getSettingsUrl: (kind: "full_disk_access" | "contacts" | "notifications" | "startup_apps") =>
+          getPermissionSettingsUrl(kind, platformInfo.kind),
+        openSettings: async () => false,
+      },
+      notifications: createNoopNotificationAdapter(),
+      updater: createNoopUpdaterAdapter(),
+      openExternalUrl: async () => {},
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      onError: () => {},
+    });
+    await seedInstance.registerSource({ id: "wa-boot", displayName: "WhatsApp", kind: "whatsapp" });
+    await seedInstance.ingest("wa-boot", [
+      createSyntheticNormalizedIncomingEvent("wa-boot", {
+        sourceEventId: "spooled-before-restart",
+        conversationExternalId: "conv-boot-1",
+        text: "Spooled pre-restart message",
+      }),
+    ]);
+    await seedInstance.stop();
+    expect(ingestCalls).toBe(0);
+
+    // Restart with desktopPrimaryLocked: true AND pre-start pause -> drainer never uploads spooled events
+    const restartedInstance = await MnevieOutgoingInstance.create({
+      connectorId: "mnevie",
+      appName: "Messaging Connector",
+      appVersion: "0.1.0",
+      platform: platformInfo.kind,
+      platformInfo,
+      config: {
+        baseUrl: "https://ingest.mnevie.test/v1",
+        authBaseUrl: "https://mnevie.test",
+        personalToken: "mnevie_boot_token_123456",
+        desktopPrimaryLocked: true,
+        drainIntervalMs: 20,
+        fetchImpl: bootFetch,
+      },
+      paths,
+      secretStore,
+      permissions: {
+        getSettingsUrl: (kind: "full_disk_access" | "contacts" | "notifications" | "startup_apps") =>
+          getPermissionSettingsUrl(kind, platformInfo.kind),
+        openSettings: async () => false,
+      },
+      notifications: createNoopNotificationAdapter(),
+      updater: createNoopUpdaterAdapter(),
+      openExternalUrl: async () => {},
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      onError: () => {},
+    });
+    cleanups.push(() => restartedInstance.stop());
+    await restartedInstance.registerSource({ id: "wa-boot", displayName: "WhatsApp", kind: "whatsapp" });
+    await restartedInstance.invokeAction("pause", { reason: "desktop_primary" });
+    await restartedInstance.start();
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(ingestCalls).toBe(0);
+    expect(restartedInstance.getSnapshot().status).toBe("paused");
+    expect((await restartedInstance.invokeAction("resume")).ok).toBe(false);
+  });
 });

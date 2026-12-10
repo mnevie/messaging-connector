@@ -37,6 +37,8 @@ export interface VaultBackupRestoreResult {
   replayTriggered: boolean;
   bumpedWriterGeneration: number | null;
   preRestoreSnapshotPath: string | null;
+  /** Always true: restoring a .mnevie-vault archive affects local SQLite state only and never reverts Cloud authorityMode. */
+  restoredLocalStateOnly: true;
 }
 
 export interface PreMigrationRunResult {
@@ -465,6 +467,7 @@ export class VaultBackupManager {
         replayTriggered,
         bumpedWriterGeneration,
         preRestoreSnapshotPath,
+        restoredLocalStateOnly: true,
       };
     } finally {
       restored.close();

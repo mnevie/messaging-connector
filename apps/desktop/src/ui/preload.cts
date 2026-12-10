@@ -10,6 +10,8 @@ import type {
   AiPermissionsGrantLocalInput,
   AiPermissionsToggleLocalInput,
   AppUiState,
+  BrainLegacyDataPurgeInput,
+  BrainMigrationActionResult,
   BrainPauseMode,
   DesktopDiagnosticsScope,
   DesktopNavView,
@@ -176,6 +178,30 @@ const bridge: MessagingConnectorBridge = {
         "mc:ai-permissions:revoke-cloud",
         clientId,
       ) as Promise<AiPermissionsActionResult>,
+  },
+
+  brainMigration: {
+    getState: () =>
+      ipcRenderer.invoke("mc:brain-migration:get-state") as Promise<BrainMigrationActionResult>,
+    startMigration: (input?: { resumeIfPaused?: boolean }) =>
+      ipcRenderer.invoke(
+        "mc:brain-migration:start",
+        input,
+      ) as Promise<BrainMigrationActionResult>,
+    abortMigration: (input?: { reason?: string }) =>
+      ipcRenderer.invoke(
+        "mc:brain-migration:abort",
+        input,
+      ) as Promise<BrainMigrationActionResult>,
+    purgeLegacyCloudData: (input: BrainLegacyDataPurgeInput) =>
+      ipcRenderer.invoke(
+        "mc:brain-migration:purge-legacy",
+        input,
+      ) as Promise<BrainMigrationActionResult>,
+    refreshAvailability: () =>
+      ipcRenderer.invoke(
+        "mc:brain-migration:refresh-availability",
+      ) as Promise<BrainMigrationActionResult>,
   },
 
   checkForUpdates: () =>

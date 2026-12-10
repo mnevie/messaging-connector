@@ -15,7 +15,11 @@ import type {
   ConnectorDirection,
   PlatformKind,
 } from "@mnevie/connector-core/ui";
-import type { JobQueueMode } from "@mnevie/brain-ports";
+import type {
+  BrainAuthorityMode,
+  JobQueueMode,
+  LegacyCloudMigrationSnapshotInput,
+} from "@mnevie/brain-ports";
 import type {
   AddDestinationInput,
   AppUiState,
@@ -332,6 +336,8 @@ export interface BrainVaultStatsSnapshot {
   holderDeviceLabel: string | null;
   pauseMode: BrainPauseMode;
   effectiveQueueMode: JobQueueMode;
+  authorityMode?: BrainAuthorityMode;
+  legacyCloudUploadsPaused?: boolean;
   lowDiskSpace: boolean;
   freeDiskBytes: number | null;
   schedulerThrottled: boolean;
@@ -357,6 +363,10 @@ export function toBrainRuntimeUiStatus(stats: BrainVaultStatsSnapshot): BrainRun
     leaseState: stats.leaseState,
     holderDeviceLabel: stats.holderDeviceLabel,
     pauseMode: stats.pauseMode,
+    ...(stats.authorityMode ? { authorityMode: stats.authorityMode } : {}),
+    ...(stats.legacyCloudUploadsPaused !== undefined
+      ? { legacyCloudUploadsPaused: stats.legacyCloudUploadsPaused }
+      : {}),
     lowDiskSpace: stats.lowDiskSpace,
     freeDiskBytes: stats.freeDiskBytes,
     schedulerThrottled: stats.schedulerThrottled,
@@ -428,6 +438,18 @@ export type MainToBrainMessage =
   | { type: "export_vault_backup"; requestId: string; input: VaultBackupExportInput }
   | { type: "inspect_vault_backup"; requestId: string; input: VaultBackupInspectInput }
   | { type: "restore_vault_backup"; requestId: string; input: VaultBackupRestoreInput }
+  | {
+      type: "import_legacy_cloud_snapshot";
+      requestId: string;
+      snapshot: LegacyCloudMigrationSnapshotInput;
+      verifiedAt?: string;
+    }
+  | {
+      type: "set_authority_mode";
+      requestId: string;
+      authorityMode: BrainAuthorityMode;
+      shadowMode?: boolean;
+    }
   | { type: "tunnel_vault_capture_request"; requestId: string; message: VaultCapturePortRequestMessage }
   | { type: "secret_store_response"; requestId: string; value?: string | null; error?: string }
   | { type: "delete_cloud_account_response"; requestId: string; ok: boolean; error?: string }

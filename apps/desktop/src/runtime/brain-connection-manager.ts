@@ -3,6 +3,8 @@ import {
   BRAIN_UPGRADE_REQUIRED_HTTP_STATUS,
   WRITER_LEASE_HEARTBEAT_MS,
   WRITER_LEASE_TTL_MS,
+  validateBrainAuthorityTransition,
+  type BrainAuthorityMode,
   type BrainVersionHandshakeResponse,
   type WriterLeaseSnapshot,
 } from "@mnevie/brain-ports";
@@ -24,6 +26,7 @@ export interface BrainConnectionStatusSnapshot {
   lastConnectedAtIso: string | null;
   lastHeartbeatAtIso: string | null;
   lastError: string | null;
+  brainAuthorityMode: BrainAuthorityMode | null;
 }
 
 export interface BrokerStreamEvent {
@@ -78,6 +81,7 @@ export interface BrainConnectionManagerConfig {
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
   reconnectJitterRatio?: number;
+  initialAuthorityMode?: BrainAuthorityMode;
 }
 
 export interface BrainConnectionManagerDeps {
@@ -89,6 +93,7 @@ export interface BrainConnectionManagerDeps {
   onBrokerRequest?: (payload: unknown) => void;
   onPendingInboxWakeup?: (payload: unknown) => void;
   onAuthRejected?: (status: 401 | 403, code: string) => void;
+  onAuthorityModeChanged?: (mode: BrainAuthorityMode) => void;
 }
 
 function parseSseBlock(rawBlock: string): BrokerStreamEvent | null {
@@ -217,6 +222,7 @@ export class BrainConnectionManager {
   private readonly onBrokerRequest?: (payload: unknown) => void;
   private readonly onPendingInboxWakeup?: (payload: unknown) => void;
   private readonly onAuthRejected?: (status: 401 | 403, code: string) => void;
+  private readonly onAuthorityModeChanged?: (mode: BrainAuthorityMode) => void;
 
   private readonly statusListeners = new Set<(snapshot: BrainConnectionStatusSnapshot) => void>();
 
@@ -241,6 +247,7 @@ export class BrainConnectionManager {
   private lastConnectedAtIso: string | null = null;
   private lastHeartbeatAtIso: string | null = null;
   private lastError: string | null = null;
+  private brainAuthorityMode: BrainAuthorityMode | null = null;
 
   private running = false;
   private disposed = false;
@@ -259,6 +266,7 @@ export class BrainConnectionManager {
     this.onBrokerRequest = deps.onBrokerRequest;
     this.onPendingInboxWakeup = deps.onPendingInboxWakeup;
     this.onAuthRejected = deps.onAuthRejected;
+    this.onAuthorityModeChanged = deps.onAuthorityModeChanged;
 
     this.brokerBaseUrl = config.brokerBaseUrl?.trim().replace(/\/+$/, "") || null;
     this.authToken = config.authToken?.trim() || null;
@@ -266,6 +274,7 @@ export class BrainConnectionManager {
     this.brainVersion = config.brainVersion;
     this.protocolVersion = config.protocolVersion ?? "1.0.0";
     this.upgradeUrl = config.upgradeUrl;
+    this.brainAuthorityMode = config.initialAuthorityMode ?? null;
 
     this.sessionHeartbeatMs = config.sessionHeartbeatMs ?? DEFAULT_SESSION_HEARTBEAT_MS;
     this.leaseHeartbeatMs = config.leaseHeartbeatMs ?? WRITER_LEASE_HEARTBEAT_MS;
@@ -295,7 +304,28 @@ export class BrainConnectionManager {
       lastConnectedAtIso: this.lastConnectedAtIso,
       lastHeartbeatAtIso: this.lastHeartbeatAtIso,
       lastError: this.lastError,
+      brainAuthorityMode: this.brainAuthorityMode,
     };
+  }
+
+  /**
+   * Applies an authoritative Brain mode (from handshake or post-activation),
+   * strictly enforcing the one-way `cloud_legacy -> desktop_primary` invariant.
+   */
+  applyAuthorityMode(mode: BrainAuthorityMode): BrainAuthorityMode {
+    const current = this.brainAuthorityMode ?? "cloud_legacy";
+    const check = validateBrainAuthorityTransition(current, mode);
+    if (!check.allowed) {
+      // One-way invariant: never revert desktop_primary -> cloud_legacy.
+      return current;
+    }
+    const changed = this.brainAuthorityMode !== mode;
+    this.brainAuthorityMode = mode;
+    if (changed) {
+      this.onAuthorityModeChanged?.(mode);
+      this.emitStatus();
+    }
+    return mode;
   }
 
   private emitStatus(): void {
@@ -841,6 +871,13 @@ export class BrainConnectionManager {
       if (!handshakeRes.ok) {
         this.scheduleReconnect(`handshake_http_${handshakeRes.status}`);
         return;
+      }
+
+      if (handshakeRes.data && handshakeRes.data.status === "ok") {
+        const mode = handshakeRes.data.brainAuthorityMode;
+        if (mode === "cloud_legacy" || mode === "desktop_primary") {
+          this.applyAuthorityMode(mode);
+        }
       }
 
       // 2. Acquire (or verify) writer lease

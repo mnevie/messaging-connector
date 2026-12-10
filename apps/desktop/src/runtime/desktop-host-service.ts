@@ -58,6 +58,11 @@ import {
   type ConnectorShellStatus,
 } from "@mnevie/connector-kit/shell";
 import type {
+  BrainAuthorityMode,
+  LegacyCloudMigrationSnapshot,
+  RestoreVerificationProof,
+} from "@mnevie/brain-ports";
+import type {
   AddDestinationInput,
   AddDestinationResult,
   AiPermissionsActionResult,
@@ -65,6 +70,8 @@ import type {
   AiPermissionsToggleLocalInput,
   AiPermissionsUiState,
   AppUiState,
+  BrainLegacyDataPurgeInput,
+  BrainMigrationActionResult,
   BrainPauseMode,
   BrainRuntimeUiStatus,
   CloudAiAppView,
@@ -94,6 +101,7 @@ import type {
   VaultSignOutInput,
 } from "../ui/ipc-types.js";
 import { AiPermissionsStore, createAiPermissionsStore } from "./ai-permissions-store.js";
+import { BrainMigrationController } from "./brain-migration-controller.js";
 import { DeviceSwitchController } from "./device-switch-controller.js";
 import { SignOutLifecycleController } from "./sign-out-lifecycle.js";
 import { migrateLegacyChannelStorage } from "./storage-migration.js";
@@ -124,8 +132,17 @@ export interface VaultLifecycleBridge {
   exportBackup(input: VaultBackupExportInput): Promise<{ lifecycle: VaultLifecycleUiState; data?: unknown }>;
   inspectBackup(input: VaultBackupInspectInput): Promise<VaultBackupInspectionView>;
   restoreBackup(input: VaultBackupRestoreInput): Promise<{ lifecycle: VaultLifecycleUiState; data?: unknown }>;
+  importLegacyCloudSnapshot?: (snapshot: LegacyCloudMigrationSnapshot) => Promise<RestoreVerificationProof>;
+  setAuthorityMode?: (mode: BrainAuthorityMode) => Promise<void>;
   pickBackupSavePath?: () => Promise<string | null>;
   pickBackupOpenPath?: () => Promise<string | null>;
+}
+
+export interface BrainMigrationHostBridge {
+  importSnapshot(snapshot: LegacyCloudMigrationSnapshot): Promise<RestoreVerificationProof>;
+  setAuthorityMode(mode: BrainAuthorityMode): Promise<void>;
+  getDeviceId?: () => string;
+  getVaultId?: () => Promise<string> | string;
 }
 
 export interface DesktopHostServiceOptions {
@@ -154,6 +171,8 @@ export interface DesktopHostServiceOptions {
   shutdownTimeoutMs?: number;
   enableTestDispatch?: boolean;
   vaultLifecycleBridge?: VaultLifecycleBridge;
+  brainMigrationBridge?: BrainMigrationHostBridge;
+  initialAuthorityMode?: BrainAuthorityMode;
   deleteCloudAccount?: (params: { confirmationPhrase: string }) => Promise<void>;
   fetchImpl?: typeof fetch;
   cloudAuthResolver?: () => Promise<{ authBaseUrl: string; accessToken: string } | null>;
@@ -230,6 +249,13 @@ export interface DesktopHostServiceHandle {
     toggleLocalCapability(input: AiPermissionsToggleLocalInput): Promise<AiPermissionsActionResult>;
     revokeLocalApp(clientId: string): Promise<AiPermissionsActionResult>;
     revokeCloudApp(clientId: string): Promise<AiPermissionsActionResult>;
+  };
+  brainMigration: {
+    getState(): Promise<BrainMigrationActionResult>;
+    startMigration(input?: { resumeIfPaused?: boolean }): Promise<BrainMigrationActionResult>;
+    abortMigration(input?: { reason?: string }): Promise<BrainMigrationActionResult>;
+    purgeLegacyCloudData(input: BrainLegacyDataPurgeInput): Promise<BrainMigrationActionResult>;
+    refreshAvailability(): Promise<BrainMigrationActionResult>;
   };
   dispatchTestEvents?: (incomingId: string, events: readonly NormalizedIncomingEvent[]) => void;
   stop(): Promise<void>;
@@ -551,13 +577,34 @@ function savePersistedPauseMode(filePath: string, pauseMode: BrainPauseMode): vo
   writeFileAtomic(filePath, `${JSON.stringify({ version: 1, pauseMode }, null, 2)}\n`);
 }
 
-function createDefaultBrainStatus(pauseMode: BrainPauseMode): BrainRuntimeUiStatus {
+function loadPersistedHostAuthorityMode(filePath: string): BrainAuthorityMode {
+  if (!fs.existsSync(filePath)) {
+    return "cloud_legacy";
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    return raw?.["authorityMode"] === "desktop_primary" ? "desktop_primary" : "cloud_legacy";
+  } catch {
+    return "cloud_legacy";
+  }
+}
+
+function savePersistedHostAuthorityMode(filePath: string, authorityMode: BrainAuthorityMode): void {
+  writeFileAtomic(filePath, `${JSON.stringify({ version: 1, authorityMode }, null, 2)}\n`);
+}
+
+function createDefaultBrainStatus(
+  pauseMode: BrainPauseMode,
+  authorityMode: BrainAuthorityMode = "cloud_legacy",
+): BrainRuntimeUiStatus {
   return {
     connectionStatus: "disconnected",
     reconnectAttempt: 0,
     leaseState: pauseMode === "active" ? "accountless_local" : "paused_by_user",
     holderDeviceLabel: null,
     pauseMode,
+    authorityMode,
+    legacyCloudUploadsPaused: authorityMode === "desktop_primary",
     lowDiskSpace: false,
     freeDiskBytes: null,
     schedulerThrottled: false,
@@ -616,8 +663,18 @@ export async function startDesktopHostService(
   let stopped = false;
 
   const pauseStateFilePath = path.join(hostPaths.baseDir, "brain-pause-state.json");
+  const authorityStateFilePath = path.join(hostPaths.baseDir, "brain-authority-state.json");
+  let currentAuthorityMode: BrainAuthorityMode =
+    options.initialAuthorityMode === "desktop_primary" ||
+    loadPersistedHostAuthorityMode(authorityStateFilePath) === "desktop_primary"
+      ? "desktop_primary"
+      : "cloud_legacy";
+  if (currentAuthorityMode === "desktop_primary") {
+    savePersistedHostAuthorityMode(authorityStateFilePath, "desktop_primary");
+  }
   let brainStatus: BrainRuntimeUiStatus = createDefaultBrainStatus(
     loadPersistedPauseMode(pauseStateFilePath),
+    currentAuthorityMode,
   );
   const autoPausedIncomingIds = new Set<string>();
   let pauseSyncChain: Promise<void> = Promise.resolve();
@@ -1134,6 +1191,73 @@ export async function startDesktopHostService(
           errorMessage: "Messaging Connector instance lock not acquired.",
         }),
       },
+      brainMigration: {
+        getState: async () => ({
+          ok: false,
+          data: {
+            signedIn: false,
+            offline: false,
+            inProgress: false,
+            currentStep: "idle",
+            migration: null,
+            availability: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        startMigration: async () => ({
+          ok: false,
+          data: {
+            signedIn: false,
+            offline: false,
+            inProgress: false,
+            currentStep: "idle",
+            migration: null,
+            availability: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        abortMigration: async () => ({
+          ok: false,
+          data: {
+            signedIn: false,
+            offline: false,
+            inProgress: false,
+            currentStep: "idle",
+            migration: null,
+            availability: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        purgeLegacyCloudData: async () => ({
+          ok: false,
+          data: {
+            signedIn: false,
+            offline: false,
+            inProgress: false,
+            currentStep: "idle",
+            migration: null,
+            availability: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        refreshAvailability: async () => ({
+          ok: false,
+          data: {
+            signedIn: false,
+            offline: false,
+            inProgress: false,
+            currentStep: "idle",
+            migration: null,
+            availability: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+      },
       stop: async () => {
         shell?.dispose();
       },
@@ -1264,10 +1388,18 @@ export async function startDesktopHostService(
       continue;
     }
     try {
+      const effectiveOutgoingConfig =
+        desc.manifest.id === "mnevie" &&
+        (currentAuthorityMode === "desktop_primary" ||
+          brainStatus.authorityMode === "desktop_primary" ||
+          brainStatus.shadowParity?.authorityMode === "desktop_primary" ||
+          brainStatus.shadowParity?.suppressesLiveCloudWriter === true)
+          ? { ...desc.resolvedConfig, desktopPrimaryLocked: true }
+          : desc.resolvedConfig;
       const ctx = await createPluginContext(
         "outgoing",
         desc.manifest.id,
-        desc.resolvedConfig,
+        effectiveOutgoingConfig,
         desc.manifest.configSchema,
       );
       const instance = await desc.plugin.create(ctx);
@@ -1352,6 +1484,53 @@ export async function startDesktopHostService(
     }
   });
 
+  const isDesktopPrimaryStatus = (status: BrainRuntimeUiStatus): boolean =>
+    currentAuthorityMode === "desktop_primary" ||
+    status.authorityMode === "desktop_primary" ||
+    status.shadowParity?.authorityMode === "desktop_primary" ||
+    status.shadowParity?.suppressesLiveCloudWriter === true;
+
+  const enforceDesktopPrimaryOnMnevieAndRoutes = async (): Promise<void> => {
+    if (currentAuthorityMode !== "desktop_primary") {
+      currentAuthorityMode = "desktop_primary";
+      savePersistedHostAuthorityMode(authorityStateFilePath, "desktop_primary");
+    }
+
+    // Disable legacy Cloud ingestion routes in ConnectorRouter & pause outgoing-mnevie spool uploads
+    // cleanly to prevent 409 storms against /v1/ingest/events while keeping OAuth/DirectOrganize/pending_inbox active.
+    let routesChanged = false;
+    for (const route of router.getRoutes()) {
+      if (route.outgoingId === "mnevie" && route.enabled) {
+        router.setRouteEnabled(route.incomingId, "mnevie", false);
+        routesChanged = true;
+      }
+    }
+    if (routesChanged) {
+      savePersistedRoutes(
+        routesFilePath,
+        router.getRoutes().map((r) => ({
+          incomingId: r.incomingId,
+          outgoingId: r.outgoingId,
+          enabled: r.enabled,
+        })),
+      );
+    }
+
+    const mnevieOut = outgoingInstances.get("mnevie");
+    if (mnevieOut) {
+      await mnevieOut
+        .invokeAction("pause", { reason: "desktop_primary" })
+        .catch(() => {});
+    }
+  };
+
+  // Pre-start guard: if Desktop Primary authority is already active at startup,
+  // disable legacy mnevie routes and pause/lock outgoing-mnevie BEFORE starting plugins
+  // so spooled events cannot trigger 409 uploads against /v1/ingest/events during boot.
+  if (isDesktopPrimaryStatus(brainStatus)) {
+    await enforceDesktopPrimaryOnMnevieAndRoutes();
+  }
+
   // 8. Start outgoing plugins before incoming plugins so no startup events are missed
   for (const [outgoingId, outgoingInstance] of Array.from(outgoingInstances.entries())) {
     try {
@@ -1411,6 +1590,14 @@ export async function startDesktopHostService(
       nextStatus.leaseState === "forced_update_required" ||
       nextStatus.lowDiskSpace;
 
+    const effectiveAuthorityMode: BrainAuthorityMode = isDesktopPrimaryStatus(nextStatus)
+      ? "desktop_primary"
+      : "cloud_legacy";
+
+    if (effectiveAuthorityMode === "desktop_primary") {
+      await enforceDesktopPrimaryOnMnevieAndRoutes();
+    }
+
     const localBrain = outgoingInstances.get("local-brain");
     if (localBrain) {
       await localBrain
@@ -1418,11 +1605,14 @@ export async function startDesktopHostService(
           pauseMode: nextStatus.pauseMode,
           leaseState: nextStatus.leaseState,
           lowDiskSpace: nextStatus.lowDiskSpace,
-          ...(nextStatus.shadowParity
+          ...(nextStatus.shadowParity || effectiveAuthorityMode === "desktop_primary"
             ? {
-                shadowMode: nextStatus.shadowParity.shadowMode,
-                shadowParityEnabled: nextStatus.shadowParity.shadowParityEnabled,
-                authorityMode: nextStatus.shadowParity.authorityMode,
+                shadowMode:
+                  effectiveAuthorityMode === "desktop_primary"
+                    ? false
+                    : (nextStatus.shadowParity?.shadowMode ?? true),
+                shadowParityEnabled: nextStatus.shadowParity?.shadowParityEnabled ?? true,
+                authorityMode: effectiveAuthorityMode,
               }
             : {}),
         })
@@ -1741,11 +1931,19 @@ export async function startDesktopHostService(
 
         // 6. Wire into ConnectorRouter and ensure enabled routes for active incoming sources
         router.registerOutgoing(desc.manifest.id, createdInstance);
+        const autoEnableRoute = !(
+          desc.manifest.id === "mnevie" && currentAuthorityMode === "desktop_primary"
+        );
         router.ensureRouteMatrix(
           Array.from(incomingInstances.keys()),
           [desc.manifest.id],
-          true,
+          autoEnableRoute,
         );
+        if (desc.manifest.id === "mnevie" && currentAuthorityMode === "desktop_primary") {
+          await createdInstance
+            .invokeAction("pause", { reason: "desktop_primary" })
+            .catch(() => {});
+        }
         if (incomingInstances.size > 0) {
           savePersistedRoutes(
             routesFilePath,
@@ -2138,6 +2336,91 @@ export async function startDesktopHostService(
     }
   };
 
+  const brainMigrationController = new BrainMigrationController({
+    resolveCloudAuth,
+    fetchImpl,
+    getTargetDeviceId: () =>
+      options.brainMigrationBridge?.getDeviceId?.() ??
+      adapters.info.deviceName ??
+      "desktop-device-1",
+    getTargetVaultId: async () =>
+      (await options.brainMigrationBridge?.getVaultId?.()) ?? cachedVaultLifecycle.vaultId,
+    importSnapshotInBrainWorker: async ({ snapshot }) => {
+      const fn =
+        options.brainMigrationBridge?.importSnapshot ??
+        options.vaultLifecycleBridge?.importLegacyCloudSnapshot;
+      if (!fn) {
+        throw Object.assign(
+          new Error("Brain worker SQLite migration bridge is unavailable."),
+          { code: "brain_worker_unavailable" },
+        );
+      }
+      return await fn(snapshot);
+    },
+    onAuthorityModeActivated: async () => {
+      if (currentAuthorityMode === "desktop_primary") {
+        return;
+      }
+      currentAuthorityMode = "desktop_primary";
+      savePersistedHostAuthorityMode(authorityStateFilePath, "desktop_primary");
+
+      const setAuthFn =
+        options.brainMigrationBridge?.setAuthorityMode ??
+        options.vaultLifecycleBridge?.setAuthorityMode;
+      if (setAuthFn) {
+        await setAuthFn("desktop_primary");
+      }
+
+      brainStatus = {
+        ...brainStatus,
+        authorityMode: "desktop_primary",
+        legacyCloudUploadsPaused: true,
+        ...(brainStatus.shadowParity
+          ? {
+              shadowParity: {
+                ...brainStatus.shadowParity,
+                authorityMode: "desktop_primary",
+                shadowMode: false,
+                suppressesLiveCloudWriter: true,
+              },
+            }
+          : {}),
+      };
+      await enqueueCapturePauseSync(brainStatus);
+      emitState();
+    },
+    onAuthorityModeObserved: async (mode) => {
+      if (mode === "desktop_primary" && currentAuthorityMode !== "desktop_primary") {
+        currentAuthorityMode = "desktop_primary";
+        savePersistedHostAuthorityMode(authorityStateFilePath, "desktop_primary");
+        const setAuthFn =
+          options.brainMigrationBridge?.setAuthorityMode ??
+          options.vaultLifecycleBridge?.setAuthorityMode;
+        if (setAuthFn) {
+          await setAuthFn("desktop_primary").catch(() => {});
+        }
+        brainStatus = {
+          ...brainStatus,
+          authorityMode: "desktop_primary",
+          legacyCloudUploadsPaused: true,
+          ...(brainStatus.shadowParity
+            ? {
+                shadowParity: {
+                  ...brainStatus.shadowParity,
+                  authorityMode: "desktop_primary",
+                  shadowMode: false,
+                  suppressesLiveCloudWriter: true,
+                },
+              }
+            : {}),
+        };
+        await enqueueCapturePauseSync(brainStatus);
+        emitState();
+      }
+    },
+    now: nowFn,
+  });
+
   return {
     acquired: true,
     shell,
@@ -2190,7 +2473,9 @@ export async function startDesktopHostService(
         if (stopped) {
           return getUiState();
         }
-        router.setRouteEnabled(incomingId, outgoingId, enabled);
+        const effectiveEnabled =
+          outgoingId === "mnevie" && currentAuthorityMode === "desktop_primary" ? false : enabled;
+        router.setRouteEnabled(incomingId, outgoingId, effectiveEnabled);
         savePersistedRoutes(
           routesFilePath,
           router.getRoutes().map((r) => ({
@@ -2237,19 +2522,50 @@ export async function startDesktopHostService(
           return getUiState();
         }
         savePersistedPauseMode(pauseStateFilePath, nextStatus.pauseMode);
+        const resolvedAuthority: BrainAuthorityMode =
+          currentAuthorityMode === "desktop_primary" ||
+          nextStatus.authorityMode === "desktop_primary" ||
+          nextStatus.shadowParity?.authorityMode === "desktop_primary"
+            ? "desktop_primary"
+            : "cloud_legacy";
+        if (resolvedAuthority === "desktop_primary" && currentAuthorityMode !== "desktop_primary") {
+          currentAuthorityMode = "desktop_primary";
+          savePersistedHostAuthorityMode(authorityStateFilePath, "desktop_primary");
+        }
+        const mergedShadowParity = nextStatus.shadowParity
+          ? {
+              ...nextStatus.shadowParity,
+              ...(resolvedAuthority === "desktop_primary"
+                ? {
+                    authorityMode: "desktop_primary" as const,
+                    shadowMode: false,
+                    suppressesLiveCloudWriter: true,
+                  }
+                : {}),
+            }
+          : brainStatus.shadowParity
+            ? {
+                ...brainStatus.shadowParity,
+                ...(resolvedAuthority === "desktop_primary"
+                  ? {
+                      authorityMode: "desktop_primary" as const,
+                      shadowMode: false,
+                      suppressesLiveCloudWriter: true,
+                    }
+                  : {}),
+              }
+            : undefined;
         brainStatus = {
           ...nextStatus,
+          authorityMode: resolvedAuthority,
+          legacyCloudUploadsPaused: resolvedAuthority === "desktop_primary",
           forcedUpdate: nextStatus.forcedUpdate ? { ...nextStatus.forcedUpdate } : null,
           emailQuota: nextStatus.emailQuota
             ? { ...nextStatus.emailQuota }
             : brainStatus.emailQuota
               ? { ...brainStatus.emailQuota }
               : null,
-          ...(nextStatus.shadowParity
-            ? { shadowParity: { ...nextStatus.shadowParity } }
-            : brainStatus.shadowParity
-              ? { shadowParity: { ...brainStatus.shadowParity } }
-              : {}),
+          ...(mergedShadowParity ? { shadowParity: mergedShadowParity } : {}),
         };
         await enqueueCapturePauseSync(brainStatus);
         emitState();
@@ -2350,11 +2666,13 @@ export async function startDesktopHostService(
                 brainStatus.shadowParity?.shadowParityEnabled ??
                 true,
               authorityMode:
-                localShadowStatus?.authorityMode ??
-                brainStatus.shadowParity?.authorityMode ??
-                "cloud_legacy",
+                currentAuthorityMode === "desktop_primary"
+                  ? "desktop_primary"
+                  : (localShadowStatus?.authorityMode ??
+                    brainStatus.shadowParity?.authorityMode ??
+                    "cloud_legacy"),
               liveCloudWriter: "outgoing-mnevie",
-              suppressesLiveCloudWriter: false,
+              suppressesLiveCloudWriter: currentAuthorityMode === "desktop_primary",
               ...(brainStatus.shadowParity?.localActionRuns !== undefined
                 ? { localActionRuns: brainStatus.shadowParity.localActionRuns }
                 : {}),
@@ -2698,6 +3016,13 @@ export async function startDesktopHostService(
           };
         }
       },
+    },
+    brainMigration: {
+      getState: () => brainMigrationController.getState(),
+      startMigration: (input) => brainMigrationController.runMigration(input),
+      abortMigration: (input) => brainMigrationController.abortMigration(input),
+      purgeLegacyCloudData: (input) => brainMigrationController.purgeLegacyCloudData(input),
+      refreshAvailability: () => brainMigrationController.refreshAvailability(),
     },
     ...(options.enableTestDispatch
       ? {
