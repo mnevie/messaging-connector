@@ -110,8 +110,17 @@ import type {
   VaultDeviceSwitchEvaluateInput,
   VaultLifecycleActionResult,
   VaultLifecycleUiState,
+  VaultOpenExportInput,
+  VaultOpenExportResultView,
   VaultSignInEvaluateInput,
   VaultSignOutInput,
+  CloudBackupDownloadInput,
+  CloudBackupListResultView,
+  CloudBackupRestoreInput,
+  CloudBackupRotatePasswordInput,
+  CloudBackupRunInput,
+  CloudBackupScheduleInput,
+  CloudBackupScheduleView,
 } from "../ui/ipc-types.js";
 import {
   AiPermissionsStore,
@@ -156,8 +165,38 @@ export interface VaultLifecycleBridge {
   exportBackup(input: VaultBackupExportInput): Promise<{ lifecycle: VaultLifecycleUiState; data?: unknown }>;
   inspectBackup(input: VaultBackupInspectInput): Promise<VaultBackupInspectionView>;
   restoreBackup(input: VaultBackupRestoreInput): Promise<{ lifecycle: VaultLifecycleUiState; data?: unknown }>;
+  exportOpenBundle?(
+    input: VaultOpenExportInput,
+  ): Promise<{ result: VaultOpenExportResultView; lifecycle: VaultLifecycleUiState }>;
+  listCloudBackups?(auth?: {
+    dashboardBaseUrl?: string;
+    authToken?: string;
+  }): Promise<CloudBackupListResultView>;
+  runCloudBackup?(
+    input: CloudBackupRunInput,
+    auth?: { dashboardBaseUrl?: string; authToken?: string },
+  ): Promise<{ lifecycle: VaultLifecycleUiState; data?: unknown }>;
+  rotateCloudBackupPassword?(
+    input: CloudBackupRotatePasswordInput,
+    auth?: { dashboardBaseUrl?: string; authToken?: string },
+  ): Promise<{ lifecycle: VaultLifecycleUiState; data?: unknown }>;
+  restoreCloudBackup?(
+    input: CloudBackupRestoreInput,
+    auth?: { dashboardBaseUrl?: string; authToken?: string },
+  ): Promise<{ lifecycle: VaultLifecycleUiState; data?: unknown }>;
+  downloadCloudBackup?(
+    input: CloudBackupDownloadInput,
+    auth?: { dashboardBaseUrl?: string; authToken?: string },
+  ): Promise<{ lifecycle: VaultLifecycleUiState; data?: unknown }>;
+  deleteCloudBackup?(
+    backupId: string,
+    auth?: { dashboardBaseUrl?: string; authToken?: string },
+  ): Promise<{ lifecycle: VaultLifecycleUiState; data?: unknown }>;
+  configureCloudBackupSchedule?(input: CloudBackupScheduleInput): Promise<CloudBackupScheduleView>;
   importLegacyCloudSnapshot?: (snapshot: LegacyCloudMigrationSnapshot) => Promise<RestoreVerificationProof>;
   setAuthorityMode?: (mode: BrainAuthorityMode) => Promise<void>;
+  pickOpenExportDir?: () => Promise<string | null>;
+  pickCloudBackupDownloadPath?: (defaultFilename?: string) => Promise<string | null>;
   pickBackupSavePath?: () => Promise<string | null>;
   pickBackupOpenPath?: () => Promise<string | null>;
 }
@@ -270,6 +309,22 @@ export interface DesktopHostServiceHandle {
     exportBackup(input: VaultBackupExportInput): Promise<VaultLifecycleActionResult>;
     inspectBackup(input: VaultBackupInspectInput): Promise<VaultLifecycleActionResult<VaultBackupInspectionView>>;
     restoreBackup(input: VaultBackupRestoreInput): Promise<VaultLifecycleActionResult>;
+    exportOpenBundle(
+      input: VaultOpenExportInput,
+    ): Promise<VaultLifecycleActionResult<VaultOpenExportResultView>>;
+    pickOpenExportDir(): Promise<string | null>;
+    listCloudBackups(): Promise<VaultLifecycleActionResult<CloudBackupListResultView>>;
+    runCloudBackup(input: CloudBackupRunInput): Promise<VaultLifecycleActionResult>;
+    rotateCloudBackupPassword(
+      input: CloudBackupRotatePasswordInput,
+    ): Promise<VaultLifecycleActionResult>;
+    restoreCloudBackup(input: CloudBackupRestoreInput): Promise<VaultLifecycleActionResult>;
+    downloadCloudBackup(input: CloudBackupDownloadInput): Promise<VaultLifecycleActionResult>;
+    deleteCloudBackup(backupId: string): Promise<VaultLifecycleActionResult>;
+    configureCloudBackupSchedule(
+      input: CloudBackupScheduleInput,
+    ): Promise<VaultLifecycleActionResult<CloudBackupScheduleView>>;
+    pickCloudBackupDownloadPath(defaultFilename?: string): Promise<string | null>;
     pickBackupSavePath(): Promise<string | null>;
     pickBackupOpenPath(): Promise<string | null>;
   };
@@ -1157,6 +1212,56 @@ export async function startDesktopHostService(
           errorCode: "instance_lock_not_acquired",
           errorMessage: "Messaging Connector instance lock not acquired.",
         }),
+        exportOpenBundle: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        pickOpenExportDir: async () => null,
+        listCloudBackups: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        runCloudBackup: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        rotateCloudBackupPassword: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        restoreCloudBackup: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        downloadCloudBackup: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        deleteCloudBackup: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        configureCloudBackupSchedule: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        pickCloudBackupDownloadPath: async () => null,
         pickBackupSavePath: async () => null,
         pickBackupOpenPath: async () => null,
       },
@@ -3050,6 +3155,137 @@ export async function startDesktopHostService(
             }
             return await options.vaultLifecycleBridge.restoreBackup(input);
           }),
+        exportOpenBundle: async (input) => {
+          try {
+            if (!options.vaultLifecycleBridge?.exportOpenBundle) {
+              throw new Error("Open export bridge is unavailable.");
+            }
+            const out = await options.vaultLifecycleBridge.exportOpenBundle(input);
+            cachedVaultLifecycle = out.lifecycle;
+            emitState();
+            return { ok: true, state: getUiState(), data: out.result };
+          } catch (err) {
+            const code = sanitizeErrorCode(err);
+            return {
+              ok: false,
+              state: getUiState(),
+              errorCode: code,
+              errorMessage: err instanceof Error ? err.message : code,
+            };
+          }
+        },
+        pickOpenExportDir: async () =>
+          options.vaultLifecycleBridge?.pickOpenExportDir
+            ? await options.vaultLifecycleBridge.pickOpenExportDir()
+            : null,
+        listCloudBackups: async () => {
+          try {
+            if (!options.vaultLifecycleBridge?.listCloudBackups) {
+              throw new Error("Managed cloud backup bridge is unavailable.");
+            }
+            const auth = await resolveCloudAuth();
+            const data = await options.vaultLifecycleBridge.listCloudBackups(
+              auth
+                ? { dashboardBaseUrl: auth.authBaseUrl, authToken: auth.accessToken }
+                : undefined,
+            );
+            return { ok: true, state: getUiState(), data };
+          } catch (err) {
+            const code = sanitizeErrorCode(err);
+            return {
+              ok: false,
+              state: getUiState(),
+              errorCode: code,
+              errorMessage: err instanceof Error ? err.message : code,
+            };
+          }
+        },
+        runCloudBackup: (input) =>
+          runLifecycleAction(async () => {
+            if (!options.vaultLifecycleBridge?.runCloudBackup) {
+              throw new Error("Managed cloud backup bridge is unavailable.");
+            }
+            const auth = await resolveCloudAuth();
+            return await options.vaultLifecycleBridge.runCloudBackup(
+              input,
+              auth
+                ? { dashboardBaseUrl: auth.authBaseUrl, authToken: auth.accessToken }
+                : undefined,
+            );
+          }),
+        rotateCloudBackupPassword: (input) =>
+          runLifecycleAction(async () => {
+            if (!options.vaultLifecycleBridge?.rotateCloudBackupPassword) {
+              throw new Error("Managed cloud backup bridge is unavailable.");
+            }
+            const auth = await resolveCloudAuth();
+            return await options.vaultLifecycleBridge.rotateCloudBackupPassword(
+              input,
+              auth
+                ? { dashboardBaseUrl: auth.authBaseUrl, authToken: auth.accessToken }
+                : undefined,
+            );
+          }),
+        restoreCloudBackup: (input) =>
+          runLifecycleAction(async () => {
+            if (!options.vaultLifecycleBridge?.restoreCloudBackup) {
+              throw new Error("Managed cloud backup bridge is unavailable.");
+            }
+            const auth = await resolveCloudAuth();
+            return await options.vaultLifecycleBridge.restoreCloudBackup(
+              input,
+              auth
+                ? { dashboardBaseUrl: auth.authBaseUrl, authToken: auth.accessToken }
+                : undefined,
+            );
+          }),
+        downloadCloudBackup: (input) =>
+          runLifecycleAction(async () => {
+            if (!options.vaultLifecycleBridge?.downloadCloudBackup) {
+              throw new Error("Managed cloud backup bridge is unavailable.");
+            }
+            const auth = await resolveCloudAuth();
+            return await options.vaultLifecycleBridge.downloadCloudBackup(
+              input,
+              auth
+                ? { dashboardBaseUrl: auth.authBaseUrl, authToken: auth.accessToken }
+                : undefined,
+            );
+          }),
+        deleteCloudBackup: (backupId) =>
+          runLifecycleAction(async () => {
+            if (!options.vaultLifecycleBridge?.deleteCloudBackup) {
+              throw new Error("Managed cloud backup bridge is unavailable.");
+            }
+            const auth = await resolveCloudAuth();
+            return await options.vaultLifecycleBridge.deleteCloudBackup(
+              backupId,
+              auth
+                ? { dashboardBaseUrl: auth.authBaseUrl, authToken: auth.accessToken }
+                : undefined,
+            );
+          }),
+        configureCloudBackupSchedule: async (input) => {
+          try {
+            if (!options.vaultLifecycleBridge?.configureCloudBackupSchedule) {
+              throw new Error("Managed cloud backup scheduler bridge is unavailable.");
+            }
+            const data = await options.vaultLifecycleBridge.configureCloudBackupSchedule(input);
+            return { ok: true, state: getUiState(), data };
+          } catch (err) {
+            const code = sanitizeErrorCode(err);
+            return {
+              ok: false,
+              state: getUiState(),
+              errorCode: code,
+              errorMessage: err instanceof Error ? err.message : code,
+            };
+          }
+        },
+        pickCloudBackupDownloadPath: async (defaultFilename) =>
+          options.vaultLifecycleBridge?.pickCloudBackupDownloadPath
+            ? await options.vaultLifecycleBridge.pickCloudBackupDownloadPath(defaultFilename)
+            : null,
         pickBackupSavePath: async () =>
           options.vaultLifecycleBridge?.pickBackupSavePath
             ? await options.vaultLifecycleBridge.pickBackupSavePath()

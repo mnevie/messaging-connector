@@ -364,6 +364,79 @@ export function registerControlWindowIpcHandlers(
   handle("mc:vault:pick-backup-save-path", () => service.vaultLifecycle.pickBackupSavePath());
   handle("mc:vault:pick-backup-open-path", () => service.vaultLifecycle.pickBackupOpenPath());
 
+  handle("mc:vault:export-open-bundle", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const includeAttachments = valid["includeAttachments"];
+    if (includeAttachments !== undefined && typeof includeAttachments !== "boolean") {
+      throw new Error("includeAttachments must be a boolean.");
+    }
+    return service.vaultLifecycle.exportOpenBundle({
+      outputDir: assertNonEmptyString(valid["outputDir"], "outputDir"),
+      ...(includeAttachments !== undefined ? { includeAttachments } : {}),
+    });
+  });
+
+  handle("mc:vault:pick-open-export-dir", () => service.vaultLifecycle.pickOpenExportDir());
+
+  handle("mc:vault:list-cloud-backups", () => service.vaultLifecycle.listCloudBackups());
+
+  handle("mc:vault:run-cloud-backup", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    return service.vaultLifecycle.runCloudBackup({
+      password: assertNonEmptyString(valid["password"], "password"),
+    });
+  });
+
+  handle("mc:vault:rotate-cloud-backup-password", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    return service.vaultLifecycle.rotateCloudBackupPassword({
+      oldPassword: assertNonEmptyString(valid["oldPassword"], "oldPassword"),
+      newPassword: assertNonEmptyString(valid["newPassword"], "newPassword"),
+    });
+  });
+
+  handle("mc:vault:restore-cloud-backup", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    return service.vaultLifecycle.restoreCloudBackup({
+      backupId: assertNonEmptyString(valid["backupId"], "backupId"),
+      password: assertNonEmptyString(valid["password"], "password"),
+      confirmPointInTimeOverwrite: assertBoolean(
+        valid["confirmPointInTimeOverwrite"],
+        "confirmPointInTimeOverwrite",
+      ),
+    });
+  });
+
+  handle("mc:vault:download-cloud-backup", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    return service.vaultLifecycle.downloadCloudBackup({
+      backupId: assertNonEmptyString(valid["backupId"], "backupId"),
+      destPath: assertNonEmptyString(valid["destPath"], "destPath"),
+    });
+  });
+
+  handle("mc:vault:delete-cloud-backup", (backupId) =>
+    service.vaultLifecycle.deleteCloudBackup(assertNonEmptyString(backupId, "backupId")),
+  );
+
+  handle("mc:vault:configure-cloud-backup-schedule", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const intervalMs = valid["intervalMs"];
+    if (intervalMs !== undefined && (typeof intervalMs !== "number" || !Number.isFinite(intervalMs))) {
+      throw new Error("intervalMs must be a finite number.");
+    }
+    return service.vaultLifecycle.configureCloudBackupSchedule({
+      enabled: assertBoolean(valid["enabled"], "enabled"),
+      ...(intervalMs !== undefined ? { intervalMs } : {}),
+    });
+  });
+
+  handle("mc:vault:pick-cloud-backup-download-path", (defaultFilename) =>
+    service.vaultLifecycle.pickCloudBackupDownloadPath(
+      typeof defaultFilename === "string" ? defaultFilename : undefined,
+    ),
+  );
+
   handle("mc:email-forwarding:get-state", () => service.emailForwarding.getState());
   handle("mc:email-forwarding:enable", (rawInput) => {
     const valid = assertPlainRecord(rawInput, "input");

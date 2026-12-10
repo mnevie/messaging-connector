@@ -26,6 +26,7 @@ import {
   type VaultCollisionChoice,
 } from "./ipc-types.js";
 import { createMemoryExplorerViewController } from "./memory-explorer-view.js";
+import { renderOpenExportAndCloudBackupCards } from "./vault-backup-view.js";
 
 declare global {
   interface Window {
@@ -4549,6 +4550,15 @@ function renderVaultView(state: AppUiState): DocumentFragment {
   resForm.appendChild(restoreBtn);
   backupCard.appendChild(resForm);
   frag.appendChild(backupCard);
+
+  renderOpenExportAndCloudBackupCards(frag, vaultApi, {
+    getCurrentState: () => currentState,
+    setFeedback: (fb) => {
+      vaultActionFeedback = fb;
+    },
+    renderState: (st) => render(st),
+    reportAsyncError: reportAsyncUiError,
+  });
 
   // 5. Shared-Mac Sign-Out vs Explicit Account Deletion
   const signOutCard = document.createElement("div");

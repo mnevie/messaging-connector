@@ -32,8 +32,17 @@ import type {
   VaultCollisionChoice,
   VaultDeviceSwitchEvaluateInput,
   VaultLifecycleUiState,
+  VaultOpenExportInput,
+  VaultOpenExportResultView,
   VaultSignInEvaluateInput,
   VaultSignOutInput,
+  CloudBackupDownloadInput,
+  CloudBackupListResultView,
+  CloudBackupRestoreInput,
+  CloudBackupRotatePasswordInput,
+  CloudBackupRunInput,
+  CloudBackupScheduleInput,
+  CloudBackupScheduleView,
 } from "../ui/ipc-types.js";
 import type { ConfirmDeviceSwitchResult } from "./device-switch-controller.js";
 import type { AccountDeletionResult, SignOutResult } from "./sign-out-lifecycle.js";
@@ -597,6 +606,123 @@ export class BrainWorkerHost {
   ): Promise<{ result: VaultBackupRestoreResult; lifecycle: VaultLifecycleUiState }> {
     return await this.callRpc((requestId) => ({
       type: "restore_vault_backup",
+      requestId,
+      input,
+    }));
+  }
+
+  async exportOpenVault(
+    input: VaultOpenExportInput,
+  ): Promise<{ result: VaultOpenExportResultView; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc(
+      (requestId) => ({
+        type: "export_open_vault",
+        requestId,
+        input,
+      }),
+      undefined,
+      this.initTimeoutMs,
+    );
+  }
+
+  async listCloudBackups(auth?: {
+    dashboardBaseUrl?: string;
+    authToken?: string;
+  }): Promise<CloudBackupListResultView> {
+    return await this.callRpc((requestId) => ({
+      type: "list_cloud_backups",
+      requestId,
+      ...(auth?.dashboardBaseUrl ? { dashboardBaseUrl: auth.dashboardBaseUrl } : {}),
+      ...(auth?.authToken ? { authToken: auth.authToken } : {}),
+    }));
+  }
+
+  async runCloudBackup(
+    input: CloudBackupRunInput,
+    auth?: { dashboardBaseUrl?: string; authToken?: string },
+  ): Promise<{ result: unknown; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc(
+      (requestId) => ({
+        type: "run_cloud_backup",
+        requestId,
+        input,
+        ...(auth?.dashboardBaseUrl ? { dashboardBaseUrl: auth.dashboardBaseUrl } : {}),
+        ...(auth?.authToken ? { authToken: auth.authToken } : {}),
+      }),
+      undefined,
+      this.initTimeoutMs,
+    );
+  }
+
+  async rotateCloudBackupPassword(
+    input: CloudBackupRotatePasswordInput,
+    auth?: { dashboardBaseUrl?: string; authToken?: string },
+  ): Promise<{ result: unknown; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc(
+      (requestId) => ({
+        type: "rotate_cloud_backup_password",
+        requestId,
+        input,
+        ...(auth?.dashboardBaseUrl ? { dashboardBaseUrl: auth.dashboardBaseUrl } : {}),
+        ...(auth?.authToken ? { authToken: auth.authToken } : {}),
+      }),
+      undefined,
+      this.initTimeoutMs,
+    );
+  }
+
+  async restoreCloudBackup(
+    input: CloudBackupRestoreInput,
+    auth?: { dashboardBaseUrl?: string; authToken?: string },
+  ): Promise<{ result: unknown; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc(
+      (requestId) => ({
+        type: "restore_cloud_backup",
+        requestId,
+        input,
+        ...(auth?.dashboardBaseUrl ? { dashboardBaseUrl: auth.dashboardBaseUrl } : {}),
+        ...(auth?.authToken ? { authToken: auth.authToken } : {}),
+      }),
+      undefined,
+      this.initTimeoutMs,
+    );
+  }
+
+  async downloadCloudBackup(
+    input: CloudBackupDownloadInput,
+    auth?: { dashboardBaseUrl?: string; authToken?: string },
+  ): Promise<{ result: unknown; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc(
+      (requestId) => ({
+        type: "download_cloud_backup",
+        requestId,
+        input,
+        ...(auth?.dashboardBaseUrl ? { dashboardBaseUrl: auth.dashboardBaseUrl } : {}),
+        ...(auth?.authToken ? { authToken: auth.authToken } : {}),
+      }),
+      undefined,
+      this.initTimeoutMs,
+    );
+  }
+
+  async deleteCloudBackup(
+    backupId: string,
+    auth?: { dashboardBaseUrl?: string; authToken?: string },
+  ): Promise<{ result: unknown; lifecycle: VaultLifecycleUiState }> {
+    return await this.callRpc((requestId) => ({
+      type: "delete_cloud_backup",
+      requestId,
+      backupId,
+      ...(auth?.dashboardBaseUrl ? { dashboardBaseUrl: auth.dashboardBaseUrl } : {}),
+      ...(auth?.authToken ? { authToken: auth.authToken } : {}),
+    }));
+  }
+
+  async configureCloudBackupSchedule(
+    input: CloudBackupScheduleInput,
+  ): Promise<CloudBackupScheduleView> {
+    return await this.callRpc((requestId) => ({
+      type: "configure_cloud_backup_schedule",
       requestId,
       input,
     }));

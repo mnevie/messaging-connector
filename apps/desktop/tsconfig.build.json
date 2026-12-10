@@ -5,5 +5,5 @@
     "rootDir": "./src"
   },
   "include": ["src/**/*.ts", "src/ui/preload.cts"],
-  "exclude": ["src/ui/renderer.ts", "src/ui/memory-explorer-view.ts", "src/**/*.test.ts"]
+  "exclude": ["src/ui/renderer.ts", "src/ui/memory-explorer-view.ts", "src/ui/vault-backup-view.ts", "src/**/*.test.ts"]
 }
