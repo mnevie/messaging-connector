@@ -3374,8 +3374,10 @@ export function createBrainWorkerController(
       }
 
       case "memory_explorer_mutate": {
-        const authority = getMemoryExplorerWriteAuthority();
-        assertVaultWritable(authority);
+        if (msg.input.action !== "get_decision_trace") {
+          const authority = getMemoryExplorerWriteAuthority();
+          assertVaultWritable(authority);
+        }
         if (useSqliteVault && !activeSqliteStorage) {
           await openActiveSqliteStorageIfNeeded();
         }

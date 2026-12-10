@@ -810,7 +810,18 @@ export class BrainWorkerMemoryExplorerService {
     }
   }
 
+  private optStr(val: unknown): string | undefined {
+    return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
+  }
+
   private rowToKnowledgeEntry(row: Record<string, unknown>): KnowledgeEntryRecord {
+    const effectiveFrom = this.optStr(row["effective_from"]);
+    const effectiveUntil = this.optStr(row["effective_until"]);
+    const authoredBy = this.optStr(row["authored_by"]);
+    const confirmedAt = this.optStr(row["confirmed_at"]);
+    const supersededById = this.optStr(row["superseded_by_id"]);
+    const supersedesId = this.optStr(row["supersedes_id"]);
+    const decisionId = this.optStr(row["decision_id"]);
     return {
       id: String(row["id"]),
       kind: String(row["kind"]) as VaultKnowledgeKind,
@@ -818,15 +829,14 @@ export class BrainWorkerMemoryExplorerService {
       content: String(row["content"] ?? ""),
       subjectId: String(row["subject_id"] ?? "self"),
       status: String(row["status"] ?? "active") as VaultKnowledgeStatus,
-      effectiveFrom: typeof row["effective_from"] === "string" ? row["effective_from"] : null,
-      effectiveUntil: typeof row["effective_until"] === "string" ? row["effective_until"] : null,
-      authoredBy: typeof row["authored_by"] === "string" ? row["authored_by"] : null,
+      ...(effectiveFrom !== undefined ? { effectiveFrom } : {}),
+      ...(effectiveUntil !== undefined ? { effectiveUntil } : {}),
+      ...(authoredBy !== undefined ? { authoredBy } : {}),
       confirmedByUser: Boolean(Number(row["confirmed_by_user"] ?? 0)),
-      confirmedAt: typeof row["confirmed_at"] === "string" ? row["confirmed_at"] : null,
-      supersededById:
-        typeof row["superseded_by_id"] === "string" ? row["superseded_by_id"] : null,
-      supersedesId: typeof row["supersedes_id"] === "string" ? row["supersedes_id"] : null,
-      decisionId: typeof row["decision_id"] === "string" ? row["decision_id"] : null,
+      ...(confirmedAt !== undefined ? { confirmedAt } : {}),
+      ...(supersededById !== undefined ? { supersededById } : {}),
+      ...(supersedesId !== undefined ? { supersedesId } : {}),
+      ...(decisionId !== undefined ? { decisionId } : {}),
       confidence: Number(row["confidence"] ?? 0.85),
       participantIds: this.parseJsonArray(row["participant_ids_json"] as string | undefined),
       evidenceIds: this.parseJsonArray(row["evidence_ids_json"] as string | undefined),
@@ -837,18 +847,68 @@ export class BrainWorkerMemoryExplorerService {
   }
 
   private rowToOrganizerLink(row: Record<string, unknown>): MemoryOrganizerLinkRecord {
+    const organizerItemTitle = this.optStr(row["organizer_item_title"]);
     return {
       linkId: String(row["link_id"]),
       memoryKind: String(row["memory_kind"]) as MemoryExplorerLinkMemoryKind,
       memoryId: String(row["memory_id"]),
       organizerItemType: String(row["organizer_item_type"]) as OrganizerItemType,
       organizerItemId: String(row["organizer_item_id"]),
-      organizerItemTitle:
-        typeof row["organizer_item_title"] === "string" ? row["organizer_item_title"] : null,
+      ...(organizerItemTitle !== undefined ? { organizerItemTitle } : {}),
       linkRole: String(row["link_role"] ?? "research") as MemoryExplorerLinkRole,
       createdBy: String(row["created_by"] ?? "user") as "user" | "pipeline" | "mobile_capture",
       createdAt: String(row["created_at"]),
       updatedAt: String(row["updated_at"]),
+    };
+  }
+
+  private sanitizeKnowledgeEntryForPort(entry: KnowledgeEntryRecord): KnowledgeEntryRecord {
+    const effectiveFrom = this.optStr(entry.effectiveFrom);
+    const effectiveUntil = this.optStr(entry.effectiveUntil);
+    const authoredBy = this.optStr(entry.authoredBy);
+    const confirmedAt = this.optStr(entry.confirmedAt);
+    const supersededById = this.optStr(entry.supersededById);
+    const supersedesId = this.optStr(entry.supersedesId);
+    const decisionId = this.optStr(entry.decisionId);
+    return {
+      id: entry.id,
+      kind: entry.kind,
+      title: entry.title,
+      content: entry.content,
+      subjectId: entry.subjectId,
+      status: entry.status,
+      ...(effectiveFrom !== undefined ? { effectiveFrom } : {}),
+      ...(effectiveUntil !== undefined ? { effectiveUntil } : {}),
+      ...(authoredBy !== undefined ? { authoredBy } : {}),
+      confirmedByUser: entry.confirmedByUser,
+      ...(confirmedAt !== undefined ? { confirmedAt } : {}),
+      ...(supersededById !== undefined ? { supersededById } : {}),
+      ...(supersedesId !== undefined ? { supersedesId } : {}),
+      ...(decisionId !== undefined ? { decisionId } : {}),
+      confidence: entry.confidence,
+      participantIds: [...entry.participantIds],
+      evidenceIds: [...entry.evidenceIds],
+      metadata: { ...(entry.metadata ?? {}) },
+      createdAt: entry.createdAt,
+      updatedAt: entry.updatedAt,
+    };
+  }
+
+  private sanitizeOrganizerLinkForPort(
+    record: MemoryOrganizerLinkRecord,
+  ): MemoryOrganizerLinkRecord {
+    const organizerItemTitle = this.optStr(record.organizerItemTitle);
+    return {
+      linkId: record.linkId,
+      memoryKind: record.memoryKind,
+      memoryId: record.memoryId,
+      organizerItemType: record.organizerItemType,
+      organizerItemId: record.organizerItemId,
+      ...(organizerItemTitle !== undefined ? { organizerItemTitle } : {}),
+      linkRole: record.linkRole,
+      createdBy: record.createdBy,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
     };
   }
 
@@ -912,9 +972,10 @@ export class BrainWorkerMemoryExplorerService {
   }
 
   private async upsertKnowledgeEntry(entry: KnowledgeEntryRecord): Promise<KnowledgeEntryRecord> {
+    const cleanEntry = this.sanitizeKnowledgeEntryForPort(entry);
     const ext = this.getExtendedStorage();
     if (ext.knowledgeEntries) {
-      return ext.knowledgeEntries.upsert(entry);
+      return ext.knowledgeEntries.upsert(cleanEntry);
     }
     const db = this.deps.getSqliteDb?.() ?? null;
     if (db && hasSqliteTable(db, "knowledge_entries")) {
@@ -946,31 +1007,31 @@ export class BrainWorkerMemoryExplorerService {
            metadata_json = excluded.metadata_json,
            updated_at = excluded.updated_at`,
       ).run(
-        entry.id,
-        entry.kind,
-        entry.title,
-        entry.content,
-        entry.subjectId,
-        entry.status,
-        entry.effectiveFrom ?? null,
-        entry.effectiveUntil ?? null,
-        entry.authoredBy ?? null,
-        entry.confirmedByUser ? 1 : 0,
-        entry.confirmedAt ?? null,
-        entry.supersededById ?? null,
-        entry.supersedesId ?? null,
-        entry.decisionId ?? null,
-        entry.confidence,
-        JSON.stringify(entry.participantIds),
-        JSON.stringify(entry.evidenceIds),
-        JSON.stringify(entry.metadata ?? {}),
-        entry.createdAt,
-        entry.updatedAt,
+        cleanEntry.id,
+        cleanEntry.kind,
+        cleanEntry.title,
+        cleanEntry.content,
+        cleanEntry.subjectId,
+        cleanEntry.status,
+        cleanEntry.effectiveFrom ?? null,
+        cleanEntry.effectiveUntil ?? null,
+        cleanEntry.authoredBy ?? null,
+        cleanEntry.confirmedByUser ? 1 : 0,
+        cleanEntry.confirmedAt ?? null,
+        cleanEntry.supersededById ?? null,
+        cleanEntry.supersedesId ?? null,
+        cleanEntry.decisionId ?? null,
+        cleanEntry.confidence,
+        JSON.stringify(cleanEntry.participantIds),
+        JSON.stringify(cleanEntry.evidenceIds),
+        JSON.stringify(cleanEntry.metadata ?? {}),
+        cleanEntry.createdAt,
+        cleanEntry.updatedAt,
       );
-      return structuredClone(entry);
+      return structuredClone(cleanEntry);
     }
-    this.fallbackKnowledge.set(entry.id, structuredClone(entry));
-    return structuredClone(entry);
+    this.fallbackKnowledge.set(cleanEntry.id, structuredClone(cleanEntry));
+    return structuredClone(cleanEntry);
   }
 
   private async listOrganizerLinks(filter?: {
@@ -1024,20 +1085,26 @@ export class BrainWorkerMemoryExplorerService {
   private async upsertOrganizerLink(
     record: MemoryOrganizerLinkRecord,
   ): Promise<MemoryOrganizerLinkRecord> {
+    const cleanInput = this.sanitizeOrganizerLinkForPort(record);
     const existingAll = await this.listOrganizerLinks({
-      memoryKind: record.memoryKind,
-      memoryId: record.memoryId,
-      organizerItemType: record.organizerItemType,
-      organizerItemId: record.organizerItemId,
+      memoryKind: cleanInput.memoryKind,
+      memoryId: cleanInput.memoryId,
+      organizerItemType: cleanInput.organizerItemType,
+      organizerItemId: cleanInput.organizerItemId,
     });
-    const duplicate = existingAll.find((l) => l.linkId !== record.linkId);
-    const effectiveRecord: MemoryOrganizerLinkRecord = duplicate
-      ? {
-          ...record,
-          linkId: duplicate.linkId,
-          createdAt: duplicate.createdAt,
-        }
-      : record;
+    const duplicate = existingAll.find((l) => l.linkId !== cleanInput.linkId);
+    if (duplicate) {
+      await this.deleteOrganizerLink(cleanInput.linkId);
+    }
+    const effectiveRecord = this.sanitizeOrganizerLinkForPort(
+      duplicate
+        ? {
+            ...cleanInput,
+            linkId: duplicate.linkId,
+            createdAt: duplicate.createdAt,
+          }
+        : cleanInput,
+    );
 
     const ext = this.getExtendedStorage();
     if (ext.memoryOrganizerLinks) {
@@ -1045,27 +1112,53 @@ export class BrainWorkerMemoryExplorerService {
     }
     const db = this.deps.getSqliteDb?.() ?? null;
     if (db && hasSqliteTable(db, "memory_organizer_links")) {
-      db.prepare(
-        `INSERT INTO memory_organizer_links (
-           link_id, memory_kind, memory_id, organizer_item_type, organizer_item_id,
-           organizer_item_title, link_role, created_by, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(memory_kind, memory_id, organizer_item_type, organizer_item_id) DO UPDATE SET
-           organizer_item_title = excluded.organizer_item_title,
-           link_role = excluded.link_role,
-           updated_at = excluded.updated_at`,
-      ).run(
-        effectiveRecord.linkId,
-        effectiveRecord.memoryKind,
-        effectiveRecord.memoryId,
-        effectiveRecord.organizerItemType,
-        effectiveRecord.organizerItemId,
-        effectiveRecord.organizerItemTitle ?? null,
-        effectiveRecord.linkRole,
-        effectiveRecord.createdBy,
-        effectiveRecord.createdAt,
-        effectiveRecord.updatedAt,
-      );
+      const existingById = db
+        .prepare("SELECT link_id FROM memory_organizer_links WHERE link_id = ?")
+        .get(effectiveRecord.linkId) as { link_id: string } | undefined;
+      if (existingById) {
+        db.prepare(
+          `UPDATE memory_organizer_links
+           SET memory_kind = ?,
+               memory_id = ?,
+               organizer_item_type = ?,
+               organizer_item_id = ?,
+               organizer_item_title = ?,
+               link_role = ?,
+               updated_at = ?
+           WHERE link_id = ?`,
+        ).run(
+          effectiveRecord.memoryKind,
+          effectiveRecord.memoryId,
+          effectiveRecord.organizerItemType,
+          effectiveRecord.organizerItemId,
+          effectiveRecord.organizerItemTitle ?? null,
+          effectiveRecord.linkRole,
+          effectiveRecord.updatedAt,
+          effectiveRecord.linkId,
+        );
+      } else {
+        db.prepare(
+          `INSERT INTO memory_organizer_links (
+             link_id, memory_kind, memory_id, organizer_item_type, organizer_item_id,
+             organizer_item_title, link_role, created_by, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(memory_kind, memory_id, organizer_item_type, organizer_item_id) DO UPDATE SET
+             organizer_item_title = excluded.organizer_item_title,
+             link_role = excluded.link_role,
+             updated_at = excluded.updated_at`,
+        ).run(
+          effectiveRecord.linkId,
+          effectiveRecord.memoryKind,
+          effectiveRecord.memoryId,
+          effectiveRecord.organizerItemType,
+          effectiveRecord.organizerItemId,
+          effectiveRecord.organizerItemTitle ?? null,
+          effectiveRecord.linkRole,
+          effectiveRecord.createdBy,
+          effectiveRecord.createdAt,
+          effectiveRecord.updatedAt,
+        );
+      }
       return structuredClone(effectiveRecord);
     }
     this.fallbackLinks.set(effectiveRecord.linkId, structuredClone(effectiveRecord));
@@ -1491,11 +1584,18 @@ export class BrainWorkerMemoryExplorerService {
       }
     }
 
-    const chainEntries = [
+    const seenChain = new Set<string>();
+    const chainEntries: KnowledgeEntryRecord[] = [];
+    for (const candidate of [
       ...replaces,
       ...(rootEntry ? [rootEntry] : []),
       ...replacedBy,
-    ];
+    ]) {
+      if (!seenChain.has(candidate.id)) {
+        seenChain.add(candidate.id);
+        chainEntries.push(candidate);
+      }
+    }
     const chainIds = new Set(chainEntries.map((e) => e.id));
     const rootEvSet = new Set(rootEntry?.evidenceIds ?? []);
 
@@ -2488,28 +2588,28 @@ export class BrainWorkerMemoryExplorerService {
             : existing.subjectId,
         status: patch.status ?? existing.status,
         effectiveFrom:
-          patch.effectiveFrom !== undefined ? patch.effectiveFrom : (existing.effectiveFrom ?? null),
+          (patch.effectiveFrom !== undefined ? patch.effectiveFrom : existing.effectiveFrom) ??
+          undefined,
         effectiveUntil:
-          patch.effectiveUntil !== undefined
-            ? patch.effectiveUntil
-            : (existing.effectiveUntil ?? null),
+          (patch.effectiveUntil !== undefined ? patch.effectiveUntil : existing.effectiveUntil) ??
+          undefined,
         authoredBy:
-          patch.authoredBy !== undefined ? patch.authoredBy : (existing.authoredBy ?? null),
+          (patch.authoredBy !== undefined ? patch.authoredBy : existing.authoredBy) ?? undefined,
         confirmedByUser: nextConfirmed,
         confirmedAt:
           nextConfirmed && !existing.confirmedByUser
             ? nowIso
             : nextConfirmed
               ? (existing.confirmedAt ?? nowIso)
-              : null,
+              : undefined,
         supersededById:
-          patch.supersededById !== undefined
-            ? patch.supersededById
-            : (existing.supersededById ?? null),
+          (patch.supersededById !== undefined ? patch.supersededById : existing.supersededById) ??
+          undefined,
         supersedesId:
-          patch.supersedesId !== undefined ? patch.supersedesId : (existing.supersedesId ?? null),
+          (patch.supersedesId !== undefined ? patch.supersedesId : existing.supersedesId) ??
+          undefined,
         decisionId:
-          patch.decisionId !== undefined ? patch.decisionId : (existing.decisionId ?? null),
+          (patch.decisionId !== undefined ? patch.decisionId : existing.decisionId) ?? undefined,
         confidence:
           typeof patch.confidence === "number"
             ? Math.max(0, Math.min(1, patch.confidence))
@@ -2817,7 +2917,7 @@ export class BrainWorkerMemoryExplorerService {
       const updated = await this.upsertKnowledgeEntry({
         ...existing,
         confirmedByUser: confirmed,
-        confirmedAt: confirmed ? nowIso : null,
+        confirmedAt: confirmed ? nowIso : undefined,
         updatedAt: nowIso,
       });
       await this.upsertKnowledgeSearchDoc(updated);
@@ -2890,6 +2990,63 @@ export class BrainWorkerMemoryExplorerService {
           throw Object.assign(new Error("Merge primary or secondary knowledge entry not found."), {
             code: "not_found",
           });
+        }
+        if (primary.id === secondary.id) {
+          throw Object.assign(new Error("Cannot merge a knowledge entry into itself."), {
+            code: "cyclic_merge",
+          });
+        }
+        if (
+          secondary.status === "superseded" ||
+          Boolean(secondary.supersededById) ||
+          primary.status === "superseded" ||
+          Boolean(primary.supersededById)
+        ) {
+          throw Object.assign(
+            new Error("Cannot merge an already-superseded knowledge entry (cyclic/redundant merge)."),
+            {
+              code: "cyclic_merge",
+            },
+          );
+        }
+        const allEntries = await this.listKnowledgeEntries();
+        const byId = new Map(allEntries.map((entry) => [entry.id, entry]));
+        const neighbors = (id: string): string[] => {
+          const entry = byId.get(id);
+          if (!entry) return [];
+          const out: string[] = [];
+          if (entry.supersedesId) out.push(entry.supersedesId);
+          if (entry.supersededById) out.push(entry.supersededById);
+          const mergedFrom = entry.metadata?.["mergedFromIds"];
+          if (Array.isArray(mergedFrom)) {
+            for (const item of mergedFrom) {
+              if (typeof item === "string") out.push(item);
+            }
+          }
+          return out;
+        };
+        const canReach = (startId: string, targetId: string): boolean => {
+          const visited = new Set<string>([startId]);
+          const stack = [startId];
+          while (stack.length > 0) {
+            const cur = stack.pop()!;
+            for (const next of neighbors(cur)) {
+              if (next === targetId) return true;
+              if (!visited.has(next)) {
+                visited.add(next);
+                stack.push(next);
+              }
+            }
+          }
+          return false;
+        };
+        if (canReach(primary.id, secondary.id) || canReach(secondary.id, primary.id)) {
+          throw Object.assign(
+            new Error("Cyclic or redundant merge detected across supersession chain."),
+            {
+              code: "cyclic_merge",
+            },
+          );
         }
         const mergedEvidence = Array.from(new Set([...primary.evidenceIds, ...secondary.evidenceIds]));
         const mergedParticipants = Array.from(
@@ -2978,6 +3135,11 @@ export class BrainWorkerMemoryExplorerService {
         if (!primary || !secondary) {
           throw Object.assign(new Error("Merge primary or secondary fact not found."), {
             code: "not_found",
+          });
+        }
+        if (primary.id === secondary.id || secondary.status === "superseded" || primary.status === "superseded") {
+          throw Object.assign(new Error("Cannot merge an already-superseded fact."), {
+            code: "cyclic_merge",
           });
         }
         const mergedEvidence = Array.from(new Set([...primary.evidenceIds, ...secondary.evidenceIds]));
@@ -3093,24 +3255,37 @@ export class BrainWorkerMemoryExplorerService {
 
     if (input.action === "link_organizer_item") {
       // Strictly local Vault link: NEVER publishes private memory/research to Cloud spaces.
+      const existingLinks = await this.listOrganizerLinks({
+        memoryKind: input.memoryKind,
+        memoryId: input.memoryId,
+      });
+      const priorLink = existingLinks.find(
+        (candidate) =>
+          candidate.organizerItemType === input.organizerItemType &&
+          candidate.organizerItemId === input.organizerItemId,
+      );
       const link: MemoryOrganizerLinkRecord = await this.upsertOrganizerLink({
-        linkId: `link_${crypto.randomUUID()}`,
+        linkId: priorLink?.linkId ?? `link_${crypto.randomUUID()}`,
         memoryKind: input.memoryKind,
         memoryId: input.memoryId,
         organizerItemType: input.organizerItemType,
         organizerItemId: input.organizerItemId,
-        organizerItemTitle: input.organizerItemTitle ?? null,
+        organizerItemTitle: input.organizerItemTitle ?? undefined,
         linkRole: input.linkRole ?? "research",
-        createdBy: input.createdBy ?? "user",
-        createdAt: nowIso,
+        createdBy: priorLink ? priorLink.createdBy : (input.createdBy ?? "user"),
+        createdAt: priorLink ? priorLink.createdAt : nowIso,
         updatedAt: nowIso,
       });
       const rev = await this.recordRevision({
         targetKind: input.memoryKind,
         targetId: input.memoryId,
         operation: "link",
-        beforeSnapshot: { kind: "link_create", linkId: link.linkId },
-        afterSnapshot: { kind: "link_create", link },
+        beforeSnapshot: priorLink
+          ? { kind: "link_update", link: priorLink }
+          : { kind: "link_create", linkId: link.linkId },
+        afterSnapshot: priorLink
+          ? { kind: "link_update", link }
+          : { kind: "link_create", link },
         nowIso,
       });
       return {
@@ -3172,9 +3347,9 @@ export class BrainWorkerMemoryExplorerService {
         organizerItemType: input.organizerItemType,
         organizerItemId: input.organizerItemId,
         organizerItemTitle:
-          input.organizerItemTitle !== undefined
+          (input.organizerItemTitle !== undefined
             ? input.organizerItemTitle
-            : (existing.organizerItemTitle ?? null),
+            : existing.organizerItemTitle) ?? undefined,
         linkRole: input.linkRole ?? existing.linkRole,
         updatedAt: nowIso,
       });
@@ -3440,9 +3615,17 @@ export class BrainWorkerMemoryExplorerService {
       } else if (snapKind === "link_create") {
         const linkId = String(snapshot["linkId"]);
         await this.deleteOrganizerLink(linkId);
-      } else if (snapKind === "link_delete" || snapKind === "link_retarget") {
+      } else if (
+        snapKind === "link_delete" ||
+        snapKind === "link_retarget" ||
+        snapKind === "link_update"
+      ) {
         const link = snapshot["link"] as MemoryOrganizerLinkRecord;
-        await this.upsertOrganizerLink({ ...link, updatedAt: nowIso });
+        await this.upsertOrganizerLink({
+          ...link,
+          organizerItemTitle: link.organizerItemTitle ?? undefined,
+          updatedAt: nowIso,
+        });
       }
 
       await this.markRevisionUndone(targetRev.revisionId, nowIso);

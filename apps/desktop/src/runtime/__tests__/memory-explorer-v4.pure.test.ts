@@ -690,4 +690,209 @@ describe("MNE-692 Full Memory Explorer, Links, Conversational Edits, Undo & P3 C
     expect(checkpointMap.get("global_historical")?.lastCompactedPeriodKey).toBe("2024-Q2");
     expect(checkpointMap.get("global_historical")?.compactedWindowCount).toBe(12);
   });
+
+  it("normalizes optional v4 fields to undefined (no null), rejects cyclic merge, and filters retracted/superseded search hits", async () => {
+    const baseBundle = createInMemoryBrainPortsBundle({ deviceId: "dev-v4-nulls" });
+    const { storage, knowledgeMap, linkMap } = createV4InMemoryStorageWrapper(baseBundle.storage);
+
+    const observedNullKeys: string[] = [];
+    const origKUpsert = storage.knowledgeEntries!.upsert.bind(storage.knowledgeEntries);
+    storage.knowledgeEntries!.upsert = async (rec) => {
+      for (const [k, v] of Object.entries(rec)) {
+        if (v === null) observedNullKeys.push(`knowledge:${k}`);
+      }
+      return origKUpsert(rec);
+    };
+    const origLUpsert = storage.memoryOrganizerLinks!.upsert.bind(storage.memoryOrganizerLinks);
+    storage.memoryOrganizerLinks!.upsert = async (rec) => {
+      for (const [k, v] of Object.entries(rec)) {
+        if (v === null) observedNullKeys.push(`link:${k}`);
+      }
+      return origLUpsert(rec);
+    };
+
+    const now = "2026-12-10T10:00:00.000Z";
+    await storage.knowledgeEntries!.upsert({
+      id: "dec_active",
+      kind: "decision",
+      title: "Use PostgreSQL",
+      content: "Store transactional state in PostgreSQL.",
+      subjectId: "self",
+      status: "active",
+      confirmedByUser: false,
+      confidence: 0.9,
+      participantIds: [],
+      evidenceIds: ["ev_1"],
+      metadata: {},
+      createdAt: now,
+      updatedAt: now,
+    });
+    await storage.knowledgeEntries!.upsert({
+      id: "dec_dup",
+      kind: "decision",
+      title: "Use Postgres",
+      content: "Duplicate decision for PostgreSQL.",
+      subjectId: "self",
+      status: "active",
+      confirmedByUser: false,
+      confidence: 0.85,
+      participantIds: [],
+      evidenceIds: ["ev_2"],
+      metadata: {},
+      createdAt: now,
+      updatedAt: now,
+    });
+    await storage.knowledgeEntries!.upsert({
+      id: "dec_retracted",
+      kind: "decision",
+      title: "Retracted PostgreSQL note",
+      content: "Retracted PostgreSQL choice.",
+      subjectId: "self",
+      status: "active",
+      confirmedByUser: false,
+      confidence: 0.4,
+      participantIds: [],
+      evidenceIds: ["ev_3"],
+      metadata: {},
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const service = new BrainWorkerMemoryExplorerService({
+      getStorage: () => storage,
+      getSearchIndex: () => baseBundle.searchIndex,
+      getEmbeddingPort: () => new StubEmbeddingPort(),
+      getInferencePort: () => new StubInferencePort(),
+      getAuthority: () =>
+        evaluateVaultWriteAuthority({
+          boundUserId: "user_1",
+          leaseMode: "active_self",
+          vaultLocked: false,
+          signedOutLocked: false,
+          deviceSwitchReadOnly: false,
+        }),
+      now: () => Date.parse(now),
+    });
+
+    // Index all three entries via edit/confirm mutations and verify no null optional fields
+    await service.mutate({
+      action: "edit",
+      targetKind: "decision",
+      targetId: "dec_active",
+      patch: {
+        effectiveFrom: null,
+        effectiveUntil: null,
+        confirmedByUser: false,
+        supersededById: null,
+        supersedesId: null,
+        decisionId: null,
+      },
+    });
+    await service.mutate({
+      action: "edit",
+      targetKind: "decision",
+      targetId: "dec_retracted",
+      patch: { status: "retracted" },
+    });
+    await service.mutate({
+      action: "confirm",
+      targetKind: "decision",
+      targetId: "dec_active",
+      confirmed: false,
+    });
+    await service.mutate({
+      action: "link_organizer_item",
+      memoryKind: "decision",
+      memoryId: "dec_active",
+      organizerItemType: "task",
+      organizerItemId: "task_1",
+      linkRole: "research",
+    });
+    // Updating existing link role and undoing must restore prior role
+    const secondLink = await service.mutate({
+      action: "link_organizer_item",
+      memoryKind: "decision",
+      memoryId: "dec_active",
+      organizerItemType: "task",
+      organizerItemId: "task_1",
+      linkRole: "decision_context",
+    });
+    await service.mutate({
+      action: "undo_revision",
+      revisionId: secondLink.revisionId!,
+    });
+    expect(linkMap.get(secondLink.targetId!)?.linkRole).toBe("research");
+
+    // Merge dec_dup into dec_active, then verify reverse cyclic merge throws
+    await service.mutate({
+      action: "merge",
+      targetKind: "decision",
+      primaryId: "dec_active",
+      secondaryId: "dec_dup",
+    });
+    await expect(
+      service.mutate({
+        action: "merge",
+        targetKind: "decision",
+        primaryId: "dec_dup",
+        secondaryId: "dec_active",
+      }),
+    ).rejects.toThrow(/superseded|cyclic/i);
+
+    expect(observedNullKeys).toEqual([]);
+    expect(knowledgeMap.get("dec_active")?.confirmedAt).toBeUndefined();
+
+    const replies: Array<{ status: number; body: Record<string, unknown> }> = [];
+    const contextQueries = new InMemoryBrainContextQueryAdapter();
+    const handler = createBrainWorkerBrokerRpcHandler({
+      getStorage: () => storage,
+      getSearchIndex: () => baseBundle.searchIndex,
+      getContextQueries: () => contextQueries,
+      resolveVaultAccessState: () => ({
+        accountStatus: "signed_in",
+        leaseStatus: "active_self",
+        canWrite: true,
+        readOnly: false,
+        captureEnabled: true,
+      }),
+      getBrokerConnectionInfo: () => ({
+        brokerBaseUrl: "https://broker.example.test",
+        authToken: "tok",
+        sessionId: "sess-v4-filter",
+      }),
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          status: number;
+          body: Record<string, unknown>;
+        };
+        replies.push({ status: parsed.status, body: parsed.body });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    await handler({
+      requestId: "r-search-default",
+      method: "explorer.query",
+      payload: { action: "search", query: "PostgreSQL", memoryTypes: ["decision"] },
+    });
+    const defaultIds = (replies[0]!.body as { hits: Array<{ id: string }> }).hits.map((h) => h.id);
+    expect(defaultIds).toContain("dec_active");
+    expect(defaultIds).not.toContain("dec_dup");
+    expect(defaultIds).not.toContain("dec_retracted");
+
+    await handler({
+      requestId: "r-search-superseded",
+      method: "explorer.query",
+      payload: {
+        action: "search",
+        query: "PostgreSQL",
+        memoryTypes: ["decision"],
+        includeSuperseded: true,
+      },
+    });
+    const supIds = (replies[1]!.body as { hits: Array<{ id: string }> }).hits.map((h) => h.id);
+    expect(supIds).toContain("dec_active");
+    expect(supIds).toContain("dec_dup");
+    expect(supIds).not.toContain("dec_retracted");
+  });
 });

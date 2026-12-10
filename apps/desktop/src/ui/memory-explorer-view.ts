@@ -1271,7 +1271,10 @@ export function createMemoryExplorerViewController(options: {
         "Describe the correction in natural language",
         modal.instruction,
         (v) => {
-          modal.instruction = v;
+          if (modal.instruction !== v) {
+            modal.instruction = v;
+            modal.preview = null;
+          }
         },
         "conv-instruction",
         "text",

@@ -721,12 +721,16 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
     const queryPayload = parsed.data;
 
     if (queryPayload.action === "search") {
-      const hybrid = new LocalHybridSearchEngine({
+      const hybridOpts = {
         searchIndex,
         tombstones: storage.tombstones,
         facts: storage.facts,
+        ...(extStorage.knowledgeEntries ? { knowledgeEntries: extStorage.knowledgeEntries } : {}),
         isOnlineAndAuthenticated: () => true,
-      });
+      };
+      const hybrid = new LocalHybridSearchEngine(
+        hybridOpts as ConstructorParameters<typeof LocalHybridSearchEngine>[0],
+      );
       const requestedTypes = (queryPayload.memoryTypes ?? []).map((mt) =>
         mt === "memory" || mt === "event_candidate" ? "episode" : mt,
       );
@@ -743,7 +747,7 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
 
       const requestedSet = requestedTypes.length > 0 ? new Set(requestedTypes) : null;
       const knowledgeEntries: KnowledgeEntryRecord[] = extStorage.knowledgeEntries
-        ? await extStorage.knowledgeEntries.list({ limit: 500 })
+        ? await extStorage.knowledgeEntries.list({ includeSuperseded: true, limit: 500 })
         : [];
       const knowledgeById = new Map(knowledgeEntries.map((k) => [k.id, k]));
 
@@ -764,7 +768,14 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
             evidenceIds: hit.provenanceIds,
           };
         })
-        .filter((hit) => (!requestedSet ? true : requestedSet.has(hit.memoryType)));
+        .filter((hit) => {
+          const k = knowledgeById.get(hit.id);
+          if (k) {
+            if (k.status === "retracted") return false;
+            if (!queryPayload.includeSuperseded && k.status === "superseded") return false;
+          }
+          return !requestedSet ? true : requestedSet.has(hit.memoryType);
+        });
 
       if (knowledgeEntries.length > 0 && queryPayload.query?.trim()) {
         const needle = queryPayload.query.trim().toLowerCase();
@@ -1177,7 +1188,7 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
         memoryId: mutation.targetId,
         organizerItemType: mutation.organizerItemType,
         organizerItemId: mutation.organizerItemId,
-        organizerItemTitle: mutation.organizerItemTitle ?? null,
+        organizerItemTitle: mutation.organizerItemTitle ?? undefined,
         linkRole: mutation.linkRole ?? "research",
         createdBy: "user",
         createdAt: nowIso,
@@ -1203,9 +1214,9 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
         organizerItemType: mutation.organizerItemType ?? existing.organizerItemType,
         organizerItemId: mutation.organizerItemId ?? existing.organizerItemId,
         organizerItemTitle:
-          mutation.organizerItemTitle !== undefined
+          (mutation.organizerItemTitle !== undefined
             ? mutation.organizerItemTitle
-            : (existing.organizerItemTitle ?? null),
+            : existing.organizerItemTitle) ?? undefined,
         linkRole: mutation.linkRole ?? existing.linkRole,
         updatedAt: nowIso,
       });
@@ -1264,7 +1275,7 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
           await extStorage.knowledgeEntries.upsert({
             ...existingKnowledge,
             confirmedByUser: confirmed,
-            confirmedAt: confirmed ? nowIso : null,
+            confirmedAt: confirmed ? nowIso : undefined,
             updatedAt: nowIso,
           });
           deletedOrUpdated = true;
