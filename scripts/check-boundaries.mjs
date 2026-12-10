@@ -253,6 +253,12 @@ function isAllowedBrainStorageSqliteFile(relFile) {
   if (relFile.startsWith("apps/desktop/src/runtime/vault-backup-manager")) {
     return true;
   }
+  if (
+    relFile.startsWith("apps/desktop/src/runtime/__tests__/vault-backup-manager") &&
+    relFile.endsWith(".test.ts")
+  ) {
+    return true;
+  }
   return false;
 }
 

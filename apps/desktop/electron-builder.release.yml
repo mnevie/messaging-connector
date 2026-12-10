@@ -41,3 +41,12 @@ win:
     - nsis
     - dir
   verifyUpdateCodeSignature: true
+  requestedExecutionLevel: asInvoker
+  signtoolOptions:
+    signingHashAlgorithms:
+      - sha256
+    rfc3161TimeStampServer: http://timestamp.digicert.com
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false

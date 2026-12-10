@@ -395,17 +395,23 @@ test("checkBoundaries allows @mnevie/brain-storage-sqlite ONLY in brain-worker* 
       path.join(dir, "apps/desktop/src/runtime/brain-worker.ts"),
       `export async function open() { return await import("${brainStoragePkg}"); }\n`,
     );
+    fs.mkdirSync(path.join(dir, "apps/desktop/src/runtime/__tests__"), { recursive: true });
     fs.writeFileSync(
       path.join(dir, "apps/desktop/src/runtime/vault-backup-manager.ts"),
       `export async function backup() { return await import("${brainStoragePkg}"); }\n`,
     );
-    assert.equal(checkBoundaries(dir).sourceFilesChecked, 2);
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/runtime/__tests__/vault-backup-manager-cross-platform.test.ts"),
+      `import { SqliteBrainStorage } from "${brainStoragePkg}";\nexport { SqliteBrainStorage };\n`,
+    );
+    assert.equal(checkBoundaries(dir).sourceFilesChecked, 3);
 
     const forbiddenTargets = [
       "apps/desktop/src/main.ts",
       "apps/desktop/src/runtime/desktop-host-service.ts",
       "apps/desktop/src/runtime/brain-worker-host.ts",
       "apps/desktop/src/runtime/connector-worker.ts",
+      "apps/desktop/src/runtime/__tests__/other-forbidden.test.ts",
       "apps/desktop/src/ui/renderer.ts",
       "packages/connector-core/src/bad.ts",
     ];

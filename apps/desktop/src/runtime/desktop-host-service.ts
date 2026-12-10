@@ -34,7 +34,6 @@ import {
 } from "@mnevie/connector-kit/diagnostics";
 import {
   ElectronAutoUpdaterAdapter,
-  ElectronSafeStorageSecretStore,
   createDirectoryAppPaths,
   createElectronPlatformAdapters,
   createInMemorySecretStore,
@@ -52,6 +51,7 @@ import {
   type UpdaterAdapter,
   type UpdaterStatusEvent,
 } from "@mnevie/connector-kit/platform";
+import { createPlatformSecretStore } from "./windows-dpapi-store.js";
 import {
   createConnectorShell,
   type ConnectorShell,
@@ -743,7 +743,7 @@ export async function startDesktopHostService(
   if (options.adapters) {
     adapters = options.adapters;
   } else if (inElectron) {
-    adapters = createElectronPlatformAdapters({
+    const baseAdapters = createElectronPlatformAdapters({
       appSubdir: "messaging-connector",
       userDataDir: options.userDataDir,
       clientVersion: appVersion,
@@ -753,6 +753,16 @@ export async function startDesktopHostService(
       expectedUpdatePublishers: options.expectedUpdatePublishers,
       expectedUpdateTeamIds: options.expectedUpdateTeamIds,
     });
+    adapters =
+      platformKind === "windows"
+        ? {
+            ...baseAdapters,
+            secretStore: createPlatformSecretStore({
+              secretsDir: baseAdapters.paths.secretsDir,
+              platform: platformKind,
+            }),
+          }
+        : baseAdapters;
   } else {
     adapters = createFallbackNonElectronAdapters(
       options.userDataDir ?? path.join(process.cwd(), ".data", "messaging-connector"),
@@ -1489,7 +1499,7 @@ export async function startDesktopHostService(
     const created = options.secretStoreFactory
       ? options.secretStoreFactory(direction, connectorId, pluginPaths)
       : inElectron
-        ? new ElectronSafeStorageSecretStore({ secretsDir: pluginPaths.secretsDir })
+        ? createPlatformSecretStore({ secretsDir: pluginPaths.secretsDir, platform: platformKind })
         : createInMemorySecretStore();
     pluginSecretStores.set(cacheKey, created);
     return created;
