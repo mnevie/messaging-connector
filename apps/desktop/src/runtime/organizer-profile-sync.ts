@@ -48,6 +48,8 @@ const CloudPendingInboxReplayItemSchema = z.object({
     "calendar_change",
     "contacts_change",
     "profile_correction",
+    "memory_correction",
+    "research_link",
   ]),
   sourceDomain: z.string().min(1).optional(),
   encryptionAlgorithm: z.string().min(1),
@@ -812,6 +814,34 @@ export class OrganizerProfileSyncManager {
         });
         const parsed = ProfileCorrectionPayloadSchema.parse(decrypted);
         await this.consumeProfileCorrectionPayload(parsed);
+        consumedCount += 1;
+        continue;
+      }
+
+      if (
+        "kind" in raw &&
+        (raw.kind === "memory_correction" ||
+          raw.kind === "research_link" ||
+          raw.kind === "ai_capture" ||
+          raw.kind === "organizer_activity" ||
+          raw.kind === "calendar_change" ||
+          raw.kind === "contacts_change")
+      ) {
+        if (!hasSealedCiphertext) {
+          await this.learner.ingestMemoryOnlyInboxItem(raw);
+          consumedCount += 1;
+          continue;
+        }
+        if (!privPem) {
+          throw new Error(
+            `Cannot decrypt sealed ${String(raw.kind)} pending inbox item without inboxPrivateKeyPem`,
+          );
+        }
+        const decrypted = decryptSealedPendingInboxPayload({
+          item: raw as CloudPendingInboxReplayItem,
+          recipientPrivateKeyPem: privPem,
+        });
+        await this.learner.ingestMemoryOnlyInboxItem(decrypted);
         consumedCount += 1;
       }
     }

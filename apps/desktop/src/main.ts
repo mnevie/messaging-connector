@@ -625,7 +625,25 @@ async function startInteractiveDesktopConnector(): Promise<void> {
   };
 
   const activeBrainHost = brainHost;
+  const requestedLocalMcpPort = process.env.MNEVIE_LOCAL_MCP_PORT?.trim()
+    ? Number.parseInt(process.env.MNEVIE_LOCAL_MCP_PORT.trim(), 10)
+    : undefined;
   serviceHandle = await startDesktopHostService({
+    localMcpPort:
+      requestedLocalMcpPort !== undefined && Number.isFinite(requestedLocalMcpPort)
+        ? requestedLocalMcpPort
+        : undefined,
+    localMcpDelegate: {
+      listAuthorizedTools: ({ clientId, grantSnapshot }) =>
+        activeBrainHost.localMcpListTools({ clientId, grantSnapshot }),
+      invokeTool: ({ toolName, args, clientId, grantSnapshot }) =>
+        activeBrainHost.localMcpCallTool({ toolName, args, clientId, grantSnapshot }),
+    },
+    onLocalAppGrantsChanged: async (grants) => {
+      if (activeBrainHost.isAlive()) {
+        await activeBrainHost.syncLocalAppGrants([...grants]);
+      }
+    },
     pluginConfigOverrides: {
       "local-brain": {
         sendVaultCaptureRequest,
@@ -700,6 +718,11 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     app.exit(0);
     return;
   }
+
+  void serviceHandle.aiPermissions
+    .getState()
+    .then((permState) => activeBrainHost.syncLocalAppGrants(permState.data.localApps))
+    .catch(() => {});
 
   await serviceHandle.brain.applyStatus(
     toBrainRuntimeUiStatus(brainHost.getLatestStats() ?? initialStats),

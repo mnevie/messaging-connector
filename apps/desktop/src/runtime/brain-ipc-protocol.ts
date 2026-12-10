@@ -20,6 +20,7 @@ import type {
   JobQueueMode,
   LegacyCloudMigrationSnapshotInput,
 } from "@mnevie/brain-ports";
+import type { AppGrantRecord, LocalMcpToolName } from "@mnevie/brain-context";
 import type {
   AddDestinationInput,
   AppUiState,
@@ -453,6 +454,25 @@ export type MainToBrainMessage =
       requestId: string;
       authorityMode: BrainAuthorityMode;
       shadowMode?: boolean;
+    }
+  | {
+      type: "sync_local_app_grants";
+      requestId: string;
+      grants: AppGrantRecord[];
+    }
+  | {
+      type: "local_mcp_list_tools";
+      requestId: string;
+      clientId: string;
+      grantSnapshot?: AppGrantRecord;
+    }
+  | {
+      type: "local_mcp_call_tool";
+      requestId: string;
+      toolName: LocalMcpToolName;
+      args: unknown;
+      clientId: string;
+      grantSnapshot?: AppGrantRecord;
     }
   | { type: "tunnel_vault_capture_request"; requestId: string; message: VaultCapturePortRequestMessage }
   | { type: "secret_store_response"; requestId: string; value?: string | null; error?: string }

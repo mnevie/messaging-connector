@@ -105,6 +105,10 @@ import {
   VaultBackupManager,
   type BrainStorageSqliteModule,
 } from "./vault-backup-manager.js";
+import {
+  BrainWorkerContext,
+  createBrainWorkerContext,
+} from "./brain-worker-context.js";
 import { importAndVerifyLegacyCloudSnapshot } from "./brain-worker-migration.js";
 import {
   BrainWorkerMemoryExplorerService,
@@ -212,6 +216,7 @@ export interface BrainWorkerController {
   ): Promise<BrainWorkerCaptureWithAttachmentsResult>;
   getAttachmentRetention(attachmentId: string): AttachmentRetentionRecord | null;
   getActiveStoragePort(): BrainStoragePort;
+  getBrainWorkerContext(): BrainWorkerContext;
   getShadowOrganizerMutations(): ShadowCapturedMutation[];
   getShadowParityStats(): ShadowParityDiagnosticsView;
   flushShadowPipeline(options?: {
@@ -398,6 +403,7 @@ export function createBrainWorkerController(
   let useSqliteVault = false;
   let activeSqliteStorage: InstanceType<BrainStorageSqliteModule["SqliteBrainStorage"]> | null =
     null;
+  let activeSqliteModule: BrainStorageSqliteModule | null = null;
   let activeSqliteSearchIndex: InstanceType<BrainStorageSqliteModule["SqliteSearchIndex"]> | null =
     null;
   let activeSqliteJobQueue: InstanceType<BrainStorageSqliteModule["SqliteJobQueue"]> | null = null;
@@ -1207,6 +1213,7 @@ export function createBrainWorkerController(
     const mod = await (deps.sqliteLoader
       ? deps.sqliteLoader()
       : import("@mnevie/brain-storage-sqlite"));
+    activeSqliteModule = mod;
     const storage = mod.SqliteBrainStorage.open({
       dbPath,
       encryptionKeyHexOrBuffer: vaultDek,
@@ -1229,6 +1236,57 @@ export function createBrainWorkerController(
   function getActiveJobQueuePort(): JobQueuePort {
     return activeSqliteJobQueue ?? bundle.jobQueue;
   }
+
+  const resolveBrainAccessState = () => {
+    const rec = bindingManager.getRecord();
+    const leaseSnap = leaseStateMachine.getSnapshot();
+    const isSignedIn = rec.boundUserId !== null && !signedOutLocked;
+    const isSuperseded =
+      deviceSwitchController.getState().readOnlyMode ||
+      leaseSnap.lastKnownLeaseState === "confirmed_another_holder" ||
+      leaseMode === "superseded_other";
+    const resolvedLeaseMode: VaultCaptureLeaseStatus = isSuperseded
+      ? "superseded_other"
+      : leaseMode;
+    const canWrite = Boolean(
+      isSignedIn &&
+        !vaultLocked &&
+        !signedOutLocked &&
+        !bindingManager.getPendingCollision() &&
+        !isSuperseded &&
+        resolvedLeaseMode === "active_self",
+    );
+    return {
+      accountStatus: isSignedIn ? ("signed_in" as const) : ("accountless" as const),
+      leaseStatus: resolvedLeaseMode,
+      canWrite,
+      readOnly: !canWrite,
+      captureEnabled: true,
+    };
+  };
+
+  const brainContext = createBrainWorkerContext({
+    getStorage: getActiveStoragePort,
+    getSearchIndex: getActiveSearchIndexPort,
+    getEmbeddingPort: () =>
+      deps.embedding ?? (httpInferenceAdapter.isConfigured() ? httpInferenceAdapter : undefined),
+    isOnlineAndAuthenticated: () => {
+      const rec = bindingManager.getRecord();
+      if (rec.boundUserId === null || signedOutLocked) return false;
+      if (brokerConfigured && connectionManager.getStatus().status === "offline") return false;
+      return Boolean(deps.embedding || httpInferenceAdapter.isConfigured());
+    },
+    getSqliteStorage: () => activeSqliteStorage,
+    getSqliteModule: () => activeSqliteModule,
+    vaultCaptureEndpoint: {
+      handleCapture: async (req) => {
+        const res = await captureWithAttachments(req);
+        return res.response;
+      },
+    },
+    resolveAccessState: resolveBrainAccessState,
+    now: nowFn,
+  });
 
   const httpInferenceAdapter = new BrainInferenceHttpAdapter({
     getDashboardBaseUrl: () => runtimeDashboardBaseUrl,
@@ -2002,6 +2060,7 @@ export function createBrainWorkerController(
     const mod = await (deps.sqliteLoader
       ? deps.sqliteLoader()
       : import("@mnevie/brain-storage-sqlite"));
+    activeSqliteModule = mod;
     const storage = mod.SqliteBrainStorage.open({
       dbPath,
       encryptionKeyHexOrBuffer: vaultDek,
@@ -2861,6 +2920,44 @@ export function createBrainWorkerController(
         return;
       }
 
+      case "sync_local_app_grants": {
+        await brainContext.syncAllGrants(msg.grants);
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { synced: msg.grants.length },
+        });
+        return;
+      }
+
+      case "local_mcp_list_tools": {
+        const tools = await brainContext.listAuthorizedTools({
+          clientId: msg.clientId,
+          grantSnapshot: msg.grantSnapshot,
+        });
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: tools.map((t) => ({ name: t.name })),
+        });
+        return;
+      }
+
+      case "local_mcp_call_tool": {
+        const result = await brainContext.invokeTool({
+          toolName: msg.toolName,
+          args: msg.args,
+          clientId: msg.clientId,
+          grantSnapshot: msg.grantSnapshot,
+        });
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: result,
+        });
+        return;
+      }
+
       case "tunnel_vault_capture_request": {
         const reply = await processCaptureRequestMessage(msg.message);
         post({ type: "tunnel_vault_capture_response", message: reply });
@@ -2992,6 +3089,7 @@ export function createBrainWorkerController(
     getAttachmentRetention: (attachmentId: string) =>
       attachmentRetentions.get(attachmentId) ?? null,
     getActiveStoragePort,
+    getBrainWorkerContext: () => brainContext,
     getShadowOrganizerMutations: () =>
       shadowPipeline?.shadowOrganizer?.getCapturedMutations() ?? [],
     getShadowParityStats,

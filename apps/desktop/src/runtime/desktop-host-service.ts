@@ -62,6 +62,7 @@ import type {
   LegacyCloudMigrationSnapshot,
   RestoreVerificationProof,
 } from "@mnevie/brain-ports";
+import type { AppGrantRecord } from "@mnevie/brain-context";
 import type {
   AddDestinationInput,
   AddDestinationResult,
@@ -86,7 +87,9 @@ import type {
   EmailForwardingUiState,
   EmailForwardingUpdateInput,
   ExportDesktopDiagnosticsResult,
+  IssuedLocalAppTokenView,
   LocalAiAppGrantView,
+  LocalMcpEndpointUiInfo,
   MemoryExplorerActionResult,
   MemoryExplorerBrowseInput,
   MemoryExplorerBrowseResult,
@@ -110,7 +113,18 @@ import type {
   VaultSignInEvaluateInput,
   VaultSignOutInput,
 } from "../ui/ipc-types.js";
-import { AiPermissionsStore, createAiPermissionsStore } from "./ai-permissions-store.js";
+import {
+  AiPermissionsStore,
+  createAiPermissionsStore,
+  type LocalAppTokenMetadata,
+} from "./ai-permissions-store.js";
+import {
+  DEFAULT_LOCAL_MCP_HOST,
+  DEFAULT_LOCAL_MCP_PORT,
+  startDesktopLocalMcpServer,
+  type DesktopLocalMcpServerHandle,
+  type LocalMcpToolDelegate,
+} from "./local-mcp-server.js";
 import { BrainMigrationController } from "./brain-migration-controller.js";
 import { DeviceSwitchController } from "./device-switch-controller.js";
 import { SignOutLifecycleController } from "./sign-out-lifecycle.js";
@@ -196,6 +210,9 @@ export interface DesktopHostServiceOptions {
   fetchImpl?: typeof fetch;
   cloudAuthResolver?: () => Promise<{ authBaseUrl: string; accessToken: string } | null>;
   aiPermissionsStore?: AiPermissionsStore;
+  localMcpDelegate?: LocalMcpToolDelegate;
+  localMcpPort?: number | null;
+  onLocalAppGrantsChanged?: (grants: readonly AppGrantRecord[]) => Promise<void> | void;
   now?: () => number;
 }
 
@@ -266,9 +283,11 @@ export interface DesktopHostServiceHandle {
     getState(): Promise<AiPermissionsActionResult>;
     grantLocalApp(input: AiPermissionsGrantLocalInput): Promise<AiPermissionsActionResult>;
     toggleLocalCapability(input: AiPermissionsToggleLocalInput): Promise<AiPermissionsActionResult>;
+    rotateLocalAppToken(clientId: string): Promise<AiPermissionsActionResult>;
     revokeLocalApp(clientId: string): Promise<AiPermissionsActionResult>;
     revokeCloudApp(clientId: string): Promise<AiPermissionsActionResult>;
   };
+  getLocalMcpEndpoint(): LocalMcpEndpointUiInfo;
   brainMigration: {
     getState(): Promise<BrainMigrationActionResult>;
     startMigration(input?: { resumeIfPaused?: boolean }): Promise<BrainMigrationActionResult>;
@@ -1163,6 +1182,14 @@ export async function startDesktopHostService(
           errorMessage: "Messaging Connector instance lock not acquired.",
         }),
       },
+      getLocalMcpEndpoint: () => ({
+        running: false,
+        host: DEFAULT_LOCAL_MCP_HOST,
+        port: null,
+        mcpUrl: null,
+        stdioScriptPath: "",
+        nodeCommand: process.execPath,
+      }),
       aiPermissions: {
         getState: async () => ({
           ok: false,
@@ -1189,6 +1216,18 @@ export async function startDesktopHostService(
           errorMessage: "Messaging Connector instance lock not acquired.",
         }),
         toggleLocalCapability: async () => ({
+          ok: false,
+          data: {
+            localApps: [],
+            cloudApps: [],
+            cloudOffline: true,
+            signedIn: false,
+            cloudUpdatedAtIso: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+        rotateLocalAppToken: async () => ({
           ok: false,
           data: {
             localApps: [],
@@ -2045,6 +2084,50 @@ export async function startDesktopHostService(
       now: nowFn,
     });
 
+  let localMcpServer: DesktopLocalMcpServerHandle | null = null;
+  const resolveStdioScriptPath = (): string => {
+    const candidates = [
+      fileURLToPath(new URL("./local-mcp-stdio.js", import.meta.url)),
+      fileURLToPath(new URL("../../dist/runtime/local-mcp-stdio.js", import.meta.url)),
+    ];
+    return candidates.find((p) => fs.existsSync(p)) ?? candidates[0]!;
+  };
+
+  if (options.localMcpDelegate && options.localMcpPort !== null) {
+    const requestedPort = options.localMcpPort ?? DEFAULT_LOCAL_MCP_PORT;
+    try {
+      localMcpServer = await startDesktopLocalMcpServer({
+        aiPermissionsStore,
+        delegate: options.localMcpDelegate,
+        port: requestedPort,
+        serverInfo: { name: appName, version: appVersion },
+      });
+    } catch (err) {
+      // If the default port is busy in interactive mode, fall back to an ephemeral loopback port.
+      const isAddrInUse =
+        err && typeof err === "object" && "code" in err && (err as { code?: unknown }).code === "EADDRINUSE";
+      if (isAddrInUse && options.localMcpPort === undefined) {
+        localMcpServer = await startDesktopLocalMcpServer({
+          aiPermissionsStore,
+          delegate: options.localMcpDelegate,
+          port: 0,
+          serverInfo: { name: appName, version: appVersion },
+        });
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const getLocalMcpEndpoint = (): LocalMcpEndpointUiInfo => ({
+    running: Boolean(localMcpServer),
+    host: localMcpServer?.host ?? DEFAULT_LOCAL_MCP_HOST,
+    port: localMcpServer?.port ?? null,
+    mcpUrl: localMcpServer?.mcpUrl ?? null,
+    stdioScriptPath: resolveStdioScriptPath(),
+    nodeCommand: process.execPath,
+  });
+
   const resolveCloudAuth = async (): Promise<{
     authBaseUrl: string;
     accessToken: string;
@@ -2282,16 +2365,23 @@ export async function startDesktopHostService(
   };
 
   const mapLocalGrants = (
-    grants: readonly import("@mnevie/brain-context").AppGrantRecord[],
+    grants: readonly AppGrantRecord[],
+    tokenMetaByClient: Record<string, LocalAppTokenMetadata>,
   ): LocalAiAppGrantView[] =>
-    grants.map((g) => ({
-      clientId: g.clientId,
-      appName: g.appName,
-      capabilities: [...g.capabilities] as DesktopAppCapability[],
-      revokedAt: g.revokedAt,
-      createdAt: g.createdAt,
-      updatedAt: g.updatedAt,
-    }));
+    grants.map((g) => {
+      const meta = tokenMetaByClient[g.clientId];
+      return {
+        clientId: g.clientId,
+        appName: g.appName,
+        capabilities: [...g.capabilities] as DesktopAppCapability[],
+        revokedAt: g.revokedAt,
+        createdAt: g.createdAt,
+        updatedAt: g.updatedAt,
+        tokenPrefix: meta?.tokenPrefix ?? null,
+        tokenRotatedAt: meta?.rotatedAt ?? null,
+        tokenRevokedAt: meta?.revokedAt ?? null,
+      };
+    });
 
   let lastCloudOffline = false;
   let lastCloudError: string | null = null;
@@ -2299,7 +2389,12 @@ export async function startDesktopHostService(
   const buildAiPermissionsState = async (opts?: {
     skipCloudFetch?: boolean;
   }): Promise<AiPermissionsUiState> => {
-    const localApps = mapLocalGrants(await aiPermissionsStore.listLocalApps());
+    const [rawGrants, tokenMeta] = await Promise.all([
+      aiPermissionsStore.listLocalApps(),
+      aiPermissionsStore.listLocalTokenMetadata(),
+    ]);
+    const localApps = mapLocalGrants(rawGrants, tokenMeta);
+    const localMcp = getLocalMcpEndpoint();
     const cached = await aiPermissionsStore.getCachedCloudApps();
     const auth = opts?.skipCloudFetch ? null : await resolveCloudAuth();
 
@@ -2313,6 +2408,7 @@ export async function startDesktopHostService(
         signedIn: hasAuth,
         cloudUpdatedAtIso: cached.updatedAtIso,
         cloudError: cloudOffline ? lastCloudError : null,
+        localMcp,
       };
     }
 
@@ -2326,6 +2422,7 @@ export async function startDesktopHostService(
         signedIn: false,
         cloudUpdatedAtIso: cached.updatedAtIso,
         cloudError: null,
+        localMcp,
       };
     }
 
@@ -2348,6 +2445,7 @@ export async function startDesktopHostService(
           signedIn: true,
           cloudUpdatedAtIso: cached.updatedAtIso,
           cloudError: errMsg,
+          localMcp,
         };
       }
       const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
@@ -2381,6 +2479,7 @@ export async function startDesktopHostService(
         signedIn: true,
         cloudUpdatedAtIso: updatedAtIso,
         cloudError: null,
+        localMcp,
       };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : "Offline";
@@ -2393,6 +2492,7 @@ export async function startDesktopHostService(
         signedIn: true,
         cloudUpdatedAtIso: cached.updatedAtIso,
         cloudError: errMsg,
+        localMcp,
       };
     }
   };
@@ -2991,6 +3091,7 @@ export async function startDesktopHostService(
           }),
         }),
     },
+    getLocalMcpEndpoint,
     aiPermissions: {
       getState: async () => ({
         ok: true,
@@ -3002,9 +3103,22 @@ export async function startDesktopHostService(
           appName: input.appName,
           capabilities: input.capabilities,
         });
+        const existingMeta = await aiPermissionsStore.getLocalTokenMetadata(input.clientId);
+        let issuedToken: IssuedLocalAppTokenView | null = null;
+        if (!existingMeta || existingMeta.revokedAt !== null) {
+          const issued = await aiPermissionsStore.issueLocalAppToken(input.clientId);
+          issuedToken = {
+            clientId: input.clientId,
+            token: issued.token,
+            tokenPrefix: issued.metadata.tokenPrefix,
+            rotatedAt: issued.metadata.rotatedAt,
+          };
+        }
+        await options.onLocalAppGrantsChanged?.(await aiPermissionsStore.listLocalApps());
         return {
           ok: true,
           data: await buildAiPermissionsState({ skipCloudFetch: true }),
+          issuedToken,
         };
       },
       toggleLocalCapability: async (input) => {
@@ -3014,13 +3128,28 @@ export async function startDesktopHostService(
           capability: input.capability,
           enabled: input.enabled,
         });
+        await options.onLocalAppGrantsChanged?.(await aiPermissionsStore.listLocalApps());
         return {
           ok: true,
           data: await buildAiPermissionsState({ skipCloudFetch: true }),
         };
       },
+      rotateLocalAppToken: async (clientId) => {
+        const issued = await aiPermissionsStore.issueLocalAppToken(clientId);
+        return {
+          ok: true,
+          data: await buildAiPermissionsState({ skipCloudFetch: true }),
+          issuedToken: {
+            clientId,
+            token: issued.token,
+            tokenPrefix: issued.metadata.tokenPrefix,
+            rotatedAt: issued.metadata.rotatedAt,
+          },
+        };
+      },
       revokeLocalApp: async (clientId) => {
         await aiPermissionsStore.revokeLocalApp(clientId);
+        await options.onLocalAppGrantsChanged?.(await aiPermissionsStore.listLocalApps());
         return {
           ok: true,
           data: await buildAiPermissionsState({ skipCloudFetch: true }),
@@ -3148,6 +3277,12 @@ export async function startDesktopHostService(
       }
 
       // Shutdown order (SPEC.md Gap 4):
+      // 0. Stop Local MCP loopback server
+      if (localMcpServer) {
+        await localMcpServer.close().catch(() => {});
+        localMcpServer = null;
+      }
+
       // 1. Stop incoming plugins (bounded timeout, synchronous throw isolated)
       await Promise.allSettled(
         Array.from(incomingInstances.entries(), ([id, instance]) =>
