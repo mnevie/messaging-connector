@@ -23,7 +23,6 @@ import {
 } from "@mnevie/incoming-google-messages";
 import { createContentFreeCrashReporter } from "@mnevie/connector-kit/diagnostics";
 import {
-  ElectronSafeStorageSecretStore,
   SecretStoreUnavailableError,
   createDirectoryAppPaths,
   createElectronAppPaths,
@@ -31,6 +30,7 @@ import {
   ensureAppDirectories,
   getPlatformKind,
 } from "@mnevie/connector-kit/platform";
+import { createPlatformSecretStore } from "./runtime/windows-dpapi-store.js";
 import { EncryptedConnectorStore } from "@mnevie/connector-kit/storage";
 import {
   createElectronMessageChannelPair,
@@ -105,7 +105,7 @@ async function runDesktopElectronSmoke(
   const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-desktop-smoke-"));
   try {
     const paths = createDirectoryAppPaths(tempDir);
-    const osSecretStore = new ElectronSafeStorageSecretStore({
+    const osSecretStore = createPlatformSecretStore({
       secretsDir: paths.secretsDir,
     });
 
@@ -181,7 +181,7 @@ async function runDesktopElectronSmoke(
     const gmsgPaths = createDirectoryAppPaths(path.join(tempDir, "gmessages-smoke"));
     fs.mkdirSync(path.dirname(gmsgPaths.dbPath), { recursive: true, mode: 0o700 });
     const gmsgSecretStore = safeStorageAvailable
-      ? new ElectronSafeStorageSecretStore({ secretsDir: gmsgPaths.secretsDir })
+      ? createPlatformSecretStore({ secretsDir: gmsgPaths.secretsDir })
       : createInMemorySecretStore();
     const gmsgStore = await EncryptedConnectorStore.open({
       dbPath: gmsgPaths.dbPath,
@@ -539,7 +539,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
   const skipKeychain = process.env.MNEVIE_ELECTRON_SMOKE_SKIP_KEYCHAIN === "1";
   const vaultSecretStore = skipKeychain
     ? createInMemorySecretStore()
-    : new ElectronSafeStorageSecretStore({ secretsDir: path.join(vaultDir, "secrets") });
+    : createPlatformSecretStore({ secretsDir: path.join(vaultDir, "secrets") });
 
   brainHost = new BrainWorkerHost({
     transport: createElectronBrainWorkerTransport(),

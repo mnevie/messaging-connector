@@ -128,6 +128,7 @@ import {
   type ContactsSyncNativeAdapter,
 } from "./contacts-sync-manager.js";
 import { OrganizerProfileSyncManager } from "./organizer-profile-sync.js";
+import { WindowsOcrAdapter } from "./windows-ocr-adapter.js";
 
 const VAULT_DEK_SECRET_KEY = "vault_dek_v1";
 const VAULT_INBOX_KEYS_SECRET_KEY = "vault_inbox_keys_v1";
@@ -398,7 +399,11 @@ export function createBrainWorkerController(
   const defaultBrainVersion = deps.brainVersion ?? "0.1.1";
   const ocrPort: OcrPort =
     deps.ocrPort ??
-    (getPlatformKind() === "macos" ? new AppleVisionOcrAdapter() : new StubOcrPort());
+    (getPlatformKind() === "macos"
+      ? new AppleVisionOcrAdapter()
+      : getPlatformKind() === "windows"
+        ? new WindowsOcrAdapter()
+        : new StubOcrPort());
   const minOcrConfidence =
     typeof deps.minOcrConfidence === "number" && Number.isFinite(deps.minOcrConfidence)
       ? Math.max(0, Math.min(1, deps.minOcrConfidence))

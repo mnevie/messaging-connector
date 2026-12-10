@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3-multiple-ciphers";
 import * as sqliteVec from "sqlite-vec";
+import { getPlatformKind } from "@mnevie/connector-kit/platform";
 import {
   createWasmSimdVectorIndex,
   normalizeFloat32,
@@ -88,33 +89,45 @@ export function runEncryptedSqliteVectorFts5Probe(dbPath: string): SqliteVectorP
     assert.equal(ftsHits[0]?.memory_id, 1);
 
     // 2. Verify sqlite-vec extension load + vec0 KNN query inside encrypted DB
-    const extensionPath = resolveSqliteVecLoadablePath();
-    db.loadExtension(extensionPath);
-    const vecVersionRow = db
-      .prepare<[], { v: string }>("SELECT vec_version() AS v")
-      .get();
-    const sqliteVecVersion = vecVersionRow?.v ?? null;
-    assert.ok(sqliteVecVersion && sqliteVecVersion.length > 0, "Expected non-empty vec_version()");
-
+    // Required on macOS; optional on Windows/Linux (ADR 006 §3.6 uses Wasm SIMD128 + BLOB scan).
     const dim = 8;
     const v1 = normalizeFloat32(new Float32Array([0.9, 0.2, 0.1, 0, 0, 0, 0, 0]));
     const v2 = normalizeFloat32(new Float32Array([0, 0, 0, 0.1, 0.9, 0.2, 0, 0]));
     const q = normalizeFloat32(new Float32Array([0.95, 0.15, 0.05, 0, 0, 0, 0, 0]));
 
-    db.exec(`CREATE VIRTUAL TABLE vec_probe USING vec0(embedding float[${dim}] distance_metric=cosine);`);
-    const insertVec0 = db.prepare<[bigint, Float32Array]>(
-      "INSERT INTO vec_probe(rowid, embedding) VALUES (?, ?)",
-    );
-    insertVec0.run(1n, v1);
-    insertVec0.run(2n, v2);
+    let sqliteVecOk = false;
+    let sqliteVecVersion: string | null = null;
+    try {
+      const extensionPath = resolveSqliteVecLoadablePath();
+      db.loadExtension(extensionPath);
+      const vecVersionRow = db
+        .prepare<[], { v: string }>("SELECT vec_version() AS v")
+        .get();
+      sqliteVecVersion = vecVersionRow?.v ?? null;
+      assert.ok(sqliteVecVersion && sqliteVecVersion.length > 0, "Expected non-empty vec_version()");
 
-    const vec0Hits = db
-      .prepare<[Float32Array], { rowid: number; distance: number }>(
-        "SELECT rowid, distance FROM vec_probe WHERE embedding MATCH ? AND k = 2",
-      )
-      .all(q);
-    assert.equal(vec0Hits.length, 2);
-    assert.equal(vec0Hits[0]?.rowid, 1);
+      db.exec(`CREATE VIRTUAL TABLE vec_probe USING vec0(embedding float[${dim}] distance_metric=cosine);`);
+      const insertVec0 = db.prepare<[bigint, Float32Array]>(
+        "INSERT INTO vec_probe(rowid, embedding) VALUES (?, ?)",
+      );
+      insertVec0.run(1n, v1);
+      insertVec0.run(2n, v2);
+
+      const vec0Hits = db
+        .prepare<[Float32Array], { rowid: number; distance: number }>(
+          "SELECT rowid, distance FROM vec_probe WHERE embedding MATCH ? AND k = 2",
+        )
+        .all(q);
+      assert.equal(vec0Hits.length, 2);
+      assert.equal(vec0Hits[0]?.rowid, 1);
+      sqliteVecOk = true;
+    } catch (err) {
+      if (getPlatformKind() === "macos") {
+        throw err;
+      }
+      sqliteVecOk = false;
+      sqliteVecVersion = null;
+    }
 
     // 3. Verify encrypted Float32 & Int8 BLOB persistence + in-process cosine scan
     const q1 = quantizeFloat32ToInt8Symmetric(v1);
@@ -209,7 +222,7 @@ export function runEncryptedSqliteVectorFts5Probe(dbPath: string): SqliteVectorP
       sqliteEncryptionOk: true,
       fts5Ok: true,
       vectorBackendOk: true,
-      sqliteVecOk: true,
+      sqliteVecOk,
       blobScanOk: true,
       wasmSimdOk: true,
       sqliteVecVersion,

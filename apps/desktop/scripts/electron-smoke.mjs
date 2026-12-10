@@ -61,13 +61,18 @@ function assertSmokePayload(stdout, label, expectedArch) {
   assert.equal(payload.dualDestinationOk, true);
   assert.equal(payload.messageChannelOk, true);
   assert.equal(payload.vaultDekIsolatedOk, true);
+  assert.equal(typeof payload.safeStorageAvailable, "boolean");
   assert.equal(payload.sqliteEncryptionOk, true);
   assert.equal(payload.fts5Ok, true);
   assert.equal(payload.vectorBackendOk, true);
-  assert.equal(payload.sqliteVecOk, true);
   assert.equal(payload.blobScanOk, true);
   assert.equal(payload.wasmSimdOk, true);
-  assert.ok(typeof payload.sqliteVecVersion === "string" && payload.sqliteVecVersion.length > 0);
+  if (payload.platform === "macos") {
+    assert.equal(payload.sqliteVecOk, true);
+    assert.ok(typeof payload.sqliteVecVersion === "string" && payload.sqliteVecVersion.length > 0);
+  } else {
+    assert.equal(typeof payload.sqliteVecOk, "boolean");
+  }
   if (expectedArch) {
     assert.equal(payload.arch, expectedArch);
   }

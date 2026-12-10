@@ -72,10 +72,16 @@ jobs:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: |
-          if [ -z "$CSC_LINK" ]; then
+          if [ -z "$CSC_LINK" ] || [ -z "$CSC_KEY_PASSWORD" ]; then
             unset CSC_LINK CSC_KEY_PASSWORD
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+            echo "::warning::WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD secrets are not provisioned; building unsigned Windows release bundle and skipping Authenticode signature enforcement."
+            pnpm run package:win
+            node apps/desktop/scripts/verify-win-release.mjs
+          else
+            pnpm run package:win
+            node apps/desktop/scripts/verify-win-release.mjs --require-signature
           fi
-          pnpm run package:win
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ runner.os }}

@@ -33,7 +33,7 @@ jobs:
       - run: pnpm run smoke:electron
 
   windows-pure-ts:
-    name: Pure-TS Unit Verification (windows-latest)
+    name: Windows Pure-TS, Installer & Electron Smoke (windows-latest)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -49,3 +49,12 @@ jobs:
       - run: pnpm run build
       - run: pnpm run typecheck
       - run: pnpm run test:pure
+      - run: pnpm run package:smoke
+      - run: pnpm run smoke:electron
+      - name: Build unsigned Windows NSIS installer & verify release smoke
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          pnpm run package:win
+          node apps/desktop/scripts/verify-win-release.mjs
