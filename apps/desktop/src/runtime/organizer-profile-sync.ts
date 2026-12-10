@@ -18,6 +18,7 @@ import {
   FORBIDDEN_ORGANIZER_PROFILE_FIELDS,
   MemoryCorrectionInboxPayloadSchema,
   OrganizerProfileStateSchema,
+  PendingInboxAttachmentDescriptorSchema,
   PendingInboxBatchSchema,
   ProfileCorrectionPayloadSchema,
   ResearchLinkInboxPayloadSchema,
@@ -30,6 +31,7 @@ import {
   type MemoryCorrectionInboxPayloadOutput,
   type OrganizerPort,
   type OrganizerProfileStateOutput,
+  type PendingInboxAttachmentDescriptor,
   type PendingInboxItemOutput,
   type ProfileCorrectionPayloadOutput,
   type ResearchLinkInboxPayloadOutput,
@@ -87,6 +89,7 @@ type CloudPendingInboxReplayItem = z.infer<typeof CloudPendingInboxReplayItemSch
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HKDF_INFO_PAYLOAD = Buffer.from("mnevie:pending-inbox:payload:v1", "utf8");
+const HKDF_INFO_ATTACHMENT = Buffer.from("mnevie:pending-inbox:attachment:v1", "utf8");
 const LEGACY_HKDF_INFO_PAYLOAD = Buffer.from("mnevie-pending-inbox-payload-v1", "utf8");
 const GCM_TAG_BYTES = 16;
 const DEK_BYTES = 32;
@@ -127,6 +130,9 @@ export interface OrganizerProfileSyncDeps {
     payload: ResearchLinkInboxPayloadOutput,
     itemMeta: { itemId: string; occurredAt: string },
   ) => Promise<void> | void;
+  downloadPendingInboxAttachment?: (params: {
+    attachmentId: string;
+  }) => Promise<Buffer | Uint8Array | { ciphertextB64: string } | null>;
   fetchImpl?: typeof fetch;
   getAuthToken?: () => string | null | undefined;
   getWriterGeneration?: () => number | undefined;
@@ -342,6 +348,7 @@ function unwrapDekWithPrivateKey(params: {
   ephemeralPublicKey?: string | null;
   algorithm: string;
   recipientPrivateKey: KeyObject;
+  hkdfInfo?: Buffer;
 }): Buffer {
   if (
     params.algorithm.startsWith("rsa-oaep-256") ||
@@ -376,9 +383,10 @@ function unwrapDekWithPrivateKey(params: {
       publicKey: createPublicKey(ephPem),
     });
     const hkdfInfo =
-      params.algorithm === "ecdh-es+hkdf-sha256+aes-256-gcm"
+      params.hkdfInfo ??
+      (params.algorithm === "ecdh-es+hkdf-sha256+aes-256-gcm"
         ? LEGACY_HKDF_INFO_PAYLOAD
-        : HKDF_INFO_PAYLOAD;
+        : HKDF_INFO_PAYLOAD);
     const kek = Buffer.from(hkdfSync("sha256", shared, Buffer.alloc(0), hkdfInfo, DEK_BYTES));
     const wrapNonce = Buffer.from(parsed.iv, "base64");
     const ctWithTag = Buffer.from(parsed.ct, "base64");
@@ -390,6 +398,27 @@ function unwrapDekWithPrivateKey(params: {
   }
 
   throw new Error(`Unsupported pending inbox encryptionAlgorithm: ${params.algorithm}`);
+}
+
+export function unsealAttachmentWithPrivateKey(params: {
+  ciphertext: Buffer;
+  nonce: string;
+  wrappedObjectKey: string;
+  keyWrapAlgorithm: string;
+  recipientPrivateKeyPem: string;
+}): Buffer {
+  const privKey = createPrivateKey(params.recipientPrivateKeyPem);
+  const dek = unwrapDekWithPrivateKey({
+    wrappedDek: params.wrappedObjectKey,
+    algorithm: params.keyWrapAlgorithm,
+    recipientPrivateKey: privKey,
+    hkdfInfo: HKDF_INFO_ATTACHMENT,
+  });
+  const ct = params.ciphertext.subarray(0, params.ciphertext.length - GCM_TAG_BYTES);
+  const tag = params.ciphertext.subarray(params.ciphertext.length - GCM_TAG_BYTES);
+  const decipher = createDecipheriv("aes-256-gcm", dek, Buffer.from(params.nonce, "base64"));
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ct), decipher.final()]);
 }
 
 export function decryptSealedPendingInboxPayload(params: {
@@ -793,6 +822,161 @@ export class OrganizerProfileSyncManager {
     return this.drainingPromise;
   }
 
+  private async syncItemAttachments(params: {
+    rawItem: CloudPendingInboxReplayItem | PendingInboxItemOutput | Record<string, unknown>;
+    decryptedPayload?: Record<string, unknown>;
+    evidenceId?: string;
+    itemId: string;
+    occurredAt: string;
+    privPem?: string | null;
+  }): Promise<void> {
+    const rawList =
+      "attachments" in params.rawItem && Array.isArray(params.rawItem.attachments)
+        ? params.rawItem.attachments
+        : [];
+    if (rawList.length === 0) return;
+
+    const descriptors: PendingInboxAttachmentDescriptor[] = [];
+    for (const entry of rawList) {
+      const parsedDesc = PendingInboxAttachmentDescriptorSchema.safeParse(entry);
+      if (parsedDesc.success) {
+        descriptors.push(parsedDesc.data);
+      }
+    }
+    if (descriptors.length === 0) return;
+
+    if (!params.privPem) {
+      throw new Error(
+        "Cannot unseal pending inbox attachment without inboxPrivateKeyPem",
+      );
+    }
+
+    // Ensure a parent evidence row exists in SQLite before inserting evidence_attachments (FK)
+    let resolvedEvidenceId = params.evidenceId;
+    if (resolvedEvidenceId && !(await this.deps.storage.getEvidence(resolvedEvidenceId))) {
+      resolvedEvidenceId = undefined;
+    }
+    if (!resolvedEvidenceId) {
+      const batch = await this.deps.storage.commitVaultCaptureBatch({
+        connectorId: "pending_inbox",
+        sourceAccountId: "pending_inbox",
+        channelId: "pending_inbox",
+        cursorCheckpoint: `pending_inbox:${params.itemId}`,
+        events: [
+          {
+            sourceEventId: `pending_inbox_att_${params.itemId}`,
+            kind: "message.created",
+            occurredAt: params.occurredAt,
+            mode: "live",
+            conversation: {
+              externalId: `pending_inbox:${params.itemId}`,
+              type: "direct",
+            },
+            direction: "inbound",
+            sender: {
+              externalId: "mobile_capture",
+              displayName: "Me",
+              isAutomated: false,
+              identifiers: [{ type: "provider_user_id", value: "pending_inbox:mobile_capture" }],
+            },
+            message: {
+              transport: "imessage",
+              contentType: "text",
+              text: "Captured attachment",
+            },
+            revision: 1,
+          },
+        ],
+      });
+      resolvedEvidenceId = batch.committedEvidenceIds[0]!;
+    }
+
+    const metaList = Array.isArray(params.decryptedPayload?.attachmentMetadata)
+      ? (params.decryptedPayload.attachmentMetadata as Array<Record<string, unknown>>)
+      : [];
+    const fileNameByAttachmentId = new Map<string, string>();
+    for (const meta of metaList) {
+      if (typeof meta.attachmentId === "string" && typeof meta.fileName === "string") {
+        fileNameByAttachmentId.set(meta.attachmentId, meta.fileName);
+      }
+    }
+
+    const token = this.resolveAuthToken();
+    for (const attDesc of descriptors) {
+      const existing = await this.deps.storage.getEvidenceAttachment(attDesc.attachmentId);
+      if (existing) {
+        continue;
+      }
+
+      let ciphertextBuf: Buffer | null = null;
+      if (this.deps.downloadPendingInboxAttachment) {
+        const downloaded = await this.deps.downloadPendingInboxAttachment({
+          attachmentId: attDesc.attachmentId,
+        });
+        if (downloaded instanceof Uint8Array) {
+          ciphertextBuf = Buffer.from(downloaded);
+        } else if (downloaded && typeof downloaded.ciphertextB64 === "string") {
+          ciphertextBuf = Buffer.from(downloaded.ciphertextB64, "base64");
+        }
+      } else if (this.config.apiBaseUrl) {
+        const headers: Record<string, string> = {};
+        if (token) {
+          headers.authorization = `Bearer ${token}`;
+        }
+        const attRes = await this.fetchFn(
+          `${this.config.apiBaseUrl}/api/mobile/brain/inbox/attachments/${encodeURIComponent(attDesc.attachmentId)}`,
+          { method: "GET", headers },
+        );
+        if (!attRes.ok) {
+          throw new Error(
+            `GET /api/mobile/brain/inbox/attachments/${attDesc.attachmentId} failed (${attRes.status})`,
+          );
+        }
+        const contentType = attRes.headers.get("content-type") ?? "";
+        if (contentType.includes("application/json")) {
+          const jsonBody = (await attRes.json()) as { ciphertextB64?: string };
+          if (typeof jsonBody.ciphertextB64 === "string") {
+            ciphertextBuf = Buffer.from(jsonBody.ciphertextB64, "base64");
+          }
+        } else {
+          ciphertextBuf = Buffer.from(await attRes.arrayBuffer());
+        }
+      } else {
+        throw new Error(
+          `Cannot download pending inbox attachment ${attDesc.attachmentId} without apiBaseUrl or downloadPendingInboxAttachment`,
+        );
+      }
+
+      if (!ciphertextBuf || ciphertextBuf.byteLength === 0) {
+        throw new Error(`Pending inbox attachment ${attDesc.attachmentId} returned empty ciphertext`);
+      }
+
+      if (/^[a-f0-9]{64}$/i.test(attDesc.ciphertextSha256)) {
+        const actualSha = createHash("sha256").update(ciphertextBuf).digest("hex").toLowerCase();
+        if (actualSha !== attDesc.ciphertextSha256.toLowerCase()) {
+          throw new Error(`Pending inbox attachment ${attDesc.attachmentId} SHA-256 mismatch`);
+        }
+      }
+
+      const plaintextBuf = unsealAttachmentWithPrivateKey({
+        ciphertext: ciphertextBuf,
+        nonce: attDesc.nonce,
+        wrappedObjectKey: attDesc.wrappedObjectKey,
+        keyWrapAlgorithm: attDesc.keyWrapAlgorithm,
+        recipientPrivateKeyPem: params.privPem,
+      });
+
+      await this.deps.storage.saveEvidenceAttachment({
+        attachmentId: attDesc.attachmentId,
+        evidenceId: resolvedEvidenceId,
+        fileName: fileNameByAttachmentId.get(attDesc.attachmentId) ?? null,
+        mimeType: attDesc.mimeType,
+        data: plaintextBuf,
+        createdAt: params.occurredAt,
+      });
+    }
+  }
+
   async consumePendingInboxItems(
     items: ReadonlyArray<CloudPendingInboxReplayItem | PendingInboxItemOutput | Record<string, unknown>>,
   ): Promise<{ consumedCount: number }> {
@@ -800,6 +984,11 @@ export class OrganizerProfileSyncManager {
     const privPem = this.deps.getInboxPrivateKeyPem?.();
 
     for (const raw of items) {
+      const outerItemId = "itemId" in raw && typeof raw.itemId === "string" ? raw.itemId : undefined;
+      const outerOccurredAt =
+        "occurredAt" in raw && typeof raw.occurredAt === "string"
+          ? raw.occurredAt
+          : new Date(this.nowFn()).toISOString();
       const hasSealedCiphertext =
         ("ciphertextB64" in raw && typeof raw.ciphertextB64 === "string") ||
         ("encryptedPayload" in raw && typeof raw.encryptedPayload === "string");
@@ -834,8 +1023,23 @@ export class OrganizerProfileSyncManager {
           raw.kind === "calendar_change" ||
           raw.kind === "contacts_change")
       ) {
+        const itemKind: "ai_capture" | "organizer_activity" | "calendar_change" | "contacts_change" =
+          raw.kind;
+        const replayContext = {
+          ...(outerItemId ? { itemId: outerItemId } : {}),
+          occurredAt: outerOccurredAt,
+          kind: itemKind,
+        };
         if (!hasSealedCiphertext) {
-          await this.learner.ingestMemoryOnlyInboxItem(raw);
+          const ingestRes = await this.learner.ingestMemoryOnlyInboxItem(raw, replayContext);
+          await this.syncItemAttachments({
+            rawItem: raw,
+            decryptedPayload: raw as Record<string, unknown>,
+            evidenceId: ingestRes.episodes[0]?.evidenceIds[0],
+            itemId: ingestRes.itemId,
+            occurredAt: outerOccurredAt,
+            privPem,
+          });
           consumedCount += 1;
           continue;
         }
@@ -848,7 +1052,15 @@ export class OrganizerProfileSyncManager {
           item: raw as CloudPendingInboxReplayItem,
           recipientPrivateKeyPem: privPem,
         });
-        await this.learner.ingestMemoryOnlyInboxItem(decrypted);
+        const ingestRes = await this.learner.ingestMemoryOnlyInboxItem(decrypted, replayContext);
+        await this.syncItemAttachments({
+          rawItem: raw,
+          decryptedPayload: decrypted,
+          evidenceId: ingestRes.episodes[0]?.evidenceIds[0],
+          itemId: ingestRes.itemId,
+          occurredAt: outerOccurredAt,
+          privPem,
+        });
         consumedCount += 1;
         continue;
       }
