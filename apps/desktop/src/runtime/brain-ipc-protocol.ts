@@ -535,6 +535,8 @@ export type MainToBrainMessage =
   | { type: "memory_explorer_search"; requestId: string; input: MemoryExplorerSearchInput }
   | { type: "memory_explorer_get_provenance"; requestId: string; input: MemoryExplorerProvenanceInput }
   | { type: "memory_explorer_mutate"; requestId: string; input: MemoryExplorerMutateInput }
+  | { type: "eval_participation_get_state"; requestId: string; syncFromCloud?: boolean }
+  | { type: "eval_participation_set_enabled"; requestId: string; enabled: boolean }
   | { type: "stop"; requestId: string };
 
 export type BrainToMainMessage =

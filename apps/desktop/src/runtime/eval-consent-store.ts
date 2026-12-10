@@ -2,11 +2,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  DEFAULT_EVAL_UPLOAD_POLICY,
+  EvalUploadController,
   RedactedEvalUploadGate,
+  resolveEvalConsentState,
   type EvalAccountMode,
+  type EvalConsentState,
+  type EvalUploadHandler,
   type EvalUploadPolicy,
   type EvalUploadResult,
-  type RedactedEvalUploadPayload,
 } from "@mnevie/brain-actions";
 import type { ReplayArtifact } from "@mnevie/brain-agent-core";
 
@@ -59,21 +63,9 @@ interface ConsentStorePlainPayload {
   records: Record<string, EvalConsentChoiceRecord>;
 }
 
-type ForwardCompatibleEvalUploadHandler = (
-  payload: RedactedEvalUploadPayload,
-  options?: { signal?: AbortSignal },
-) => Promise<void> | void;
-
-type ForwardCompatibleUploadIfConsentedParams = Parameters<
-  RedactedEvalUploadGate["uploadIfConsented"]
->[0] & {
-  policyResolver?: () => EvalUploadPolicy;
-  signal?: AbortSignal;
-};
-
 interface QueuedEvalUploadItem {
   artifact: ReplayArtifact;
-  uploader: ForwardCompatibleEvalUploadHandler;
+  uploader: EvalUploadHandler;
   epoch: number;
   throwOnBlocked?: boolean;
   resolve: (result: EvalUploadResult) => void;
@@ -133,6 +125,7 @@ export class EvalConsentStore {
 
   private readonly records = new Map<string, EvalConsentChoiceRecord>();
   private readonly uploadQueue: QueuedEvalUploadItem[] = [];
+  private shadowUploadController: EvalUploadController | null = null;
   private activeAbortController: AbortController | null = null;
   private epoch = 0;
   private draining = false;
@@ -304,24 +297,30 @@ export class EvalConsentStore {
     return existing ? { ...existing } : null;
   }
 
+  resolveConsentState(scopeOverride?: {
+    vaultId?: string;
+    userId?: string | null;
+  }): { state: EvalConsentState; policy: EvalUploadPolicy } {
+    this.ensureLoaded();
+    const { vaultId, userId } = this.resolveScope(scopeOverride);
+    if (!userId) {
+      return resolveEvalConsentState({
+        accountMode: DEFAULT_EVAL_UPLOAD_POLICY.accountMode,
+        explicitUserChoice: null,
+      });
+    }
+    const rec = this.records.get(makeScopedKey(vaultId, userId));
+    return resolveEvalConsentState({
+      accountMode: "signed_in",
+      explicitUserChoice: rec?.explicitUserChoice ?? null,
+    });
+  }
+
   resolveUploadPolicy(scopeOverride?: {
     vaultId?: string;
     userId?: string | null;
   }): EvalUploadPolicy {
-    this.ensureLoaded();
-    const { vaultId, userId } = this.resolveScope(scopeOverride);
-    if (!userId) {
-      return {
-        accountMode: "accountless",
-        evalOptInConsent: false,
-      };
-    }
-    const rec = this.records.get(makeScopedKey(vaultId, userId));
-    const effectiveOptIn = rec?.explicitUserChoice === true;
-    return {
-      accountMode: "signed_in",
-      evalOptInConsent: effectiveOptIn,
-    };
+    return this.resolveConsentState(scopeOverride).policy;
   }
 
   getUiSnapshot(scopeOverride?: {
@@ -331,23 +330,16 @@ export class EvalConsentStore {
     this.ensureLoaded();
     const { vaultId, userId } = this.resolveScope(scopeOverride);
     const rec = userId ? this.records.get(makeScopedKey(vaultId, userId)) : undefined;
-    const accountMode: EvalAccountMode = userId ? "signed_in" : "accountless";
-    const explicitUserChoice = userId ? (rec?.explicitUserChoice ?? null) : null;
-    const effectiveOptIn = accountMode === "signed_in" && explicitUserChoice === true;
+    const { state } = this.resolveConsentState({ vaultId, userId });
 
     return {
       vaultId,
       userId,
-      accountMode,
-      explicitUserChoice,
-      inheritedDefault: false,
-      effectiveOptIn,
-      blockedReason:
-        accountMode === "accountless"
-          ? "accountless_mode_forbidden"
-          : effectiveOptIn
-            ? null
-            : "eval_consent_not_granted",
+      accountMode: state.accountMode,
+      explicitUserChoice: state.explicitUserChoice,
+      inheritedDefault: state.inheritedDefault,
+      effectiveOptIn: state.effectiveOptIn,
+      blockedReason: state.blockedReason ?? null,
       policyVersion: rec?.policyVersion ?? EVAL_CONSENT_POLICY_VERSION,
       cohortAllowed: rec?.cohortAllowed ?? true,
       retentionDays: DEFAULT_EVAL_RETENTION_DAYS,
@@ -359,8 +351,28 @@ export class EvalConsentStore {
         "Toggle off here or in Web Settings -> Help improve Mnevie at any time to immediately halt queued uploads and purge derived evaluation bundles, or email privacy@mnevie.com.",
       lastSyncedAtIso: rec?.lastSyncedAtIso ?? null,
       lastSyncError: rec?.lastSyncError ?? null,
-      pendingUploadCount: this.uploadQueue.length,
+      pendingUploadCount:
+        this.uploadQueue.length + (this.shadowUploadController?.getPendingCount() ?? 0),
     };
+  }
+
+  /**
+   * Creates (and binds as the active shadow pipeline controller) an `@mnevie/brain-actions`
+   * `EvalUploadController` backed by `this.resolveUploadPolicy()`. Calling `abortQueuedUploads()`
+   * aborts any queued/in-flight uploads on both this store and the active `EvalUploadController`.
+   */
+  bindUploadController(
+    uploader: EvalUploadHandler,
+    options?: { policyResolver?: () => EvalUploadPolicy },
+  ): EvalUploadController {
+    this.shadowUploadController?.abortQueuedUploads();
+    const controller = new EvalUploadController({
+      gate: this.gate,
+      policyResolver: options?.policyResolver ?? (() => this.resolveUploadPolicy()),
+      uploader,
+    });
+    this.shadowUploadController = controller;
+    return controller;
   }
 
   /**
@@ -372,6 +384,7 @@ export class EvalConsentStore {
       this.activeAbortController.abort();
       this.activeAbortController = null;
     }
+    const controllerDropped = this.shadowUploadController?.abortQueuedUploads() ?? 0;
 
     const policy = this.resolveUploadPolicy();
     const reason: "accountless_mode_forbidden" | "eval_consent_not_granted" =
@@ -390,7 +403,7 @@ export class EvalConsentStore {
         });
       }
     }
-    return dropped.length;
+    return dropped.length + controllerDropped;
   }
 
   /**
@@ -630,7 +643,7 @@ export class EvalConsentStore {
    */
   enqueueUpload(
     artifact: ReplayArtifact,
-    uploader: ForwardCompatibleEvalUploadHandler,
+    uploader: EvalUploadHandler,
     options?: { throwOnBlocked?: boolean },
   ): Promise<EvalUploadResult> {
     const decision = this.gate.evaluatePolicy(this.resolveUploadPolicy());
@@ -698,43 +711,26 @@ export class EvalConsentStore {
             continue;
           }
 
-          let abortedBeforeSendReason:
-            | "accountless_mode_forbidden"
-            | "eval_consent_not_granted"
-            | null = null;
-          const uploadParams: ForwardCompatibleUploadIfConsentedParams = {
+          const res = await this.gate.uploadIfConsented({
             policy: policyAtDispatch,
-            policyResolver: () => this.resolveUploadPolicy(),
+            policyResolver: () => {
+              const livePolicy = this.resolveUploadPolicy();
+              if (next.epoch !== this.epoch || controller.signal.aborted) {
+                return {
+                  accountMode: livePolicy.accountMode,
+                  evalOptInConsent: false,
+                };
+              }
+              return livePolicy;
+            },
             signal: controller.signal,
             artifact: next.artifact,
-            uploader: async (payload: RedactedEvalUploadPayload) => {
-              const livePolicy = this.resolveUploadPolicy();
-              if (
-                next.epoch !== this.epoch ||
-                controller.signal.aborted ||
-                livePolicy.accountMode !== "signed_in" ||
-                livePolicy.evalOptInConsent !== true
-              ) {
-                abortedBeforeSendReason =
-                  livePolicy.accountMode === "accountless"
-                    ? "accountless_mode_forbidden"
-                    : "eval_consent_not_granted";
-                return;
-              }
-              await next.uploader(payload, { signal: controller.signal });
+            uploader: async (payload, ctx) => {
+              await next.uploader(payload, ctx ?? { signal: controller.signal });
             },
             throwOnBlocked: next.throwOnBlocked,
-          };
-          const res = await this.gate.uploadIfConsented(uploadParams);
-          if (abortedBeforeSendReason) {
-            if (next.throwOnBlocked) {
-              next.reject(new Error(`Evaluation upload blocked: ${abortedBeforeSendReason}`));
-            } else {
-              next.resolve({ uploaded: false, reason: abortedBeforeSendReason });
-            }
-          } else {
-            next.resolve(res);
-          }
+          });
+          next.resolve(res);
         } catch (err) {
           if (controller.signal.aborted && !next.throwOnBlocked) {
             const livePolicy = this.resolveUploadPolicy();

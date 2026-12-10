@@ -17,6 +17,7 @@ import {
   type BrainRuntimeUiStatus,
   type ConnectorSlotState,
   type DesktopAppCapability,
+  type DesktopEvalParticipationUiState,
   type DesktopNavView,
   type DestinationCatalogItem,
   type EmailForwardingUiState,
@@ -37,35 +38,7 @@ declare global {
 const SAFE_QR_DATA_URL_REGEX =
   /^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/i;
 
-interface DesktopEvalParticipationUiState {
-  accountMode: "accountless" | "signed_in";
-  explicitUserChoice: boolean | null;
-  inheritedDefault: false;
-  effectiveOptIn: boolean;
-  retentionDays: number;
-  retentionExplanation: string;
-  redactionExplanation: string;
-  deletionProcedure: string;
-  lastSyncedAtIso?: string | null;
-  lastSyncError?: string | null;
-}
-
-interface BridgeWithEvalParticipation extends MessagingConnectorBridge {
-  evalParticipation?: {
-    getState(): Promise<{
-      ok: boolean;
-      data?: DesktopEvalParticipationUiState;
-      errorMessage?: string;
-    }>;
-    setEnabled(enabled: boolean): Promise<{
-      ok: boolean;
-      data?: DesktopEvalParticipationUiState;
-      errorMessage?: string;
-    }>;
-  };
-}
-
-const bridge = window.messagingConnector as BridgeWithEvalParticipation;
+const bridge = window.messagingConnector;
 
 let currentState: AppUiState | null = null;
 let activeView: DesktopNavView = { kind: "overview" };
@@ -2504,10 +2477,15 @@ function renderEvalParticipationPrivacyCard(
 
   const isSignedIn = Boolean(state.vaultLifecycle?.boundUserId) && !state.vaultLifecycle?.signedOutLocked;
   const effectiveState: DesktopEvalParticipationUiState = evalParticipationState ?? {
+    vaultId: state.vaultLifecycle?.vaultId ?? "default-vault",
+    userId: isSignedIn ? (state.vaultLifecycle?.boundUserId ?? null) : null,
     accountMode: isSignedIn ? "signed_in" : "accountless",
     explicitUserChoice: null,
     inheritedDefault: false,
     effectiveOptIn: false,
+    blockedReason: isSignedIn ? "eval_consent_not_granted" : "accountless_mode_forbidden",
+    policyVersion: "2026-12-10.v1",
+    cohortAllowed: true,
     retentionDays: 30,
     retentionExplanation:
       "Off by default. Only when explicitly enabled on a signed-in account, redacted evaluation bundles may be retained for up to 30 days before automatic expiry.",
@@ -2515,6 +2493,9 @@ function renderEvalParticipationPrivacyCard(
       "Telemetry sent to Dash0 is strictly content-free (zero prompts, messages, attachments, or tool payloads). Evaluation uploads scrub tokens, emails, phones, and gold answers before leaving your device.",
     deletionProcedure:
       "Toggle off here or in Web Settings -> Help improve Mnevie at any time to stop queued & future uploads immediately and purge derived evaluation bundles, or email privacy@mnevie.com.",
+    lastSyncedAtIso: null,
+    lastSyncError: null,
+    pendingUploadCount: 0,
   };
   const isAccountless = !isSignedIn || effectiveState.accountMode === "accountless";
   const effectiveOptIn = !isAccountless && effectiveState.effectiveOptIn;
