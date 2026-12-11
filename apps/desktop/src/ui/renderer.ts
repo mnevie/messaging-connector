@@ -4919,8 +4919,7 @@ function render(state: AppUiState): void {
       globalErr.style.alignItems = "center";
       globalErr.style.justifyContent = "space-between";
       globalErr.style.gap = "12px";
-      const msgSpan = document.createElement("span");
-      msgSpan.textContent = bannerMessage;
+      globalErr.textContent = bannerMessage;
       const dismissBtn = document.createElement("button");
       dismissBtn.type = "button";
       dismissBtn.className = "btn";
@@ -4931,10 +4930,10 @@ function render(state: AppUiState): void {
         globalErr.classList.add("hidden");
         void bridge.dismissLastError?.().then(handleBridgeStateUpdate).catch(() => {});
       });
-      globalErr.replaceChildren(msgSpan, dismissBtn);
+      globalErr.append(dismissBtn);
       globalErr.classList.remove("hidden");
     } else {
-      globalErr.replaceChildren();
+      globalErr.textContent = "";
       globalErr.classList.add("hidden");
     }
   }
