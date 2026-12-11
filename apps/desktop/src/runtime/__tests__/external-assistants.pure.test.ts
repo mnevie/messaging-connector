@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantDiscoveryService } from "../external-assistant-discovery.js";
@@ -13,7 +14,7 @@ import { ExternalAssistantManager } from "../external-assistant-manager.js";
 const tmpDirs: string[] = [];
 
 function makeTmpDir(): string {
-  const dir = fs.mkdtempSync(path.join("/tmp", "mnevie-asst-test-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mnevie-asst-test-"));
   tmpDirs.push(dir);
   return dir;
 }
