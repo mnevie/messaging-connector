@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.mnevie.messaging-connector.contacts-helper</string>
+    <key>CFBundleName</key>
+    <string>mnevie-contacts-helper</string>
+    <key>CFBundleDisplayName</key>
+    <string>Mnevie Contacts Helper</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>NSContactsUsageDescription</key>
+    <string>Mnevie Brain uses Apple Contacts (read-only) to match phone numbers and email addresses in Apple Messages to contact display names.</string>
+  </dict>
+</plist>

@@ -197,6 +197,7 @@ describe("MacOsContactsAdapter & handle-only fallback", () => {
       runHelper: vi.fn(),
     });
     expect(await nonMac.getAuthorizationStatus()).toBe("unavailable");
+    expect(nonMac.getLastErrorDetail()).toBe("platform_unsupported");
     expect(await nonMac.loadContacts()).toEqual({ status: "unavailable", contacts: [] });
 
     const missingBin = new MacOsContactsAdapter({
@@ -204,6 +205,7 @@ describe("MacOsContactsAdapter & handle-only fallback", () => {
       platformKind: "macos",
     });
     expect(await missingBin.getAuthorizationStatus()).toBe("unavailable");
+    expect(missingBin.getLastErrorDetail()).toBe("helper_missing");
     expect(await missingBin.loadContacts()).toEqual({ status: "unavailable", contacts: [] });
 
     const timedOut = new MacOsContactsAdapter({
@@ -214,7 +216,28 @@ describe("MacOsContactsAdapter & handle-only fallback", () => {
       },
     });
     expect(await timedOut.requestAccess()).toBe("unavailable");
+    expect(timedOut.getLastErrorDetail()).toBe("helper_timeout");
     expect(await timedOut.loadContacts()).toEqual({ status: "unavailable", contacts: [] });
+
+    let shouldCrash = true;
+    const crashedThenRecovered = new MacOsContactsAdapter({
+      helperPath: "mock://contacts-helper",
+      platformKind: "macos",
+      runHelper: async (_bin, args) => {
+        if (shouldCrash) {
+          throw Object.assign(new Error("Helper aborted"), { signal: "SIGABRT" });
+        }
+        if (args[0] === "--status") {
+          return { stdout: JSON.stringify({ status: "authorized" }), stderr: "" };
+        }
+        return { stdout: JSON.stringify({ status: "authorized", contacts: [] }), stderr: "" };
+      },
+    });
+    expect(await crashedThenRecovered.requestAccess()).toBe("unavailable");
+    expect(crashedThenRecovered.getLastErrorDetail()).toBe("helper_crashed");
+    shouldCrash = false;
+    expect(await crashedThenRecovered.getAuthorizationStatus()).toBe("authorized");
+    expect(crashedThenRecovered.getLastErrorDetail()).toBeNull();
 
     const malformedJson = new MacOsContactsAdapter({
       helperPath: "mock://contacts-helper",
@@ -222,6 +245,7 @@ describe("MacOsContactsAdapter & handle-only fallback", () => {
       runHelper: async () => ({ stdout: "{not-valid-json", stderr: "" }),
     });
     expect(await malformedJson.getAuthorizationStatus()).toBe("unavailable");
+    expect(malformedJson.getLastErrorDetail()).toBe("helper_invalid_json");
 
     const invalidSchema = new MacOsContactsAdapter({
       helperPath: "mock://contacts-helper",
@@ -232,6 +256,7 @@ describe("MacOsContactsAdapter & handle-only fallback", () => {
       }),
     });
     expect(await invalidSchema.loadContacts()).toEqual({ status: "unavailable", contacts: [] });
+    expect(invalidSchema.getLastErrorDetail()).toBe("helper_invalid_json");
   });
 
   it("loadFullContacts retains contacts without phones or emails and preserves birthday/org/addresses", async () => {

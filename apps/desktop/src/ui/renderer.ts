@@ -20,6 +20,7 @@ import {
   type DesktopEvalParticipationUiState,
   type DesktopNavView,
   type DestinationCatalogItem,
+  type EmailForwardingSummary,
   type EmailForwardingUiState,
   type ExternalAssistantsUiState,
   type IssuedLocalAppTokenView,
@@ -99,9 +100,13 @@ let legacyPurgePhraseDraft = "";
 let legacyPurgeConfirmChecked = false;
 let emailForwardingState: EmailForwardingUiState | null = null;
 let emailForwardingLoading = false;
+let emailForwardingHydrating = false;
+let lastEmailForwardingHydrateFailedAt = 0;
+let lastSeenEmailForwardingSummary: EmailForwardingSummary | null | undefined = undefined;
 let emailForwardingFeedback: { tone: "ok" | "error"; message: string } | null = null;
 let emailResendAcceptedDraft = false;
 let emailExcludedSendersDraft = "";
+let updaterActionInFlight = false;
 let aiPermissionsState: AiPermissionsUiState | null = null;
 let aiPermissionsLoading = false;
 let aiPermissionsFeedback: { tone: "ok" | "error"; message: string } | null = null;
@@ -605,6 +610,112 @@ function renderInlineConfirmationBanner(confirm: PendingConfirmation): HTMLEleme
   return banner;
 }
 
+function syncEmailForwardingSummary(state: AppUiState): void {
+  if (state.emailForwardingSummary === undefined) {
+    return;
+  }
+  const nextSummary = state.emailForwardingSummary;
+  if (nextSummary === null) {
+    if (lastSeenEmailForwardingSummary) {
+      emailForwardingState = null;
+      lastEmailForwardingHydrateFailedAt = 0;
+    }
+    lastSeenEmailForwardingSummary = null;
+    return;
+  }
+  const summaryChanged =
+    !lastSeenEmailForwardingSummary ||
+    lastSeenEmailForwardingSummary.signedIn !== nextSummary.signedIn ||
+    lastSeenEmailForwardingSummary.enabled !== nextSummary.enabled ||
+    lastSeenEmailForwardingSummary.paused !== nextSummary.paused ||
+    lastSeenEmailForwardingSummary.status !== nextSummary.status ||
+    lastSeenEmailForwardingSummary.forwardingAddress !== nextSummary.forwardingAddress ||
+    lastSeenEmailForwardingSummary.usedToday !== nextSummary.usedToday ||
+    lastSeenEmailForwardingSummary.dailyCap !== nextSummary.dailyCap ||
+    lastSeenEmailForwardingSummary.lastEmailReceivedAt !== nextSummary.lastEmailReceivedAt;
+  lastSeenEmailForwardingSummary = nextSummary;
+  if (summaryChanged && emailForwardingState) {
+    const prevAddr = emailForwardingState.forwardingAddress;
+    emailForwardingState = {
+      ...emailForwardingState,
+      signedIn: nextSummary.signedIn,
+      enabled: nextSummary.enabled,
+      paused: nextSummary.paused,
+      dailyCap: nextSummary.dailyCap,
+      quotaMeter: {
+        ...emailForwardingState.quotaMeter,
+        used: nextSummary.usedToday,
+        limit: nextSummary.dailyCap,
+        remaining: Math.max(0, nextSummary.dailyCap - nextSummary.usedToday),
+      },
+      forwardingAddress: nextSummary.forwardingAddress
+        ? {
+            id: prevAddr?.id ?? "summary",
+            forwardingAddress: nextSummary.forwardingAddress,
+            status:
+              nextSummary.status === "active"
+                ? "active"
+                : nextSummary.status === "paused"
+                  ? "paused"
+                  : "disabled",
+            excludedSenders: prevAddr?.excludedSenders ?? emailForwardingState.excludedSenders,
+            dailyCap: nextSummary.dailyCap,
+            processedCountToday: nextSummary.usedToday,
+            processedCountDate: prevAddr?.processedCountDate ?? null,
+            resendRetentionAcceptedAt:
+              prevAddr?.resendRetentionAcceptedAt ?? emailForwardingState.resendRetentionAcceptedAt,
+            lastEmailReceivedAt: nextSummary.lastEmailReceivedAt,
+            rotatedAt: prevAddr?.rotatedAt ?? null,
+          }
+        : null,
+    };
+  }
+}
+
+function maybeHydrateEmailForwarding(state: AppUiState): void {
+  if (emailForwardingState !== null || emailForwardingHydrating) {
+    return;
+  }
+  const api = bridge.emailForwarding;
+  if (!api || typeof api.getState !== "function") {
+    return;
+  }
+  const mnevieSlot = state.outgoing.find((s) => s.manifest.id === "mnevie");
+  const signedInLikely =
+    mnevieSlot?.snapshot?.status === "connected" ||
+    state.emailForwardingSummary?.signedIn === true;
+  if (!signedInLikely) {
+    return;
+  }
+  if (
+    lastEmailForwardingHydrateFailedAt > 0 &&
+    Date.now() - lastEmailForwardingHydrateFailedAt < 15_000
+  ) {
+    return;
+  }
+  emailForwardingHydrating = true;
+  void api
+    .getState()
+    .then((res) => {
+      if (res.data) {
+        emailForwardingState = res.data;
+        emailExcludedSendersDraft = res.data.excludedSenders.join(", ");
+        lastEmailForwardingHydrateFailedAt = 0;
+        if (currentState) {
+          render(currentState);
+        }
+      } else {
+        lastEmailForwardingHydrateFailedAt = Date.now();
+      }
+    })
+    .catch(() => {
+      lastEmailForwardingHydrateFailedAt = Date.now();
+    })
+    .finally(() => {
+      emailForwardingHydrating = false;
+    });
+}
+
 function renderSidebar(state: AppUiState): void {
   setTextById("brand-title", state.appName);
   setTextById("sidebar-meta", `v${state.appVersion} · ${state.platform}`);
@@ -684,29 +795,6 @@ function renderSidebar(state: AppUiState): void {
 
       btn.addEventListener("click", () => navigateTo(view));
       fragment.appendChild(btn);
-
-      if (
-        direction === "incoming" &&
-        slot.available &&
-        slot.manifest.capabilities.chatFilters === true
-      ) {
-        const filterView: DesktopNavView = { kind: "filters", id };
-        const filterBtn = document.createElement("button");
-        filterBtn.type = "button";
-        filterBtn.className = "nav-item nav-sub";
-        filterBtn.dataset["focusKey"] = `nav:filters:${id}`;
-        if (isSameNavView(activeView, filterView)) {
-          filterBtn.classList.add("active");
-        }
-        const fLabel = document.createElement("span");
-        fLabel.textContent = "Filters";
-        const pill = document.createElement("span");
-        pill.className = "count-pill";
-        pill.textContent = String(slot.filterState?.includedCount ?? 0);
-        filterBtn.append(fLabel, pill);
-        filterBtn.addEventListener("click", () => navigateTo(filterView));
-        fragment.appendChild(filterBtn);
-      }
     }
   };
 
@@ -723,8 +811,12 @@ function renderSidebar(state: AppUiState): void {
   emailLeft.className = "nav-dot-wrap";
   const emailDot = document.createElement("span");
   emailDot.className = "dot";
-  const emailDotStatus = emailForwardingState?.enabled
-    ? emailForwardingState.paused
+  const emailEnabled =
+    emailForwardingState?.enabled ?? state.emailForwardingSummary?.enabled ?? false;
+  const emailPaused =
+    emailForwardingState?.paused ?? state.emailForwardingSummary?.paused ?? false;
+  const emailDotStatus = emailEnabled
+    ? emailPaused
       ? "paused"
       : "connected"
     : "disconnected";
@@ -799,111 +891,6 @@ function renderSidebar(state: AppUiState): void {
   navList.replaceChildren(fragment);
 }
 
-function renderOverviewCard(
-  direction: ConnectorDirection,
-  slot: ConnectorSlotState,
-): HTMLElement {
-  const card = document.createElement("div");
-  card.className = "card";
-
-  const header = document.createElement("div");
-  header.className = "card-header";
-  const titleWrap = document.createElement("div");
-  const h2 = document.createElement("h2");
-  h2.textContent = slot.manifest.displayName;
-  const sub = document.createElement("div");
-  sub.className = "sub";
-  sub.textContent = slot.manifest.subtitle;
-  titleWrap.append(h2, sub);
-
-  const st = slotStatusText(slot);
-  header.append(titleWrap, createBadge(st.status, st.label));
-  card.appendChild(header);
-
-  if (!slot.available || !slot.snapshot) {
-    const unavail = document.createElement("div");
-    unavail.className = "sub";
-    unavail.style.margin = "10px 0";
-    unavail.textContent =
-      slot.unavailableReason ?? "This connector is unavailable on this platform.";
-    card.appendChild(unavail);
-  } else {
-    const ov = slot.snapshot.uiView.overviewCard;
-    if (ov.metrics.length > 0) {
-      const grid = document.createElement("div");
-      grid.className = "grid";
-      for (const item of ov.metrics) {
-        const metric = document.createElement("div");
-        metric.className = "metric";
-        const lbl = document.createElement("div");
-        lbl.className = "label";
-        lbl.textContent = item.label;
-        const val = document.createElement("div");
-        val.className = "val";
-        val.textContent = item.value;
-        metric.append(lbl, val);
-        grid.appendChild(metric);
-      }
-      card.appendChild(grid);
-    }
-
-    if (
-      pendingConfirm &&
-      pendingConfirm.direction === direction &&
-      pendingConfirm.connectorId === slot.manifest.id &&
-      pendingConfirm.key.startsWith(`${direction}:${slot.manifest.id}:overview:`)
-    ) {
-      card.appendChild(renderInlineConfirmationBanner(pendingConfirm));
-    }
-
-    const footerRow = document.createElement("div");
-    footerRow.className = "row";
-    footerRow.style.justifyContent = "space-between";
-
-    const leftActions = document.createElement("div");
-    leftActions.className = "row";
-    if (ov.primaryAction) {
-      leftActions.appendChild(
-        createActionButton(direction, slot.manifest.id, ov.primaryAction, "overview"),
-      );
-    }
-    if (ov.secondaryAction) {
-      leftActions.appendChild(
-        createActionButton(direction, slot.manifest.id, ov.secondaryAction, "overview"),
-      );
-    }
-
-    const rightNav = document.createElement("div");
-    rightNav.className = "row";
-    if (direction === "incoming" && slot.manifest.capabilities.chatFilters === true) {
-      const filtersBtn = document.createElement("button");
-      filtersBtn.type = "button";
-      filtersBtn.className = "btn";
-      filtersBtn.textContent = "Filters";
-      filtersBtn.dataset["focusKey"] = `ov-filters:${slot.manifest.id}`;
-      filtersBtn.addEventListener("click", () =>
-        navigateTo({ kind: "filters", id: slot.manifest.id }),
-      );
-      rightNav.appendChild(filtersBtn);
-    }
-
-    const configBtn = document.createElement("button");
-    configBtn.type = "button";
-    configBtn.className = "btn primary";
-    configBtn.textContent = "Configure →";
-    configBtn.dataset["focusKey"] = `ov-config:${direction}:${slot.manifest.id}`;
-    configBtn.addEventListener("click", () =>
-      navigateTo({ kind: "connector", direction, id: slot.manifest.id }),
-    );
-    rightNav.appendChild(configBtn);
-
-    footerRow.append(leftActions, rightNav);
-    card.appendChild(footerRow);
-  }
-
-  return card;
-}
-
 function getRouteStatusBadge(route: RouteStatusView): { status: string; label: string } {
   if (!route.enabled) {
     return { status: "paused", label: "Paused" };
@@ -926,16 +913,202 @@ function truncateRouteError(err: string, maxLen = 48): string {
   return err.length <= maxLen ? err : `${err.slice(0, maxLen)}...`;
 }
 
+function resolveEmailForwardingRouteModel(state: AppUiState): {
+  outgoingLabel: string;
+  badgeStatus: string;
+  badgeLabel: string;
+  checked: boolean;
+  provisioned: boolean;
+  usedToday: number;
+  dailyCap: number;
+  lastEmailReceivedAt: string | null;
+} {
+  const ef = emailForwardingState;
+  const summary = state.emailForwardingSummary;
+  const outgoingLabel =
+    state.brainStatus?.authorityMode === "desktop_primary"
+      ? "Local Brain Vault"
+      : "Mnevie Cloud";
+  const forwardingAddress =
+    ef?.forwardingAddress?.forwardingAddress ?? summary?.forwardingAddress ?? null;
+  const provisioned = Boolean(forwardingAddress);
+
+  let badgeStatus = "disconnected";
+  let badgeLabel = "Not Configured";
+  let checked = false;
+
+  if (ef) {
+    if (ef.enabled && !ef.paused) {
+      badgeStatus = "ok";
+      badgeLabel = "Active";
+      checked = true;
+    } else if (ef.enabled && ef.paused) {
+      badgeStatus = "paused";
+      badgeLabel = "Paused";
+    } else if (provisioned) {
+      badgeStatus = "disconnected";
+      badgeLabel = "Disabled";
+    }
+  } else if (summary) {
+    if (summary.status === "active" || (summary.enabled && !summary.paused)) {
+      badgeStatus = "ok";
+      badgeLabel = "Active";
+      checked = true;
+    } else if (summary.status === "paused" || (summary.enabled && summary.paused)) {
+      badgeStatus = "paused";
+      badgeLabel = "Paused";
+    } else if (summary.status === "disabled" || provisioned) {
+      badgeStatus = "disconnected";
+      badgeLabel = "Disabled";
+    }
+  }
+
+  const usedToday =
+    ef?.quotaMeter.used ?? summary?.usedToday ?? state.brainStatus?.emailQuota?.used ?? 0;
+  const dailyCap =
+    ef?.quotaMeter.limit ??
+    ef?.dailyCap ??
+    summary?.dailyCap ??
+    state.brainStatus?.emailQuota?.limit ??
+    150;
+  const lastEmailReceivedAt =
+    ef?.forwardingAddress?.lastEmailReceivedAt ?? summary?.lastEmailReceivedAt ?? null;
+
+  return {
+    outgoingLabel,
+    badgeStatus,
+    badgeLabel,
+    checked,
+    provisioned,
+    usedToday,
+    dailyCap,
+    lastEmailReceivedAt,
+  };
+}
+
+function renderEmailForwardingRouteRow(
+  state: AppUiState,
+  includeOutgoingColumn: boolean,
+  includeConfigureColumn: boolean,
+): HTMLElement {
+  const model = resolveEmailForwardingRouteModel(state);
+  const tr = document.createElement("tr");
+
+  const tdIn = document.createElement("td");
+  tdIn.textContent = "Email Forwarding";
+  tr.appendChild(tdIn);
+
+  if (includeOutgoingColumn) {
+    const tdOut = document.createElement("td");
+    tdOut.textContent = model.outgoingLabel;
+    tr.appendChild(tdOut);
+  }
+
+  const tdStatus = document.createElement("td");
+  tdStatus.appendChild(createBadge(model.badgeStatus, model.badgeLabel));
+  tr.appendChild(tdStatus);
+
+  const tdQ = document.createElement("td");
+  tdQ.textContent = "—";
+  tr.appendChild(tdQ);
+
+  const tdDel = document.createElement("td");
+  const delMain = document.createElement("div");
+  delMain.textContent = `${model.usedToday} / ${model.dailyCap} today`;
+  tdDel.appendChild(delMain);
+  if (model.lastEmailReceivedAt) {
+    const timeMeta = document.createElement("div");
+    timeMeta.className = "route-sub";
+    timeMeta.textContent = `Last: ${formatShortRouteTimestamp(model.lastEmailReceivedAt)}`;
+    tdDel.appendChild(timeMeta);
+  }
+  tr.appendChild(tdDel);
+
+  const tdToggle = document.createElement("td");
+  const label = document.createElement("label");
+  label.className = "route-switch";
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.setAttribute("role", "switch");
+  checkbox.setAttribute("aria-label", "Enable Email Forwarding");
+  checkbox.checked = model.checked;
+  checkbox.dataset["focusKey"] = "route:email-forwarding:toggle";
+  checkbox.addEventListener("change", () => {
+    if (!model.provisioned) {
+      checkbox.checked = false;
+      navigateTo({ kind: "email-forwarding" });
+      return;
+    }
+    const api = bridge.emailForwarding;
+    if (!api) {
+      if (currentState) {
+        render(currentState);
+      }
+      reportAsyncUiError(new Error("Email forwarding bridge is unavailable."));
+      return;
+    }
+    const nextStatus = checkbox.checked ? "active" : "paused";
+    void api
+      .update({ status: nextStatus })
+      .then((res) => {
+        if (res.ok && res.data) {
+          emailForwardingState = res.data;
+          emailExcludedSendersDraft = res.data.excludedSenders.join(", ");
+          if (currentState) {
+            render(currentState);
+          }
+          return;
+        }
+        if (currentState) {
+          render(currentState);
+        }
+        reportAsyncUiError(
+          new Error(
+            res.errorMessage ?? res.errorCode ?? "Failed to update Email Forwarding status.",
+          ),
+        );
+      })
+      .catch((err) => {
+        reportAsyncUiError(err);
+      });
+  });
+  const stateText = document.createElement("span");
+  stateText.className = "sub";
+  stateText.textContent = model.checked ? "On" : "Off";
+  label.append(checkbox, stateText);
+  tdToggle.appendChild(label);
+  tr.appendChild(tdToggle);
+
+  if (includeConfigureColumn) {
+    const tdConfig = document.createElement("td");
+    const configBtn = document.createElement("button");
+    configBtn.type = "button";
+    configBtn.className = "btn";
+    configBtn.textContent = "Configure";
+    configBtn.dataset["focusKey"] = "route-configure:email-forwarding";
+    configBtn.setAttribute("aria-label", "Configure Email Forwarding");
+    configBtn.addEventListener("click", () => {
+      navigateTo({ kind: "email-forwarding" });
+    });
+    tdConfig.appendChild(configBtn);
+    tr.appendChild(tdConfig);
+  }
+
+  return tr;
+}
+
 function renderRoutesTable(
   routes: readonly RouteStatusView[],
   state: AppUiState,
   options: {
     includeOutgoingColumn: boolean;
+    includeConfigureColumn?: boolean;
+    includeEmailForwardingRow?: boolean;
     focusKeyPrefix: string;
     emptyText?: string;
   },
 ): HTMLElement {
-  if (routes.length === 0) {
+  if (routes.length === 0 && !options.includeEmailForwardingRow) {
     const empty = document.createElement("div");
     empty.className = "sub";
     empty.style.marginTop = "8px";
@@ -947,13 +1120,18 @@ function renderRoutesTable(
   for (const s of state.incoming) nameMap.set(`incoming:${s.manifest.id}`, s.manifest.displayName);
   for (const s of state.outgoing) nameMap.set(`outgoing:${s.manifest.id}`, s.manifest.displayName);
 
+  const includeConfigureColumn = Boolean(options.includeConfigureColumn);
   const table = document.createElement("table");
   table.className = "ui-table";
   const thead = document.createElement("thead");
   const headRow = document.createElement("tr");
   const columns = options.includeOutgoingColumn
-    ? ["Incoming", "Outgoing", "Status", "Queue", "Delivered", "Enabled"]
-    : ["Incoming", "Status", "Queue", "Delivered", "Enabled"];
+    ? includeConfigureColumn
+      ? ["Incoming", "Outgoing", "Status", "Queue", "Delivered", "Enabled", "Configure"]
+      : ["Incoming", "Outgoing", "Status", "Queue", "Delivered", "Enabled"]
+    : includeConfigureColumn
+      ? ["Incoming", "Status", "Queue", "Delivered", "Enabled", "Configure"]
+      : ["Incoming", "Status", "Queue", "Delivered", "Enabled"];
   for (const col of columns) {
     const th = document.createElement("th");
     th.textContent = col;
@@ -1041,8 +1219,34 @@ function renderRoutesTable(
     tdToggle.appendChild(label);
     tr.appendChild(tdToggle);
 
+    if (includeConfigureColumn) {
+      const tdConfig = document.createElement("td");
+      const configBtn = document.createElement("button");
+      configBtn.type = "button";
+      configBtn.className = "btn";
+      configBtn.textContent = "Configure";
+      configBtn.dataset["focusKey"] = `route-configure:${route.incomingId}:${route.outgoingId}`;
+      configBtn.setAttribute("aria-label", `Configure ${inName}`);
+      configBtn.addEventListener("click", () => {
+        navigateTo({ kind: "connector", direction: "incoming", id: route.incomingId });
+      });
+      tdConfig.appendChild(configBtn);
+      tr.appendChild(tdConfig);
+    }
+
     tbody.appendChild(tr);
   }
+
+  if (options.includeEmailForwardingRow) {
+    tbody.appendChild(
+      renderEmailForwardingRouteRow(
+        state,
+        options.includeOutgoingColumn,
+        includeConfigureColumn,
+      ),
+    );
+  }
+
   table.appendChild(tbody);
   return table;
 }
@@ -1063,6 +1267,8 @@ function renderRoutesSection(
   card.appendChild(
     renderRoutesTable(routes, state, {
       includeOutgoingColumn: true,
+      includeConfigureColumn: true,
+      includeEmailForwardingRow: true,
       focusKeyPrefix: "route",
     }),
   );
@@ -1394,15 +1600,10 @@ function renderOverviewView(state: AppUiState): DocumentFragment {
   h1.textContent = "Overview";
   const sub = document.createElement("div");
   sub.className = "sub";
-  sub.textContent =
-    "Each connector runs with its own isolated storage, secrets, and worker lifecycle.";
+  sub.textContent = "Active message routes and Personal Brain runtime status.";
   titleWrap.append(h1, sub);
   header.appendChild(titleWrap);
   frag.appendChild(header);
-
-  if (state.brainStatus) {
-    frag.appendChild(renderBrainRuntimeCard(state.brainStatus));
-  }
 
   const vl = state.vaultLifecycle;
   if (vl?.pendingCollision) {
@@ -1450,47 +1651,14 @@ function renderOverviewView(state: AppUiState): DocumentFragment {
     frag.appendChild(swBanner);
   }
 
-  const inHeading = document.createElement("div");
-  inHeading.className = "section-heading";
-  inHeading.textContent = "Incoming";
-  frag.appendChild(inHeading);
+  const routesHeading = document.createElement("div");
+  routesHeading.className = "section-heading";
+  routesHeading.textContent = "Routing";
+  frag.appendChild(routesHeading);
+  frag.appendChild(renderRoutesSection(state.routes, state));
 
-  const inGrid = document.createElement("div");
-  inGrid.className = "cards-2col";
-  for (const slot of state.incoming) {
-    inGrid.appendChild(renderOverviewCard("incoming", slot));
-  }
-  frag.appendChild(inGrid);
-
-  const outHeaderRow = document.createElement("div");
-  outHeaderRow.className = "section-header-row";
-  const outHeading = document.createElement("div");
-  outHeading.className = "section-heading";
-  outHeading.textContent = "Outgoing";
-  const ovAddDestBtn = document.createElement("button");
-  ovAddDestBtn.type = "button";
-  ovAddDestBtn.className = "btn";
-  ovAddDestBtn.textContent = "+ Add destination";
-  ovAddDestBtn.dataset["focusKey"] = "ov:add-destination";
-  ovAddDestBtn.addEventListener("click", () => {
-    void openAddDestinationView();
-  });
-  outHeaderRow.append(outHeading, ovAddDestBtn);
-  frag.appendChild(outHeaderRow);
-
-  const outGrid = document.createElement("div");
-  outGrid.className = "cards-2col";
-  for (const slot of state.outgoing) {
-    outGrid.appendChild(renderOverviewCard("outgoing", slot));
-  }
-  frag.appendChild(outGrid);
-
-  if (state.routes.length > 0) {
-    const routesHeading = document.createElement("div");
-    routesHeading.className = "section-heading";
-    routesHeading.textContent = "Routing";
-    frag.appendChild(routesHeading);
-    frag.appendChild(renderRoutesSection(state.routes, state));
+  if (state.brainStatus) {
+    frag.appendChild(renderBrainRuntimeCard(state.brainStatus));
   }
 
   return frag;
@@ -1884,11 +2052,20 @@ function renderConnectorDetailView(
   if (direction === "incoming" && slot.available && slot.manifest.capabilities.chatFilters === true) {
     const headerActions = document.createElement("div");
     headerActions.className = "row";
+    const includedCount = slot.filterState?.includedCount ?? 0;
     const filtersBtn = document.createElement("button");
     filtersBtn.type = "button";
-    filtersBtn.className = "btn";
-    filtersBtn.textContent = "Filters →";
+    filtersBtn.className = "btn primary btn-filters-prominent";
     filtersBtn.dataset["focusKey"] = `detail-filters:${connectorId}`;
+    filtersBtn.setAttribute("aria-label", `Filters (${includedCount} included)`);
+    const labelSpan = document.createElement("span");
+    labelSpan.textContent = "Filters";
+    const countPill = document.createElement("span");
+    countPill.className = "count-pill";
+    countPill.textContent = `${includedCount} included`;
+    const arrowSpan = document.createElement("span");
+    arrowSpan.textContent = "→";
+    filtersBtn.append(labelSpan, countPill, arrowSpan);
     filtersBtn.addEventListener("click", () =>
       navigateTo({ kind: "filters", id: connectorId }),
     );
@@ -2325,9 +2502,15 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
   const uStatus = document.createElement("div");
   uStatus.className = "sub";
   uStatus.style.marginBottom = "10px";
-  uStatus.textContent = `Status: ${state.updaterStatus.state}${
-    state.updaterStatus.version ? ` (v${state.updaterStatus.version})` : ""
-  }${state.updaterStatus.message ? ` — ${state.updaterStatus.message}` : ""}`;
+  const verSuffix = state.updaterStatus.version ? ` (v${state.updaterStatus.version})` : "";
+  const msgSuffix = state.updaterStatus.message ? ` — ${state.updaterStatus.message}` : "";
+  if (state.updaterStatus.state === "downloading") {
+    uStatus.textContent = `Status: Downloading update…${verSuffix}${msgSuffix}`;
+  } else if (state.updaterStatus.state === "downloaded") {
+    uStatus.textContent = `Status: Installing update and restarting…${verSuffix}${msgSuffix}`;
+  } else {
+    uStatus.textContent = `Status: ${state.updaterStatus.state}${verSuffix}${msgSuffix}`;
+  }
   const uRow = document.createElement("div");
   uRow.className = "row";
 
@@ -2335,6 +2518,10 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
   checkBtn.type = "button";
   checkBtn.className = "btn";
   checkBtn.textContent = "Check for Updates";
+  checkBtn.disabled =
+    updaterActionInFlight ||
+    state.updaterStatus.state === "downloading" ||
+    state.updaterStatus.state === "downloaded";
   checkBtn.dataset["focusKey"] = "diag-check-updates";
   checkBtn.addEventListener("click", () => {
     void bridge.checkForUpdates().then(handleBridgeStateUpdate).catch(reportAsyncUiError);
@@ -2345,10 +2532,32 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
     const dlBtn = document.createElement("button");
     dlBtn.type = "button";
     dlBtn.className = "btn primary";
-    dlBtn.textContent = "Download & Install";
+    dlBtn.textContent = updaterActionInFlight ? "Downloading update…" : "Download & Install";
+    dlBtn.disabled = updaterActionInFlight;
     dlBtn.dataset["focusKey"] = "diag-download-update";
     dlBtn.addEventListener("click", () => {
-      void bridge.downloadAndInstallUpdate().then(handleBridgeStateUpdate).catch(reportAsyncUiError);
+      if (updaterActionInFlight) {
+        return;
+      }
+      updaterActionInFlight = true;
+      if (currentState) {
+        render(currentState);
+      }
+      void bridge
+        .downloadAndInstallUpdate()
+        .then((nextState) => {
+          if (
+            nextState.updaterStatus.state !== "downloading" &&
+            nextState.updaterStatus.state !== "downloaded"
+          ) {
+            updaterActionInFlight = false;
+          }
+          handleBridgeStateUpdate(nextState);
+        })
+        .catch((err) => {
+          updaterActionInFlight = false;
+          reportAsyncUiError(err);
+        });
     });
     uRow.appendChild(dlBtn);
   }
@@ -2356,10 +2565,23 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
     const quitBtn = document.createElement("button");
     quitBtn.type = "button";
     quitBtn.className = "btn primary";
-    quitBtn.textContent = "Quit & Restart to Install";
+    quitBtn.textContent = updaterActionInFlight
+      ? "Installing update and restarting…"
+      : "Quit & Restart to Install";
+    quitBtn.disabled = updaterActionInFlight;
     quitBtn.dataset["focusKey"] = "diag-quit-install";
     quitBtn.addEventListener("click", () => {
-      void bridge.quitAndInstallUpdate().catch(reportAsyncUiError);
+      if (updaterActionInFlight) {
+        return;
+      }
+      updaterActionInFlight = true;
+      if (currentState) {
+        render(currentState);
+      }
+      void bridge.quitAndInstallUpdate().catch((err) => {
+        updaterActionInFlight = false;
+        reportAsyncUiError(err);
+      });
     });
     uRow.appendChild(quitBtn);
   }
@@ -5091,6 +5313,15 @@ function formatGlobalBannerMessage(code: string): string {
 function render(state: AppUiState): void {
   const focusSnapshot = captureFocusSnapshot();
   currentState = state;
+  syncEmailForwardingSummary(state);
+  if (
+    state.updaterStatus.state !== "downloading" &&
+    state.updaterStatus.state !== "downloaded" &&
+    state.updaterStatus.state !== "available"
+  ) {
+    updaterActionInFlight = false;
+  }
+  maybeHydrateEmailForwarding(state);
 
   const globalErr = document.getElementById("global-error-banner");
   if (globalErr) {

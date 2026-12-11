@@ -1811,14 +1811,14 @@ describe("DesktopHostService", () => {
       await import(rendererModulePath);
       await new Promise((r) => setTimeout(r, 20));
 
-      // Sidebar renders Google Messages and its Filters sub-item automatically
+      // Sidebar renders Google Messages without nested Filters sub-items (R4)
       const navButtons = collectAll(navList);
       expect(
         navButtons.some((el) => el.dataset["focusKey"] === "nav:incoming:google-messages"),
       ).toBe(true);
       expect(
-        navButtons.some((el) => el.dataset["focusKey"] === "nav:filters:google-messages"),
-      ).toBe(true);
+        navButtons.some((el) => el.dataset["focusKey"]?.startsWith("nav:filters:")),
+      ).toBe(false);
 
       // Trigger QR pairing action and navigate to Google Messages detail view
       const pairRes = await host.invokeAction("incoming", "google-messages", "start_pairing");
@@ -1827,6 +1827,12 @@ describe("DesktopHostService", () => {
       await new Promise((r) => setTimeout(r, 20));
 
       const detailElements = collectAll(viewHost);
+      const detailFiltersBtn = detailElements.find(
+        (el) => el.dataset["focusKey"] === "detail-filters:google-messages",
+      );
+      expect(detailFiltersBtn).toBeDefined();
+      expect(detailFiltersBtn!.className).toContain("btn-filters-prominent");
+      expect(detailFiltersBtn!.className).toContain("primary");
       const qrImg = detailElements.find((el) => el.tagName === "img");
       expect(qrImg).toBeDefined();
       expect(qrImg!.src).toMatch(/^data:image\/png;base64,/);
@@ -3419,7 +3425,7 @@ describe("DesktopHostService", () => {
       await import(rendererModulePath);
       await new Promise((r) => setTimeout(r, 15));
 
-      // Verify "+ Add destination" buttons exist in both sidebar and overview
+      // Verify "+ Add destination" exists in sidebar and Overview Incoming/Outgoing cards are removed
       const navAddBtn = collectAll(navList).find(
         (el) => el.dataset["focusKey"] === "nav:add-destination",
       );
@@ -3427,7 +3433,7 @@ describe("DesktopHostService", () => {
       const ovAddBtn = collectAll(viewHost).find(
         (el) => el.dataset["focusKey"] === "ov:add-destination",
       );
-      expect(ovAddBtn).toBeDefined();
+      expect(ovAddBtn).toBeUndefined();
 
       // Open with empty catalog -> config-driven empty state
       navAddBtn!.dispatchEvent("click");

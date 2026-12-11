@@ -29,6 +29,8 @@ mac:
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.inherit.plist
+  extendInfo:
+    NSContactsUsageDescription: "Mnevie Brain uses Apple Contacts (read-only) to match phone numbers and email addresses in Apple Messages to contact display names."
   identity: null
 win:
   icon: build/icon.ico

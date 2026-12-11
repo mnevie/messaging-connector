@@ -89,7 +89,16 @@ export interface ContactsLookupPort {
   requestAccess(): Promise<ContactsPermissionStatus>;
   loadContacts(): Promise<ContactsLoadResult>;
   getSettingsUrl(): string | null;
+  getLastErrorDetail?(): string | null;
 }
+
+export type ContactsErrorDetail =
+  | "platform_unsupported"
+  | "helper_missing"
+  | "helper_timeout"
+  | "helper_crashed"
+  | "helper_invalid_json"
+  | "helper_exec_failed";
 
 export type ContactsHelperFlag =
   | "--status"
@@ -421,6 +430,32 @@ export interface MacOsContactsAdapterOptions {
   executionLedgerPath?: string;
 }
 
+function classifyHelperExecError(err: unknown): ContactsErrorDetail {
+  if (err && typeof err === "object") {
+    const rec = err as { killed?: unknown; signal?: unknown; code?: unknown; message?: unknown };
+    const code = typeof rec.code === "string" ? rec.code : "";
+    const signal = typeof rec.signal === "string" ? rec.signal : "";
+    const message = typeof rec.message === "string" ? rec.message : "";
+    if (rec.killed === true || code === "ETIMEDOUT" || /timed?\s*out/i.test(message)) {
+      return "helper_timeout";
+    }
+    if (signal.length > 0 || /SIGABRT|SIGSEGV|SIGKILL|abort|crash/i.test(message)) {
+      return "helper_crashed";
+    }
+    if (code === "ENOENT") {
+      return "helper_missing";
+    }
+  } else if (typeof err === "string") {
+    if (/timed?\s*out/i.test(err)) {
+      return "helper_timeout";
+    }
+    if (/SIGABRT|SIGSEGV|SIGKILL|abort|crash/i.test(err)) {
+      return "helper_crashed";
+    }
+  }
+  return "helper_exec_failed";
+}
+
 export class MacOsContactsAdapter implements ContactsLookupPort {
   private readonly explicitHelperPath?: string;
   private readonly resourcesPath?: string | null;
@@ -434,6 +469,7 @@ export class MacOsContactsAdapter implements ContactsLookupPort {
   private readonly patchTimeoutMs: number;
   private readonly executionLedgerPath?: string;
   private readonly executedKeys = new Map<string, { currentVersion: string | null }>();
+  private lastErrorDetail: ContactsErrorDetail | null = null;
 
   constructor(options: MacOsContactsAdapterOptions = {}) {
     this.explicitHelperPath = options.helperPath;
@@ -495,19 +531,32 @@ export class MacOsContactsAdapter implements ContactsLookupPort {
     return getPermissionSettingsUrl("contacts", "macos");
   }
 
+  getLastErrorDetail(): string | null {
+    return this.lastErrorDetail;
+  }
+
   private resolveBinary(): string | null {
     if (this.getEffectivePlatform() !== "macos") {
+      this.lastErrorDetail = "platform_unsupported";
       return null;
     }
     if (this.explicitHelperPath) {
       if (this.hasCustomRunner) {
         return this.explicitHelperPath;
       }
-      return fs.existsSync(this.explicitHelperPath) ? this.explicitHelperPath : null;
+      if (fs.existsSync(this.explicitHelperPath)) {
+        return this.explicitHelperPath;
+      }
+      this.lastErrorDetail = "helper_missing";
+      return null;
     }
-    return resolveContactsHelperPath({
+    const resolved = resolveContactsHelperPath({
       resourcesPath: this.resourcesPath,
     });
+    if (!resolved) {
+      this.lastErrorDetail = "helper_missing";
+    }
+    return resolved;
   }
 
   private async invokeHelper(
@@ -520,13 +569,22 @@ export class MacOsContactsAdapter implements ContactsLookupPort {
     }
     try {
       const { stdout } = await this.runHelper(binaryPath, [flag], timeoutMs);
-      const parsedJson = JSON.parse(stdout) as unknown;
-      const validated = HelperOutputSchema.safeParse(parsedJson);
-      if (!validated.success) {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(stdout);
+      } catch {
+        this.lastErrorDetail = "helper_invalid_json";
         return null;
       }
+      const validated = HelperOutputSchema.safeParse(parsedJson);
+      if (!validated.success) {
+        this.lastErrorDetail = "helper_invalid_json";
+        return null;
+      }
+      this.lastErrorDetail = null;
       return validated.data;
-    } catch {
+    } catch (err) {
+      this.lastErrorDetail = classifyHelperExecError(err);
       return null;
     }
   }

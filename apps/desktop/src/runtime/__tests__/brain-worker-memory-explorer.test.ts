@@ -216,7 +216,7 @@ describe("Memory Explorer UI Read-Only & Writable Controls (pure-TS)", () => {
     }));
 
     const baseState: AppUiState = {
-      appName: "Messaging Connector",
+      appName: "Mnevie Brain",
       appVersion: "0.1.1",
       platform: "macos",
       updaterStatus: { state: "idle" },
@@ -438,7 +438,7 @@ describe("Memory Explorer UI Read-Only & Writable Controls (pure-TS)", () => {
     const mutateCalls: Array<Record<string, unknown>> = [];
 
     const baseState: AppUiState = {
-      appName: "Messaging Connector",
+      appName: "Mnevie Brain",
       appVersion: "0.1.3",
       platform: "macos",
       updaterStatus: { state: "idle" },

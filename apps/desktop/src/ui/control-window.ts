@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { ConnectorDirection } from "@mnevie/connector-core/ui";
+import type { ConnectorDirection, ConnectorSnapshot } from "@mnevie/connector-core/ui";
 import { BrowserWindow, WebContentsView, ipcMain, shell } from "electron";
 import type { DesktopHostServiceHandle } from "../runtime/desktop-host-service.js";
 import {
@@ -130,6 +130,7 @@ export interface BrowserWindowLike {
   loadFile(filePath: string): Promise<void>;
   on(event: "close", listener: (event: { preventDefault(): void }) => void): void;
   on(event: "closed", listener: () => void): void;
+  on(event: "focus", listener: () => void): void;
   webContents: {
     setWindowOpenHandler(handler: () => { action: "deny" }): void;
     on(
@@ -143,12 +144,114 @@ export interface BrowserWindowLike {
 export interface IpcMainLike {
   handle(channel: string, listener: (event: unknown, ...args: unknown[]) => unknown): void;
   removeHandler(channel: string): void;
+  on?(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void;
+  removeListener?(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void;
 }
 
 export interface ControlWindowController {
   open(view?: DesktopNavView): Promise<void>;
+  prepareForQuit(): void;
   closeForQuit(): void;
   dispose(): void;
+}
+
+export const CONTACTS_FOCUS_PROBE_COOLDOWN_MS = 3_000;
+
+function extractContactsSectionLabel(snapshot: ConnectorSnapshot): string | null {
+  const sections = snapshot.uiView?.sections;
+  if (sections) {
+    const contactsSection = sections.find((s) => s.id === "contacts");
+    if (contactsSection) {
+      for (const block of contactsSection.blocks) {
+        if (block.type === "metrics") {
+          const item = block.items.find((m) => m.label === "Contacts Permission");
+          if (item && typeof item.value === "string") {
+            return item.value;
+          }
+        }
+      }
+    }
+  }
+  const overviewMetrics = snapshot.uiView?.overviewCard?.metrics;
+  if (overviewMetrics) {
+    const item = overviewMetrics.find((m) => m.label === "Contacts");
+    if (item && typeof item.value === "string") {
+      return item.value;
+    }
+  }
+  return null;
+}
+
+function slotSupportsRefreshContacts(snapshot: ConnectorSnapshot): boolean {
+  const sections = snapshot.uiView?.sections;
+  if (!sections) {
+    return false;
+  }
+  return sections.some(
+    (section) =>
+      section.id === "contacts" &&
+      section.blocks.some(
+        (block) =>
+          block.type === "actions" &&
+          block.items.some((action) => action.actionId === "refresh_contacts"),
+      ),
+  );
+}
+
+function isContactsProbeNeeded(snapshot: ConnectorSnapshot): boolean {
+  if (!slotSupportsRefreshContacts(snapshot)) {
+    return false;
+  }
+  const rawSnapshot = snapshot as unknown as Record<string, unknown>;
+  if (rawSnapshot["contactsSkipped"] === true || rawSnapshot["contactsStatus"] === "authorized") {
+    return false;
+  }
+  const contactsLabel = extractContactsSectionLabel(snapshot);
+  if (contactsLabel) {
+    if (/skipped/i.test(contactsLabel)) {
+      return false;
+    }
+    if (/authorized/i.test(contactsLabel) && !/not\s+authorized/i.test(contactsLabel)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function createWindowFocusContactsProbe(
+  service: Pick<DesktopHostServiceHandle, "getUiState" | "invokeAction">,
+  options?: { cooldownMs?: number; now?: () => number },
+): () => void {
+  const cooldownMs = options?.cooldownMs ?? CONTACTS_FOCUS_PROBE_COOLDOWN_MS;
+  const now = options?.now ?? (() => Date.now());
+  let lastProbeAtMs = Number.NEGATIVE_INFINITY;
+  let inFlight = false;
+
+  return () => {
+    const nowMs = now();
+    if (inFlight || nowMs - lastProbeAtMs < cooldownMs) {
+      return;
+    }
+    const state = service.getUiState();
+    const targetSlots = state.incoming.filter(
+      (slot) => slot.available && slot.snapshot !== null && isContactsProbeNeeded(slot.snapshot),
+    );
+    if (targetSlots.length === 0) {
+      return;
+    }
+    lastProbeAtMs = nowMs;
+    inFlight = true;
+    void Promise.allSettled(
+      targetSlots.map((slot) =>
+        service.invokeAction("incoming", slot.manifest.id, "refresh_contacts", {
+          forceEmit: false,
+          passive: true,
+        }),
+      ),
+    ).finally(() => {
+      inFlight = false;
+    });
+  };
 }
 
 function assertNonEmptyString(value: unknown, fieldName: string): string {
@@ -1214,10 +1317,18 @@ export function registerControlWindowIpcHandlers(
 
 export function createControlWindowController(
   service: DesktopHostServiceHandle,
-  options?: { organizerBaseUrl?: string | null },
+  options?: {
+    organizerBaseUrl?: string | null;
+    ipc?: IpcMainLike;
+    windowFactory?: (
+      webPreferences: Electron.BrowserWindowConstructorOptions["webPreferences"],
+    ) => BrowserWindowLike;
+    now?: () => number;
+  },
 ): ControlWindowController {
   const { appHtmlPath, preloadPath, organizerPreloadPath } = resolveControlWindowAssetPaths();
   const appFileUrl = pathToFileURL(path.resolve(appHtmlPath)).toString();
+  const ipc = options?.ipc ?? (ipcMain as unknown as IpcMainLike);
   const configuredOrganizerBase =
     options?.organizerBaseUrl ??
     process.env.MNEVIE_DASHBOARD_URL?.trim() ??
@@ -1228,6 +1339,7 @@ export function createControlWindowController(
   let win: BrowserWindowLike | null = null;
   let organizerView: WebContentsView | null = null;
   let quitting = false;
+  const onWindowFocus = createWindowFocusContactsProbe(service, { now: options?.now });
 
   const workspaceState: WorkspaceState = {
     activeTab: "organizer",
@@ -1317,31 +1429,32 @@ export function createControlWindowController(
     "mc:organizer-bridge:open-brain",
   ];
 
-  ipcMain.handle("mc:workspace:get-state", () => ({
+  ipc.handle("mc:workspace:get-state", () => ({
     ...workspaceState,
     organizer: { ...workspaceState.organizer },
   }));
 
-  ipcMain.handle("mc:workspace:set-active-tab", (_event, rawTab: unknown) => {
+  ipc.handle("mc:workspace:set-active-tab", (_event, rawTab: unknown) => {
     if (rawTab !== "organizer" && rawTab !== "brain") {
       throw new TypeError(`Invalid workspace tab "${String(rawTab)}".`);
     }
     return setActiveTab(rawTab);
   });
 
-  ipcMain.handle("mc:workspace:reload-organizer", () => {
+  ipc.handle("mc:workspace:reload-organizer", () => {
     ensureOrganizerLoaded(true);
   });
 
-  ipcMain.handle("mc:workspace:open-organizer-external", async () => {
+  ipc.handle("mc:workspace:open-organizer-external", async () => {
     const externalUrl = organizerUrl.replace(/([?&])embedded=desktop(&|$)/, (_m, sep, end) =>
       end === "&" ? sep : "",
     );
     await shell.openExternal(externalUrl);
   });
 
-  ipcMain.handle("mc:organizer-bridge:open-brain", (event, rawOptions: unknown) => {
-    if (organizerView && event.sender !== organizerView.webContents) {
+  ipc.handle("mc:organizer-bridge:open-brain", (event, rawOptions: unknown) => {
+    const ev = event as { sender?: unknown } | undefined;
+    if (organizerView && ev?.sender !== organizerView.webContents) {
       throw new Error("Unauthorized organizer bridge sender.");
     }
     const opts =
@@ -1368,8 +1481,9 @@ export function createControlWindowController(
     }
   });
 
-  const onUnreadCount = (event: Electron.IpcMainEvent, rawCount: unknown): void => {
-    if (organizerView && event.sender !== organizerView.webContents) {
+  const onUnreadCount = (event: unknown, rawCount: unknown): void => {
+    const ev = event as { sender?: unknown } | undefined;
+    if (organizerView && ev?.sender !== organizerView.webContents) {
       return;
     }
     const count =
@@ -1381,9 +1495,9 @@ export function createControlWindowController(
       broadcastWorkspaceState();
     }
   };
-  ipcMain.on("mc:organizer-bridge:unread-count", onUnreadCount);
+  ipc.on?.("mc:organizer-bridge:unread-count", onUnreadCount);
 
-  const disposeIpc = registerControlWindowIpcHandlers(service);
+  const disposeIpc = registerControlWindowIpcHandlers(service, ipc);
 
   const unsubState = service.onStateChanged((state) => {
     if (win && !win.isDestroyed()) {
@@ -1393,17 +1507,20 @@ export function createControlWindowController(
 
   const open = async (view?: DesktopNavView): Promise<void> => {
     if (!win || win.isDestroyed()) {
-      win = new BrowserWindow({
-        width: 1120,
-        height: 760,
-        minWidth: 820,
-        minHeight: 560,
-        title: "Mnevie",
-        webPreferences: {
-          ...CONTROL_WINDOW_WEB_PREFERENCES,
-          preload: preloadPath,
-        },
-      }) as unknown as BrowserWindowLike;
+      const webPrefs = {
+        ...CONTROL_WINDOW_WEB_PREFERENCES,
+        preload: preloadPath,
+      };
+      win = options?.windowFactory
+        ? options.windowFactory(webPrefs)
+        : (new BrowserWindow({
+            width: 1120,
+            height: 760,
+            minWidth: 820,
+            minHeight: 560,
+            title: "Mnevie Brain",
+            webPreferences: webPrefs,
+          }) as unknown as BrowserWindowLike);
 
       win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       win.webContents.on("will-navigate", (event, url) => {
@@ -1469,6 +1586,7 @@ export function createControlWindowController(
         );
       }
 
+      win.on("focus", onWindowFocus);
       win.on("close", (event) => {
         if (!quitting) {
           event.preventDefault();
@@ -1497,26 +1615,48 @@ export function createControlWindowController(
     }
   };
 
+  const cleanupOrganizerView = (): void => {
+    if (!organizerView) {
+      return;
+    }
+    const rawWin = win as unknown as BrowserWindow | null;
+    try {
+      if (rawWin && typeof rawWin.off === "function") {
+        rawWin.off("resize", syncOrganizerViewBounds);
+      }
+      if (rawWin && typeof rawWin.contentView?.removeChildView === "function") {
+        rawWin.contentView.removeChildView(organizerView);
+      }
+      const viewContents = organizerView.webContents as unknown as { close?: () => void };
+      viewContents?.close?.();
+    } catch {
+      // Best-effort cleanup of embedded WebContentsView.
+    }
+    organizerView = null;
+  };
+
+  const closeForQuit = (): void => {
+    quitting = true;
+    cleanupOrganizerView();
+    if (win && !win.isDestroyed()) {
+      win.close();
+    }
+  };
+
   return {
     open,
-    closeForQuit: () => {
+    prepareForQuit: () => {
       quitting = true;
-      if (win && !win.isDestroyed()) {
-        win.close();
-      }
     },
+    closeForQuit,
     dispose: () => {
       unsubState();
       disposeIpc();
       for (const ch of workspaceChannels) {
-        ipcMain.removeHandler(ch);
+        ipc.removeHandler(ch);
       }
-      ipcMain.removeListener("mc:organizer-bridge:unread-count", onUnreadCount);
-      quitting = true;
-      if (win && !win.isDestroyed()) {
-        win.close();
-      }
-      organizerView = null;
+      ipc.removeListener?.("mc:organizer-bridge:unread-count", onUnreadCount);
+      closeForQuit();
       win = null;
     },
   };

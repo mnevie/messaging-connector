@@ -311,6 +311,9 @@ func fetchAuthorizedContacts() -> [HelperContact] {
       }
     }
   } catch {
+    let nsErr = error as NSError
+    let safeDomain = nsErr.domain.replacingOccurrences(of: "\"", with: "")
+    fputs("{\"error\":\"contacts_fetch_failed\",\"domain\":\"\(safeDomain)\",\"code\":\(nsErr.code)}\n", stderr)
     return []
   }
 
@@ -327,6 +330,9 @@ func fetchFullAuthorizedContacts() -> [HelperFullContact] {
       results.append(buildFullContact(contact))
     }
   } catch {
+    let nsErr = error as NSError
+    let safeDomain = nsErr.domain.replacingOccurrences(of: "\"", with: "")
+    fputs("{\"error\":\"contacts_fetch_full_failed\",\"domain\":\"\(safeDomain)\",\"code\":\(nsErr.code)}\n", stderr)
     return []
   }
 
@@ -534,12 +540,40 @@ case "--status":
 case "--request":
   let initialStatus = CNContactStore.authorizationStatus(for: .contacts)
   if initialStatus == .notDetermined {
-    let store = CNContactStore()
-    let semaphore = DispatchSemaphore(value: 0)
-    store.requestAccess(for: .contacts) { _, _ in
-      semaphore.signal()
+    final class RequestState: @unchecked Sendable {
+      let lock = NSLock()
+      var completed = false
+      var error: NSError?
     }
-    _ = semaphore.wait(timeout: .now() + 60)
+    let state = RequestState()
+    let store = CNContactStore()
+    store.requestAccess(for: .contacts) { _, err in
+      state.lock.lock()
+      state.error = err as NSError?
+      state.completed = true
+      state.lock.unlock()
+      CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+    let deadline = Date().addingTimeInterval(60)
+    while Date() < deadline {
+      state.lock.lock()
+      let isDone = state.completed
+      state.lock.unlock()
+      if isDone {
+        break
+      }
+      _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+    }
+    state.lock.lock()
+    let didComplete = state.completed
+    let capturedError = state.error
+    state.lock.unlock()
+    if !didComplete {
+      fputs("{\"error\":\"contacts_request_timeout\"}\n", stderr)
+    } else if let nsErr = capturedError {
+      let safeDomain = nsErr.domain.replacingOccurrences(of: "\"", with: "")
+      fputs("{\"error\":\"contacts_request_failed\",\"domain\":\"\(safeDomain)\",\"code\":\(nsErr.code)}\n", stderr)
+    }
   }
   let finalStatus = CNContactStore.authorizationStatus(for: .contacts)
   writeJsonEncodable(HelperResponse(status: mapAuthorizationStatus(finalStatus), contacts: nil, fullContacts: nil))

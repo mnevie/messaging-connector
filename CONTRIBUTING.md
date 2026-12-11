@@ -1,4 +1,4 @@
-# Contributing to Messaging Connector
+# Contributing to Mnevie Brain
 
 Thank you for contributing to `mnevie/messaging-connector`! All contributions are licensed under the [Apache License, Version 2.0](LICENSE).
 
