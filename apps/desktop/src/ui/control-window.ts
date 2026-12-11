@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ConnectorDirection } from "@mnevie/connector-core/ui";
-import { BrowserWindow, ipcMain } from "electron";
+import { BrowserWindow, WebContentsView, ipcMain, shell } from "electron";
 import type { DesktopHostServiceHandle } from "../runtime/desktop-host-service.js";
 import {
   DESKTOP_APP_CAPABILITIES,
@@ -23,6 +23,8 @@ import {
   type MemoryExplorerScope,
   type MemoryExplorerSearchInput,
   type VaultCollisionChoice,
+  type WorkspaceState,
+  type WorkspaceTab,
 } from "./ipc-types.js";
 
 export const CONTROL_WINDOW_WEB_PREFERENCES = {
@@ -32,6 +34,57 @@ export const CONTROL_WINDOW_WEB_PREFERENCES = {
   webviewTag: false,
   allowRunningInsecureContent: false,
 } as const;
+
+export const WORKSPACE_TOPBAR_HEIGHT_PX = 44;
+export const DEFAULT_ORGANIZER_BASE_URL = "https://mnevie.com";
+
+export const ORGANIZER_VIEW_WEB_PREFERENCES = {
+  contextIsolation: true,
+  nodeIntegration: false,
+  sandbox: true,
+  webviewTag: false,
+  allowRunningInsecureContent: false,
+  partition: "persist:mnevie-organizer",
+} as const;
+
+const TRUSTED_ORGANIZER_OAUTH_HOSTS = new Set([
+  "accounts.google.com",
+  "appleid.apple.com",
+  "github.com",
+]);
+
+export function resolveOrganizerUrl(configuredBaseUrl?: string | null): string {
+  const candidate = (configuredBaseUrl ?? "").trim() || DEFAULT_ORGANIZER_BASE_URL;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return `${DEFAULT_ORGANIZER_BASE_URL}/?embedded=desktop`;
+    }
+    parsed.searchParams.set("embedded", "desktop");
+    return parsed.toString();
+  } catch {
+    return `${DEFAULT_ORGANIZER_BASE_URL}/?embedded=desktop`;
+  }
+}
+
+export function isAllowedOrganizerNavigation(
+  targetUrl: string,
+  organizerBaseUrl: string,
+): boolean {
+  try {
+    const target = new URL(targetUrl);
+    if (target.protocol !== "https:" && target.protocol !== "http:") {
+      return false;
+    }
+    const base = new URL(organizerBaseUrl);
+    if (target.origin === base.origin) {
+      return true;
+    }
+    return TRUSTED_ORGANIZER_OAUTH_HOSTS.has(target.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
 
 export function isAllowedControlWindowNavigation(
   targetUrl: string,
@@ -46,15 +99,18 @@ export function isAllowedControlWindowNavigation(
 export function resolveControlWindowAssetPaths(): {
   appHtmlPath: string;
   preloadPath: string;
+  organizerPreloadPath: string;
 } {
   const candidates = [
     {
       appHtmlPath: fileURLToPath(new URL("./app.html", import.meta.url)),
       preloadPath: fileURLToPath(new URL("./preload.cjs", import.meta.url)),
+      organizerPreloadPath: fileURLToPath(new URL("./organizer-preload.cjs", import.meta.url)),
     },
     {
       appHtmlPath: fileURLToPath(new URL("../../dist/ui/app.html", import.meta.url)),
       preloadPath: fileURLToPath(new URL("../../dist/ui/preload.cjs", import.meta.url)),
+      organizerPreloadPath: fileURLToPath(new URL("../../dist/ui/organizer-preload.cjs", import.meta.url)),
     },
   ];
   const found = candidates.find(
@@ -1136,11 +1192,174 @@ export function registerControlWindowIpcHandlers(
 
 export function createControlWindowController(
   service: DesktopHostServiceHandle,
+  options?: { organizerBaseUrl?: string | null },
 ): ControlWindowController {
-  const { appHtmlPath, preloadPath } = resolveControlWindowAssetPaths();
+  const { appHtmlPath, preloadPath, organizerPreloadPath } = resolveControlWindowAssetPaths();
   const appFileUrl = pathToFileURL(path.resolve(appHtmlPath)).toString();
+  const configuredOrganizerBase =
+    options?.organizerBaseUrl ??
+    process.env.MNEVIE_DASHBOARD_URL?.trim() ??
+    process.env.MNEVIE_API_URL?.trim() ??
+    null;
+  const organizerUrl = resolveOrganizerUrl(configuredOrganizerBase);
+
   let win: BrowserWindowLike | null = null;
+  let organizerView: WebContentsView | null = null;
   let quitting = false;
+
+  const workspaceState: WorkspaceState = {
+    activeTab: "organizer",
+    returnLabel: null,
+    organizer: {
+      status: "idle",
+      url: organizerUrl,
+      errorDescription: null,
+      unreadCount: 0,
+    },
+  };
+
+  const broadcastWorkspaceState = (): void => {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send("mc:workspace:state", {
+        ...workspaceState,
+        organizer: { ...workspaceState.organizer },
+      });
+    }
+  };
+
+  const syncOrganizerViewBounds = (): void => {
+    if (!win || win.isDestroyed() || !organizerView) return;
+    const rawWin = win as unknown as BrowserWindow;
+    if (typeof rawWin.getContentBounds !== "function") return;
+    const bounds = rawWin.getContentBounds();
+    organizerView.setBounds({
+      x: 0,
+      y: WORKSPACE_TOPBAR_HEIGHT_PX,
+      width: Math.max(0, bounds.width),
+      height: Math.max(0, bounds.height - WORKSPACE_TOPBAR_HEIGHT_PX),
+    });
+  };
+
+  const syncOrganizerVisibility = (): void => {
+    if (!organizerView) return;
+    const shouldShow =
+      workspaceState.activeTab === "organizer" &&
+      workspaceState.organizer.status !== "offline";
+    organizerView.setVisible(shouldShow);
+    if (shouldShow) {
+      syncOrganizerViewBounds();
+    }
+  };
+
+  const ensureOrganizerLoaded = (forceReload = false): void => {
+    if (!organizerView) return;
+    if (
+      forceReload ||
+      workspaceState.organizer.status === "idle" ||
+      workspaceState.organizer.status === "offline"
+    ) {
+      workspaceState.organizer.status = "loading";
+      workspaceState.organizer.errorDescription = null;
+      broadcastWorkspaceState();
+      syncOrganizerVisibility();
+      void organizerView.webContents.loadURL(organizerUrl).catch(() => {});
+    }
+  };
+
+  const setActiveTab = (tab: WorkspaceTab, returnLabel?: string | null): WorkspaceState => {
+    const prevTab = workspaceState.activeTab;
+    workspaceState.activeTab = tab;
+    if (tab === "brain") {
+      if (returnLabel !== undefined) {
+        workspaceState.returnLabel = returnLabel;
+      } else if (prevTab === "organizer" && !workspaceState.returnLabel) {
+        workspaceState.returnLabel = "Organizer";
+      }
+    }
+    if (tab === "organizer") {
+      ensureOrganizerLoaded(false);
+    }
+    syncOrganizerVisibility();
+    broadcastWorkspaceState();
+    return {
+      ...workspaceState,
+      organizer: { ...workspaceState.organizer },
+    };
+  };
+
+  const workspaceChannels = [
+    "mc:workspace:get-state",
+    "mc:workspace:set-active-tab",
+    "mc:workspace:reload-organizer",
+    "mc:workspace:open-organizer-external",
+    "mc:organizer-bridge:open-brain",
+  ];
+
+  ipcMain.handle("mc:workspace:get-state", () => ({
+    ...workspaceState,
+    organizer: { ...workspaceState.organizer },
+  }));
+
+  ipcMain.handle("mc:workspace:set-active-tab", (_event, rawTab: unknown) => {
+    if (rawTab !== "organizer" && rawTab !== "brain") {
+      throw new TypeError(`Invalid workspace tab "${String(rawTab)}".`);
+    }
+    return setActiveTab(rawTab);
+  });
+
+  ipcMain.handle("mc:workspace:reload-organizer", () => {
+    ensureOrganizerLoaded(true);
+  });
+
+  ipcMain.handle("mc:workspace:open-organizer-external", async () => {
+    const externalUrl = organizerUrl.replace(/([?&])embedded=desktop(&|$)/, (_m, sep, end) =>
+      end === "&" ? sep : "",
+    );
+    await shell.openExternal(externalUrl);
+  });
+
+  ipcMain.handle("mc:organizer-bridge:open-brain", (event, rawOptions: unknown) => {
+    if (organizerView && event.sender !== organizerView.webContents) {
+      throw new Error("Unauthorized organizer bridge sender.");
+    }
+    const opts =
+      rawOptions && typeof rawOptions === "object"
+        ? (rawOptions as Record<string, unknown>)
+        : {};
+    const kindRaw = typeof opts["kind"] === "string" ? opts["kind"] : "overview";
+    const returnLabel =
+      typeof opts["returnLabel"] === "string" && opts["returnLabel"].trim().length > 0
+        ? opts["returnLabel"].trim().slice(0, 80)
+        : "Organizer";
+
+    const viewMap: Record<string, DesktopNavView> = {
+      overview: { kind: "overview" },
+      "memory-explorer": { kind: "memory-explorer" },
+      vault: { kind: "vault" },
+      settings: { kind: "settings" },
+    };
+    const targetView = viewMap[kindRaw] ?? { kind: "overview" };
+
+    setActiveTab("brain", returnLabel);
+    if (win && !win.isDestroyed()) {
+      win.webContents.send("mc:navigate-view", targetView);
+    }
+  });
+
+  const onUnreadCount = (event: Electron.IpcMainEvent, rawCount: unknown): void => {
+    if (organizerView && event.sender !== organizerView.webContents) {
+      return;
+    }
+    const count =
+      typeof rawCount === "number" && Number.isFinite(rawCount)
+        ? Math.max(0, Math.floor(rawCount))
+        : 0;
+    if (workspaceState.organizer.unreadCount !== count) {
+      workspaceState.organizer.unreadCount = count;
+      broadcastWorkspaceState();
+    }
+  };
+  ipcMain.on("mc:organizer-bridge:unread-count", onUnreadCount);
 
   const disposeIpc = registerControlWindowIpcHandlers(service);
 
@@ -1153,11 +1372,11 @@ export function createControlWindowController(
   const open = async (view?: DesktopNavView): Promise<void> => {
     if (!win || win.isDestroyed()) {
       win = new BrowserWindow({
-        width: 980,
-        height: 720,
-        minWidth: 740,
-        minHeight: 540,
-        title: "Mnevie Brain",
+        width: 1120,
+        height: 760,
+        minWidth: 820,
+        minHeight: 560,
+        title: "Mnevie",
         webPreferences: {
           ...CONTROL_WINDOW_WEB_PREFERENCES,
           preload: preloadPath,
@@ -1170,6 +1389,64 @@ export function createControlWindowController(
           event.preventDefault();
         }
       });
+
+      const rawWin = win as unknown as BrowserWindow;
+      if (typeof rawWin.contentView?.addChildView === "function") {
+        organizerView = new WebContentsView({
+          webPreferences: {
+            ...ORGANIZER_VIEW_WEB_PREFERENCES,
+            preload: organizerPreloadPath,
+          },
+        });
+        rawWin.contentView.addChildView(organizerView);
+        syncOrganizerViewBounds();
+        rawWin.on("resize", syncOrganizerViewBounds);
+
+        organizerView.webContents.setWindowOpenHandler((details) => {
+          if (details.url.startsWith("https://") || details.url.startsWith("http://")) {
+            void shell.openExternal(details.url);
+          }
+          return { action: "deny" };
+        });
+
+        organizerView.webContents.on("will-navigate", (event, url) => {
+          if (!isAllowedOrganizerNavigation(url, organizerUrl)) {
+            event.preventDefault();
+            if (url.startsWith("https://") || url.startsWith("http://")) {
+              void shell.openExternal(url);
+            }
+          }
+        });
+
+        organizerView.webContents.on("did-start-loading", () => {
+          if (workspaceState.organizer.status !== "ready") {
+            workspaceState.organizer.status = "loading";
+            workspaceState.organizer.errorDescription = null;
+            broadcastWorkspaceState();
+          }
+        });
+
+        organizerView.webContents.on("did-finish-load", () => {
+          workspaceState.organizer.status = "ready";
+          workspaceState.organizer.errorDescription = null;
+          syncOrganizerVisibility();
+          broadcastWorkspaceState();
+        });
+
+        organizerView.webContents.on(
+          "did-fail-load",
+          (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+            if (!isMainFrame || errorCode === -3) {
+              return;
+            }
+            workspaceState.organizer.status = "offline";
+            workspaceState.organizer.errorDescription = errorDescription || "Connection failed";
+            syncOrganizerVisibility();
+            broadcastWorkspaceState();
+          },
+        );
+      }
+
       win.on("close", (event) => {
         if (!quitting) {
           event.preventDefault();
@@ -1177,6 +1454,7 @@ export function createControlWindowController(
         }
       });
       win.on("closed", () => {
+        organizerView = null;
         win = null;
       });
       await win.loadFile(appHtmlPath);
@@ -1188,8 +1466,12 @@ export function createControlWindowController(
     win.show();
     win.focus();
     win.webContents.send("mc:state", service.getUiState());
+
     if (view) {
+      setActiveTab("brain", "Organizer");
       win.webContents.send("mc:navigate-view", view);
+    } else {
+      setActiveTab(workspaceState.activeTab);
     }
   };
 
@@ -1204,10 +1486,15 @@ export function createControlWindowController(
     dispose: () => {
       unsubState();
       disposeIpc();
+      for (const ch of workspaceChannels) {
+        ipcMain.removeHandler(ch);
+      }
+      ipcMain.removeListener("mc:organizer-bridge:unread-count", onUnreadCount);
       quitting = true;
       if (win && !win.isDestroyed()) {
         win.close();
       }
+      organizerView = null;
       win = null;
     },
   };
