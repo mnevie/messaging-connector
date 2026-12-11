@@ -554,6 +554,7 @@ export type BrainToMainMessage =
       value?: string;
     }
   | { type: "delete_cloud_account_request"; requestId: string; confirmationPhrase: string }
+  | { type: "auth_rejected"; status: 401 | 403; code: string }
   | { type: "error"; errorCode: string; message?: string };
 
 export function isMainToBrainMessage(raw: unknown): raw is MainToBrainMessage {

@@ -451,7 +451,7 @@ export function createBrainWorkerController(
   deps: BrainWorkerControllerDeps = {},
 ): BrainWorkerController {
   const nowFn = deps.now ?? (() => Date.now());
-  const defaultBrainVersion = deps.brainVersion ?? "0.2.4";
+  const defaultBrainVersion = deps.brainVersion ?? "0.2.5";
   let runtimeBrainVersion = defaultBrainVersion;
   const ocrPort: OcrPort =
     deps.ocrPort ??
@@ -940,6 +940,9 @@ export function createBrainWorkerController(
         },
         onBrokerRequest: (payload) => {
           void handleBrokerRpcRequest(payload);
+        },
+        onAuthRejected: (status, code) => {
+          post({ type: "auth_rejected", status, code });
         },
         now: nowFn,
       },
@@ -1687,6 +1690,9 @@ export function createBrainWorkerController(
         connectionManager.notifyUpgradeRequired(body);
         publishStatusChanged();
       }
+    },
+    onAuthRejected: (status, code) => {
+      post({ type: "auth_rejected", status, code });
     },
     now: nowFn,
   });

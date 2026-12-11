@@ -386,3 +386,11 @@ export function createDesktopTelemetryClient(
     },
   };
 }
+
+export function isTransientConnectorHttpError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const status = (err as { status?: unknown }).status;
+  return typeof status === "number" && (status >= 500 || status === 429);
+}

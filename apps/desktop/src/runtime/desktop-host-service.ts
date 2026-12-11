@@ -146,7 +146,7 @@ import { VaultBindingManager } from "./vault-binding-manager.js";
 
 export const DESKTOP_CONNECTOR_APP_NAME = "Mnevie Brain" as const;
 export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as const;
-export const DESKTOP_CONNECTOR_VERSION = "0.2.4" as const;
+export const DESKTOP_CONNECTOR_VERSION = "0.2.5" as const;
 export const DEFAULT_DESKTOP_UPDATE_FEED_URL =
   "https://github.com/mnevie/messaging-connector/releases/latest/download" as const;
 export const DESTINATION_CONFIG_SECRET_PREFIX = "config:" as const;
@@ -298,7 +298,9 @@ export interface DesktopHostServiceHandle {
   readonly shell: ConnectorShell | null;
   readonly adapters: PlatformAdapters | null;
   getUiState(): AppUiState;
-  getCloudAuthContext?: () => Promise<{ authBaseUrl: string; accessToken: string } | null>;
+  getCloudAuthContext?: (
+    options?: { forceRefresh?: boolean },
+  ) => Promise<{ authBaseUrl: string; accessToken: string } | null>;
   onStateChanged(listener: (state: AppUiState) => void): () => void;
   setWindowOpener(opener: (view?: DesktopNavView) => Promise<void> | void): void;
   invokeAction(
@@ -2401,7 +2403,9 @@ export async function startDesktopHostService(
     nodeCommand: process.execPath,
   });
 
-  const resolveCloudAuth = async (): Promise<{
+  const resolveCloudAuth = async (
+    authOptions?: { forceRefresh?: boolean },
+  ): Promise<{
     authBaseUrl: string;
     accessToken: string;
   } | null> => {
@@ -2410,7 +2414,7 @@ export async function startDesktopHostService(
     }
     const mnevieOut = outgoingInstances.get("mnevie");
     if (mnevieOut && typeof mnevieOut.getCloudAuthContext === "function") {
-      return await mnevieOut.getCloudAuthContext();
+      return await mnevieOut.getCloudAuthContext(authOptions);
     }
     return null;
   };

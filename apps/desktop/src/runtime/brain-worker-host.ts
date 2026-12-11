@@ -86,6 +86,7 @@ export function createElectronBrainWorkerTransport(
 export interface BrainWorkerHostHandlers {
   onTunnelVaultCaptureResponse?: (message: VaultCapturePortResponseMessage) => void;
   onBrainStatusChanged?: (stats: BrainVaultStatsSnapshot) => void;
+  onAuthRejected?: (event: { status: 401 | 403; code: string }) => void;
   onError?: (errorCode: string, message?: string) => void;
   onExit?: (code: number) => void;
 }
@@ -355,6 +356,10 @@ export class BrainWorkerHost {
             }
           }
         })();
+        return;
+      }
+      case "auth_rejected": {
+        this.handlers.onAuthRejected?.({ status: raw.status, code: raw.code });
         return;
       }
       case "error": {
