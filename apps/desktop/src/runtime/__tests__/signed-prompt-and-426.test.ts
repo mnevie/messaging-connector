@@ -168,6 +168,21 @@ describe("MNE-693 Signed Cloud PromptBundleProvider & 426 Upgrade Required Kill 
           headers: { "Content-Type": "application/json" },
         });
       }
+      if (url.pathname === "/api/mobile/organizer/search") {
+        return new Response(
+          JSON.stringify({
+            tasks: [],
+            events: [],
+            reminders: [],
+            lists: [],
+            persons: [],
+            pendingProposals: [],
+            fetchedAt: new Date(currentNowMs).toISOString(),
+            ttlMs: 30_000,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
       if (url.pathname === "/api/mobile/telemetry/v1/logs") {
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
