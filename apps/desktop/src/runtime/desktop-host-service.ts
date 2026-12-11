@@ -144,7 +144,7 @@ import { VaultBindingManager } from "./vault-binding-manager.js";
 
 export const DESKTOP_CONNECTOR_APP_NAME = "Mnevie Brain" as const;
 export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as const;
-export const DESKTOP_CONNECTOR_VERSION = "0.2.2" as const;
+export const DESKTOP_CONNECTOR_VERSION = "0.2.3" as const;
 export const DEFAULT_DESKTOP_UPDATE_FEED_URL =
   "https://github.com/mnevie/messaging-connector/releases/latest/download" as const;
 export const DESTINATION_CONFIG_SECRET_PREFIX = "config:" as const;
@@ -760,26 +760,37 @@ export async function startDesktopHostService(
   if (options.adapters) {
     adapters = options.adapters;
   } else if (inElectron) {
+    const feedUrl = resolveUpdateFeedUrl(options.updateFeedUrl);
     const baseAdapters = createElectronPlatformAdapters({
       appSubdir: "messaging-connector",
       userDataDir: options.userDataDir,
       clientVersion: appVersion,
       trayIconPath: options.trayIconPath ?? resolveDefaultTrayIconPath(),
       trayTooltip: appName,
-      updateFeedUrl: resolveUpdateFeedUrl(options.updateFeedUrl),
+      updateFeedUrl: feedUrl,
       expectedUpdatePublishers: options.expectedUpdatePublishers,
       expectedUpdateTeamIds: options.expectedUpdateTeamIds,
+    });
+    const desktopUpdater = createDesktopAutoUpdaterAdapter({
+      currentVersion: appVersion,
+      feedUrl,
+      expectedPublishers: options.expectedUpdatePublishers,
+      expectedTeamIds: options.expectedUpdateTeamIds,
     });
     adapters =
       platformKind === "windows"
         ? {
             ...baseAdapters,
+            updater: desktopUpdater,
             secretStore: createPlatformSecretStore({
               secretsDir: baseAdapters.paths.secretsDir,
               platform: platformKind,
             }),
           }
-        : baseAdapters;
+        : {
+            ...baseAdapters,
+            updater: desktopUpdater,
+          };
   } else {
     adapters = createFallbackNonElectronAdapters(
       options.userDataDir ?? path.join(process.cwd(), ".data", "messaging-connector"),
@@ -2889,6 +2900,11 @@ export async function startDesktopHostService(
       } catch (err) {
         if (!stopped) {
           lastError = sanitizeErrorCode(err);
+          updaterStatus = {
+            state: "error",
+            errorCode: lastError,
+            message: err instanceof Error ? err.message : "Update check failed.",
+          };
         }
       }
       emitState();
@@ -2906,6 +2922,11 @@ export async function startDesktopHostService(
       } catch (err) {
         if (!stopped) {
           lastError = sanitizeErrorCode(err);
+          updaterStatus = {
+            state: "error",
+            errorCode: lastError,
+            message: err instanceof Error ? err.message : "Update download failed.",
+          };
         }
       }
       emitState();

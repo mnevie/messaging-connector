@@ -23,6 +23,7 @@ publish:
   - provider: generic
     url: https://github.com/mnevie/messaging-connector/releases/latest/download
 mac:
+  artifactName: "Mnevie-Brain-${version}-${arch}-mac.${ext}"
   icon: build/icon.icns
   category: public.app-category.productivity
   hardenedRuntime: true
@@ -48,6 +49,7 @@ win:
       - sha256
     rfc3161TimeStampServer: http://timestamp.digicert.com
 nsis:
+  artifactName: "Mnevie-Brain-Setup-${version}.${ext}"
   oneClick: false
   allowToChangeInstallationDirectory: true
   perMachine: false

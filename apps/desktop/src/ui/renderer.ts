@@ -2324,7 +2324,7 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
   uStatus.style.marginBottom = "10px";
   uStatus.textContent = `Status: ${state.updaterStatus.state}${
     state.updaterStatus.version ? ` (v${state.updaterStatus.version})` : ""
-  }`;
+  }${state.updaterStatus.message ? ` — ${state.updaterStatus.message}` : ""}`;
   const uRow = document.createElement("div");
   uRow.className = "row";
 
