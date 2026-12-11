@@ -501,6 +501,10 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     // Keep menu bar / tray app running in the background.
   });
 
+  let brainCloudSyncTimer: ReturnType<typeof setInterval> | null = null;
+  let unsubBrainStateChanged: (() => void) | null = null;
+  let triggerBrainCloudSessionSync: (() => void) | null = null;
+
   app.on("before-quit", (event) => {
     if (shuttingDown) {
       return;
@@ -510,6 +514,14 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     windowController?.closeForQuit();
     void (async () => {
       try {
+        if (brainCloudSyncTimer) {
+          clearInterval(brainCloudSyncTimer);
+          brainCloudSyncTimer = null;
+        }
+        if (unsubBrainStateChanged) {
+          unsubBrainStateChanged();
+          unsubBrainStateChanged = null;
+        }
         if (onBatteryListener) {
           powerMonitor.off("on-battery", onBatteryListener);
           onBatteryListener = null;
@@ -710,6 +722,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       },
       setAuthorityMode: async (mode) => {
         await activeBrainHost.setAuthorityMode(mode);
+        triggerBrainCloudSessionSync?.();
       },
       pickBackupSavePath: async () => {
         const res = await dialog.showSaveDialog({
@@ -735,6 +748,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       },
       setAuthorityMode: async (mode) => {
         await activeBrainHost.setAuthorityMode(mode);
+        triggerBrainCloudSessionSync?.();
       },
       getVaultId: async () => (await activeBrainHost.getVaultLifecycleState()).vaultId,
     },
@@ -765,6 +779,89 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     .getState()
     .then((permState) => activeBrainHost.syncLocalAppGrants(permState.data.localApps))
     .catch(() => {});
+
+  let cachedCloudUserId: string | null = null;
+  let lastSyncedToken: string | null = null;
+  let lastWasSignedIn = false;
+  let brainCloudSyncChain: Promise<void> = Promise.resolve();
+
+  const runSyncBrainCloudSession = (): void => {
+    brainCloudSyncChain = brainCloudSyncChain
+      .then(async () => {
+        if (shuttingDown) return;
+        const auth = await serviceHandle?.getCloudAuthContext?.();
+        if (!auth) {
+          cachedCloudUserId = null;
+          lastSyncedToken = null;
+          if (lastWasSignedIn) {
+            lastWasSignedIn = false;
+            await activeBrainHost.configureBrokerSession({
+              signedInUserId: null,
+              connect: false,
+              releaseLease: true,
+            });
+          }
+          return;
+        }
+
+        const base = auth.authBaseUrl.replace(/\/+$/, "");
+        if (!cachedCloudUserId) {
+          try {
+            const availRes = await fetch(`${base}/api/mobile/brain/availability`, {
+              method: "GET",
+              headers: { Authorization: `Bearer ${auth.accessToken}` },
+            });
+            if (availRes.ok) {
+              const json = (await availRes.json().catch(() => null)) as Record<string, unknown> | null;
+              if (typeof json?.["userId"] === "string" && json["userId"].trim()) {
+                cachedCloudUserId = json["userId"].trim();
+              }
+            }
+          } catch {
+            // Network offline or transient outage; keep existing cached state.
+          }
+        }
+
+        const userId = cachedCloudUserId;
+        if (!userId) {
+          return;
+        }
+
+        const lifecycle = await activeBrainHost.getVaultLifecycleState();
+        if (lifecycle.boundUserId === null) {
+          await activeBrainHost.evaluateSignInBinding({ userId, cloudActiveVaultId: null });
+        }
+
+        if (!lastWasSignedIn || lastSyncedToken !== auth.accessToken) {
+          lastWasSignedIn = true;
+          lastSyncedToken = auth.accessToken;
+          await activeBrainHost.configureBrokerSession({
+            brokerBaseUrl: process.env.MNEVIE_BROKER_URL?.trim() || base,
+            dashboardBaseUrl: base,
+            authToken: auth.accessToken,
+            signedInUserId: userId,
+            connect: true,
+          });
+        }
+      })
+      .catch(() => {});
+  };
+
+  triggerBrainCloudSessionSync = runSyncBrainCloudSession;
+  let lastMnevieStatus = serviceHandle
+    .getUiState()
+    .outgoing.find((o) => o.manifest.id === "mnevie")?.snapshot?.status;
+  unsubBrainStateChanged = serviceHandle.onStateChanged((nextUiState) => {
+    const nextMnevieStatus = nextUiState.outgoing.find((o) => o.manifest.id === "mnevie")?.snapshot
+      ?.status;
+    if (nextMnevieStatus !== lastMnevieStatus) {
+      lastMnevieStatus = nextMnevieStatus;
+      runSyncBrainCloudSession();
+    }
+  });
+  brainCloudSyncTimer = setInterval(runSyncBrainCloudSession, 30 * 60 * 1000);
+  brainCloudSyncTimer.unref();
+  runSyncBrainCloudSession();
 
   await serviceHandle.brain.applyStatus(
     toBrainRuntimeUiStatus(brainHost.getLatestStats() ?? initialStats),
