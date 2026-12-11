@@ -1306,5 +1306,6 @@ export interface MessagingConnectorBridge {
   checkForUpdates(): Promise<AppUiState>;
   downloadAndInstallUpdate(): Promise<AppUiState>;
   quitAndInstallUpdate(): Promise<void>;
+  dismissLastError?(): Promise<AppUiState>;
   exportDiagnostics(scope: DesktopDiagnosticsScope): Promise<ExportDesktopDiagnosticsResult>;
 }

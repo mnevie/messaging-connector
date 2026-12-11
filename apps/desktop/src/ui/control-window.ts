@@ -166,6 +166,7 @@ export function registerControlWindowIpcHandlers(
   handle("mc:app:check-updates", () => service.checkForUpdates());
   handle("mc:app:download-update", () => service.downloadAndInstallUpdate());
   handle("mc:app:quit-install-update", () => service.quitAndInstallUpdate());
+  handle("mc:app:dismiss-error", () => service.dismissLastError());
   handle("mc:app:export-diagnostics", (scope) => {
     const validScope = scope === undefined ? "all" : assertNonEmptyString(scope, "scope");
     return service.exportDiagnostics(validScope);

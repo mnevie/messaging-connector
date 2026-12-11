@@ -42,6 +42,13 @@ export interface StartDesktopLocalMcpServerOptions {
   port?: number;
   mcpPath?: string;
   serverInfo?: { name: string; version: string };
+  onToolInvoked?: (event: {
+    toolName: string;
+    clientId: string;
+    outcome: "ok" | "denied" | "error";
+    durationMs: number;
+    errorCode?: string;
+  }) => void;
 }
 
 export type DesktopLocalMcpServerHandle = LocalMcpHttpServerHandle;
@@ -101,14 +108,41 @@ export async function startDesktopLocalMcpServer(
 
     async invoke(toolName, rawArgs, context): Promise<LocalMcpCallToolResult> {
       const grantSnapshot = (await aiPermissionsStore.getLocalApp(context.clientId)) ?? undefined;
+      const startedAt = performance.now();
       try {
-        return await delegate.invokeTool({
+        const result = await delegate.invokeTool({
           toolName,
           args: rawArgs,
           clientId: context.clientId,
           grantSnapshot,
         });
+        options.onToolInvoked?.({
+          toolName,
+          clientId: context.clientId,
+          outcome: "ok",
+          durationMs: performance.now() - startedAt,
+        });
+        return result;
       } catch (err) {
+        const isDenied =
+          err instanceof CapabilityAuthorizationError ||
+          (err !== null &&
+            typeof err === "object" &&
+            "code" in err &&
+            CAPABILITY_AUTH_ERROR_CODES.has(String((err as { code?: unknown }).code ?? "")));
+        const errorCode =
+          err && typeof err === "object" && "code" in err
+            ? String((err as { code?: unknown }).code ?? "mcp_tool_error")
+            : err instanceof Error
+              ? err.name
+              : "mcp_tool_error";
+        options.onToolInvoked?.({
+          toolName,
+          clientId: context.clientId,
+          outcome: isDenied ? "denied" : "error",
+          durationMs: performance.now() - startedAt,
+          errorCode,
+        });
         return toCapabilityAuthErrorOrRethrow(err);
       }
     },
