@@ -44,6 +44,8 @@ import type {
   VaultOpenExportResultView,
   VaultSignInEvaluateInput,
   VaultSignOutInput,
+  WorkspaceState,
+  WorkspaceTab,
   CloudBackupDownloadInput,
   CloudBackupListResultView,
   CloudBackupRestoreInput,
@@ -316,6 +318,22 @@ const bridge: MessagingConnectorBridge = {
       "mc:app:export-diagnostics",
       scope,
     ) as Promise<ExportDesktopDiagnosticsResult>,
+
+  workspace: {
+    getState: () =>
+      ipcRenderer.invoke("mc:workspace:get-state") as Promise<WorkspaceState>,
+    onStateChanged: (listener) => {
+      const wrapped = (_event: unknown, state: WorkspaceState) => listener(state);
+      ipcRenderer.on("mc:workspace:state", wrapped);
+      return () => ipcRenderer.off("mc:workspace:state", wrapped);
+    },
+    setActiveTab: (tab: WorkspaceTab) =>
+      ipcRenderer.invoke("mc:workspace:set-active-tab", tab) as Promise<WorkspaceState>,
+    reloadOrganizer: () =>
+      ipcRenderer.invoke("mc:workspace:reload-organizer") as Promise<void>,
+    openOrganizerExternal: () =>
+      ipcRenderer.invoke("mc:workspace:open-organizer-external") as Promise<void>,
+  },
 };
 
 contextBridge.exposeInMainWorld("messagingConnector", bridge);

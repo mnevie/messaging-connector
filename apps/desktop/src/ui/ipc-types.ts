@@ -1308,4 +1308,36 @@ export interface MessagingConnectorBridge {
   quitAndInstallUpdate(): Promise<void>;
   dismissLastError?(): Promise<AppUiState>;
   exportDiagnostics(scope: DesktopDiagnosticsScope): Promise<ExportDesktopDiagnosticsResult>;
+
+  workspace?: {
+    getState(): Promise<WorkspaceState>;
+    onStateChanged(listener: (state: WorkspaceState) => void): () => void;
+    setActiveTab(tab: WorkspaceTab): Promise<WorkspaceState>;
+    reloadOrganizer(): Promise<void>;
+    openOrganizerExternal(): Promise<void>;
+  };
+}
+
+export type WorkspaceTab = "organizer" | "brain";
+
+export interface OrganizerViewStatus {
+  status: "idle" | "loading" | "ready" | "offline";
+  url: string;
+  errorDescription?: string | null;
+  unreadCount: number;
+}
+
+export interface WorkspaceState {
+  activeTab: WorkspaceTab;
+  returnLabel: string | null;
+  organizer: OrganizerViewStatus;
+}
+
+export interface DesktopEmbeddedOrganizerBridge {
+  readonly isDesktopEmbedded: true;
+  openBrainView(options?: {
+    kind?: "overview" | "memory-explorer" | "vault" | "settings";
+    returnLabel?: string;
+  }): Promise<void>;
+  setUnreadCount(count: number): void;
 }

@@ -4,6 +4,6 @@
     "outDir": "./dist",
     "rootDir": "./src"
   },
-  "include": ["src/**/*.ts", "src/ui/preload.cts"],
+  "include": ["src/**/*.ts", "src/ui/preload.cts", "src/ui/organizer-preload.cts"],
   "exclude": ["src/ui/renderer.ts", "src/ui/memory-explorer-view.ts", "src/ui/vault-backup-view.ts", "src/**/*.test.ts"]
 }

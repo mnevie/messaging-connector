@@ -42,7 +42,154 @@
       }
       .app-shell {
         display: flex;
-        min-height: 100vh;
+        min-height: calc(100vh - 44px);
+      }
+      .app-shell.hidden {
+        display: none;
+      }
+      .workspace-topbar {
+        position: sticky;
+        top: 0;
+        z-index: 30;
+        height: 44px;
+        background: var(--sidebar);
+        border-bottom: 1px solid var(--border);
+        padding: 0 12px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .workspace-topbar-left {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+      .workspace-brand-mark {
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+        background: #17345C;
+        overflow: hidden;
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .workspace-tabs {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        background: rgba(17, 24, 39, 0.05);
+        padding: 3px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+      }
+      .workspace-tab {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        padding: 4px 10px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        line-height: 1.2;
+        white-space: nowrap;
+      }
+      .workspace-tab:hover {
+        color: var(--text);
+        background: rgba(255, 255, 255, 0.6);
+      }
+      .workspace-tab.active {
+        background: var(--card);
+        color: var(--text);
+        box-shadow: 0 1px 2px rgba(17, 24, 39, 0.08);
+      }
+      .workspace-tab-icon {
+        width: 15px;
+        height: 15px;
+        flex-shrink: 0;
+      }
+      .tab-badge {
+        font-size: 11px;
+        font-weight: 700;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: var(--primary);
+        color: #fff;
+        line-height: 1.2;
+      }
+      .tab-badge.hidden {
+        display: none;
+      }
+      .workspace-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .workspace-action-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        padding: 4px 10px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .workspace-action-btn:hover {
+        background: #f9fafb;
+      }
+      .workspace-action-btn.primary {
+        background: var(--primary);
+        border-color: var(--primary);
+        color: #fff;
+      }
+      .workspace-action-btn.primary:hover {
+        background: var(--primary-hover);
+      }
+      .workspace-action-btn.hidden {
+        display: none;
+      }
+      .organizer-fallback {
+        min-height: calc(100vh - 44px);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: var(--bg);
+      }
+      .organizer-fallback.hidden {
+        display: none;
+      }
+      .organizer-fallback-card {
+        width: 100%;
+        max-width: 440px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 24px;
+        text-align: center;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+      }
+      .organizer-fallback-actions {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+        margin-top: 4px;
       }
       .sidebar {
         width: 248px;
@@ -636,7 +783,70 @@
     </style>
   </head>
   <body>
-    <div class="app-shell">
+    <header class="workspace-topbar">
+      <div class="workspace-topbar-left">
+        <div class="workspace-brand-mark" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 1024 1024" role="img" aria-label="Mnevie">
+            <path fill="#17345C" d="M0 0H1024V1024H0Z"/>
+            <g transform="translate(192,362) scale(1.4349775784753362)">
+              <path fill="#FAF7F1" d="M 4,155 L 55,48 C 75,7 114,-7 146,5 C 182,18 200,59 222,105 C 238,40 261,4 302,1 C 341,-3 372,17 391,57 L 441,155 C 453,182 438,208 413,208 C 393,208 380,198 371,180 L 322,72 L 292,153 C 278,193 253,208 222,208 C 190,208 173,191 161,164 L 127,80 L 86,178 C 77,199 63,210 39,208 C 10,206 -7,191 4,155 Z"/>
+              <path fill="#7EE7C3" d="M 222,105 C 234,79 249,55 271,55 C 292,55 303,70 315,97 L 291,156 C 280,181 270,190 261,182 C 245,171 237,139 222,105 Z"/>
+            </g>
+          </svg>
+        </div>
+        <div class="workspace-tabs" role="tablist" aria-label="Workspace">
+          <button type="button" role="tab" id="tab-organizer" class="workspace-tab active" aria-selected="true" title="Organizer (⌘1)">
+            <svg class="workspace-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="17" rx="2"/>
+              <path d="M8 2v4M16 2v4M3 10h18"/>
+              <path d="m9 15 2 2 4-4"/>
+            </svg>
+            <span>Organizer</span>
+            <span id="tab-organizer-badge" class="tab-badge hidden">0</span>
+          </button>
+          <button type="button" role="tab" id="tab-brain" class="workspace-tab" aria-selected="false" title="Brain (⌘2)">
+            <svg class="workspace-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/>
+              <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/>
+              <path d="M12 5v13"/>
+            </svg>
+            <span>Brain</span>
+            <span id="tab-brain-dot" class="dot"></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="workspace-actions">
+        <button type="button" id="btn-back-to-organizer" class="workspace-action-btn primary hidden">
+          ← Back to Organizer
+        </button>
+        <button type="button" id="btn-organizer-reload" class="workspace-action-btn">
+          Reload
+        </button>
+        <button type="button" id="btn-organizer-external" class="workspace-action-btn">
+          Open in Browser ↗
+        </button>
+      </div>
+    </header>
+
+    <section id="organizer-fallback-host" class="organizer-fallback hidden">
+      <div class="organizer-fallback-card">
+        <h2 id="organizer-fallback-title" style="margin: 0;">Loading Mnevie Organizer…</h2>
+        <p id="organizer-fallback-desc" class="sub" style="margin: 0;">
+          Connecting to your Cloud Organizer workspace.
+        </p>
+        <div class="organizer-fallback-actions">
+          <button type="button" id="btn-fallback-retry" class="workspace-action-btn primary hidden">
+            Retry Connection
+          </button>
+          <button type="button" id="btn-fallback-brain" class="workspace-action-btn">
+            Switch to Brain →
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <div id="brain-app-shell" class="app-shell">
       <aside class="sidebar">
         <div>
           <div class="brand">

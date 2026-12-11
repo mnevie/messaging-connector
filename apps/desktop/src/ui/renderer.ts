@@ -25,6 +25,7 @@ import {
   type MessagingConnectorBridge,
   type VaultBackupInspectionView,
   type VaultCollisionChoice,
+  type WorkspaceState,
 } from "./ipc-types.js";
 import { createMemoryExplorerViewController } from "./memory-explorer-view.js";
 import { renderOpenExportAndCloudBackupCards } from "./vault-backup-view.js";
@@ -41,6 +42,7 @@ const SAFE_QR_DATA_URL_REGEX =
 const bridge = window.messagingConnector;
 
 let currentState: AppUiState | null = null;
+let currentWorkspaceState: WorkspaceState | null = null;
 let activeView: DesktopNavView = { kind: "overview" };
 const memoryExplorerView = createMemoryExplorerViewController({
   bridge,
@@ -4993,8 +4995,179 @@ function render(state: AppUiState): void {
   }
 }
 
-bridge.onStateChanged(render);
+function renderWorkspaceChrome(): void {
+  const tabOrganizer = document.getElementById("tab-organizer");
+  const tabBrain = document.getElementById("tab-brain");
+  const organizerBadge = document.getElementById("tab-organizer-badge");
+  const brainDot = document.getElementById("tab-brain-dot");
+  const btnBackToOrganizer = document.getElementById("btn-back-to-organizer");
+  const btnReload = document.getElementById("btn-organizer-reload");
+  const btnExternal = document.getElementById("btn-organizer-external");
+  const fallbackHost = document.getElementById("organizer-fallback-host");
+  const fallbackTitle = document.getElementById("organizer-fallback-title");
+  const fallbackDesc = document.getElementById("organizer-fallback-desc");
+  const btnRetry = document.getElementById("btn-fallback-retry");
+  const brainShell = document.getElementById("brain-app-shell");
+
+  if (!tabOrganizer || !tabBrain || !brainShell) {
+    return;
+  }
+
+  const ws = currentWorkspaceState;
+  const activeTab = ws?.activeTab ?? "brain";
+  const orgStatus = ws?.organizer.status ?? "idle";
+  const unread = ws?.organizer.unreadCount ?? 0;
+
+  const isOrganizer = activeTab === "organizer";
+  tabOrganizer.classList.toggle("active", isOrganizer);
+  tabOrganizer.setAttribute("aria-selected", isOrganizer ? "true" : "false");
+  tabBrain.classList.toggle("active", !isOrganizer);
+  tabBrain.setAttribute("aria-selected", !isOrganizer ? "true" : "false");
+
+  if (organizerBadge) {
+    if (unread > 0) {
+      organizerBadge.textContent = String(unread);
+      organizerBadge.classList.remove("hidden");
+    } else {
+      organizerBadge.classList.add("hidden");
+    }
+  }
+
+  if (brainDot && currentState?.brainStatus) {
+    const conn = currentState.brainStatus.connectionStatus;
+    const dotStatus =
+      conn === "connected"
+        ? "connected"
+        : conn === "forced_update_required"
+          ? "update_required"
+          : "paused";
+    brainDot.setAttribute("data-status", dotStatus);
+  }
+
+  if (btnBackToOrganizer) {
+    btnBackToOrganizer.classList.toggle("hidden", isOrganizer);
+    const label = ws?.returnLabel ? `← Back to ${ws.returnLabel}` : "← Back to Organizer";
+    btnBackToOrganizer.textContent = label;
+  }
+  btnReload?.classList.toggle("hidden", !isOrganizer);
+  btnExternal?.classList.toggle("hidden", !isOrganizer);
+
+  if (isOrganizer) {
+    brainShell.classList.add("hidden");
+    if (fallbackHost) {
+      const showFallback = orgStatus === "offline" || orgStatus === "loading" || orgStatus === "idle";
+      fallbackHost.classList.toggle("hidden", !showFallback);
+      if (orgStatus === "offline") {
+        if (fallbackTitle) fallbackTitle.textContent = "Mnevie Organizer is Offline";
+        if (fallbackDesc) {
+          const detail = ws?.organizer.errorDescription ? ` (${ws.organizer.errorDescription})` : "";
+          fallbackDesc.textContent = `Could not reach Cloud Organizer${detail}. Your Local Brain Vault remains available offline.`;
+        }
+        btnRetry?.classList.remove("hidden");
+      } else {
+        if (fallbackTitle) fallbackTitle.textContent = "Loading Mnevie Organizer…";
+        if (fallbackDesc) {
+          fallbackDesc.textContent = "Connecting to your Cloud Organizer workspace.";
+        }
+        btnRetry?.classList.add("hidden");
+      }
+    }
+  } else {
+    brainShell.classList.remove("hidden");
+    fallbackHost?.classList.add("hidden");
+  }
+}
+
+function initWorkspaceChromeEvents(): void {
+  const tabOrganizer = document.getElementById("tab-organizer");
+  const tabBrain = document.getElementById("tab-brain");
+  const btnBackToOrganizer = document.getElementById("btn-back-to-organizer");
+  const btnReload = document.getElementById("btn-organizer-reload");
+  const btnExternal = document.getElementById("btn-organizer-external");
+  const btnRetry = document.getElementById("btn-fallback-retry");
+  const btnFallbackBrain = document.getElementById("btn-fallback-brain");
+
+  tabOrganizer?.addEventListener("click", () => {
+    void bridge.workspace?.setActiveTab("organizer").then((ws) => {
+      currentWorkspaceState = ws;
+      renderWorkspaceChrome();
+    }).catch(() => {});
+  });
+
+  tabBrain?.addEventListener("click", () => {
+    void bridge.workspace?.setActiveTab("brain").then((ws) => {
+      currentWorkspaceState = ws;
+      renderWorkspaceChrome();
+    }).catch(() => {});
+  });
+
+  btnBackToOrganizer?.addEventListener("click", () => {
+    void bridge.workspace?.setActiveTab("organizer").then((ws) => {
+      currentWorkspaceState = ws;
+      renderWorkspaceChrome();
+    }).catch(() => {});
+  });
+
+  btnReload?.addEventListener("click", () => {
+    void bridge.workspace?.reloadOrganizer().catch(() => {});
+  });
+
+  btnRetry?.addEventListener("click", () => {
+    void bridge.workspace?.reloadOrganizer().catch(() => {});
+  });
+
+  btnExternal?.addEventListener("click", () => {
+    void bridge.workspace?.openOrganizerExternal().catch(() => {});
+  });
+
+  btnFallbackBrain?.addEventListener("click", () => {
+    void bridge.workspace?.setActiveTab("brain").then((ws) => {
+      currentWorkspaceState = ws;
+      renderWorkspaceChrome();
+    }).catch(() => {});
+  });
+
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("keydown", (event: KeyboardEvent) => {
+      const target = event.target as { tagName?: string } | null;
+      const tag = target?.tagName?.toLowerCase() ?? "";
+      if (tag === "input" || tag === "textarea" || tag === "select") {
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === "1") {
+        event.preventDefault();
+        void bridge.workspace?.setActiveTab("organizer").then((ws) => {
+          currentWorkspaceState = ws;
+          renderWorkspaceChrome();
+        }).catch(() => {});
+      } else if ((event.metaKey || event.ctrlKey) && event.key === "2") {
+        event.preventDefault();
+        void bridge.workspace?.setActiveTab("brain").then((ws) => {
+          currentWorkspaceState = ws;
+          renderWorkspaceChrome();
+        }).catch(() => {});
+      }
+    });
+  }
+}
+
+bridge.onStateChanged((nextState) => {
+  render(nextState);
+  renderWorkspaceChrome();
+});
 bridge.onNavigateView((view) => {
   navigateTo(view);
 });
-void bridge.getState().then(render).catch(() => {});
+bridge.workspace?.onStateChanged((ws) => {
+  currentWorkspaceState = ws;
+  renderWorkspaceChrome();
+});
+initWorkspaceChromeEvents();
+void bridge.workspace?.getState().then((ws) => {
+  currentWorkspaceState = ws;
+  renderWorkspaceChrome();
+}).catch(() => {});
+void bridge.getState().then((s) => {
+  render(s);
+  renderWorkspaceChrome();
+}).catch(() => {});

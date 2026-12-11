@@ -977,7 +977,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     await windowController?.open(view);
   });
 
-  await windowController.open({ kind: "overview" });
+  await windowController.open();
 }
 
 const isSmokeMode =
