@@ -95,6 +95,29 @@ for (const appPath of appBundles) {
   assertOk(codesignRes, `codesign --verify ${relApp}`);
   console.log(`codesign verified: ${relApp}`);
 
+  const contactsHelperPath = path.join(
+    appPath,
+    "Contents",
+    "Resources",
+    "native",
+    "mnevie-contacts-helper",
+  );
+  assert.ok(fs.existsSync(contactsHelperPath), `Missing Contacts helper binary: ${contactsHelperPath}`);
+
+  for (const [targetLabel, targetPath] of [
+    [relApp, appPath],
+    [`${relApp}/Contents/Resources/native/mnevie-contacts-helper`, contactsHelperPath],
+  ]) {
+    const entRes = runCmd("codesign", ["-d", "--entitlements", ":-", targetPath]);
+    assertOk(entRes, `codesign --entitlements ${targetLabel}`);
+    const entText = `${entRes.stdout}\n${entRes.stderr}`;
+    assert.ok(
+      entText.includes("com.apple.security.personal-information.addressbook"),
+      `Missing com.apple.security.personal-information.addressbook entitlement on ${targetLabel}`,
+    );
+  }
+  console.log(`addressbook entitlements verified: ${relApp} + mnevie-contacts-helper`);
+
   if (requireNotarization) {
     const staplerRes = runCmd("xcrun", ["stapler", "validate", appPath]);
     assertOk(staplerRes, `xcrun stapler validate ${relApp}`);

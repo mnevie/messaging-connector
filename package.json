@@ -1,6 +1,6 @@
 {
   "name": "mnevie-messaging-connector-monorepo",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "private": true,
   "description": "Mnevie Brain desktop monorepo with configuration-driven Incoming and Outgoing plugin architecture (Apache-2.0).",
   "license": "Apache-2.0",
