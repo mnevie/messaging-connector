@@ -124,7 +124,9 @@ export interface OutgoingConnectorInstance {
    * Optional main-process-only helper returning authenticated Cloud API context
    * (never exposed to renderer IPC / invokeAction).
    */
-  getCloudAuthContext?(): Promise<{ authBaseUrl: string; accessToken: string } | null>;
+  getCloudAuthContext?(
+    options?: { forceRefresh?: boolean },
+  ): Promise<{ authBaseUrl: string; accessToken: string } | null>;
   exportDiagnostics?(): Promise<SanitizedDiagnosticsSnapshot>;
 }
 

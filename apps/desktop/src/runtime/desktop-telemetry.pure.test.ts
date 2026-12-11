@@ -22,7 +22,10 @@ import {
   normalizeDesktopErrorCode,
   startDesktopHostService,
 } from "./desktop-host-service.js";
-import { createDesktopTelemetryClient } from "./desktop-telemetry.js";
+import {
+  createDesktopTelemetryClient,
+  isTransientConnectorHttpError,
+} from "./desktop-telemetry.js";
 import { startDesktopLocalMcpServer } from "./local-mcp-server.js";
 
 const tempDirs: string[] = [];
@@ -363,5 +366,16 @@ describe("Desktop telemetry & sticky typeerror banner fixes (MNE-705)", () => {
     } finally {
       await mcpServer.close();
     }
+  });
+
+  it("classifies transient 5xx and 429 HTTP errors so they are not reported as crashes", () => {
+    expect(isTransientConnectorHttpError({ status: 502, code: "unexpected_response" })).toBe(true);
+    expect(isTransientConnectorHttpError({ status: 503, code: "unexpected_response" })).toBe(true);
+    expect(isTransientConnectorHttpError({ status: 500 })).toBe(true);
+    expect(isTransientConnectorHttpError({ status: 429 })).toBe(true);
+    expect(isTransientConnectorHttpError({ status: 401 })).toBe(false);
+    expect(isTransientConnectorHttpError({ status: 400 })).toBe(false);
+    expect(isTransientConnectorHttpError(new TypeError("boom"))).toBe(false);
+    expect(isTransientConnectorHttpError(null)).toBe(false);
   });
 });

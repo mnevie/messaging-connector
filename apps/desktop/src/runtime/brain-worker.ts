@@ -939,6 +939,9 @@ export function createBrainWorkerController(
         onBrokerRequest: (payload) => {
           void handleBrokerRpcRequest(payload);
         },
+        onAuthRejected: (status, code) => {
+          post({ type: "auth_rejected", status, code });
+        },
         now: nowFn,
       },
     );
@@ -1666,6 +1669,9 @@ export function createBrainWorkerController(
         connectionManager.notifyUpgradeRequired(body);
         publishStatusChanged();
       }
+    },
+    onAuthRejected: (status, code) => {
+      post({ type: "auth_rejected", status, code });
     },
     now: nowFn,
   });

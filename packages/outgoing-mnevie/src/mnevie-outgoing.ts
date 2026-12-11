@@ -1843,7 +1843,9 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
     };
   }
 
-  async getCloudAuthContext(): Promise<{ authBaseUrl: string; accessToken: string } | null> {
+  async getCloudAuthContext(
+    options?: { forceRefresh?: boolean },
+  ): Promise<{ authBaseUrl: string; accessToken: string } | null> {
     if (
       this.stopped ||
       this.sharedWiped ||
@@ -1853,7 +1855,9 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
       return null;
     }
     try {
-      const accessToken = await this.sharedTokenProvider.getAccessToken();
+      const accessToken = options?.forceRefresh
+        ? await this.sharedTokenProvider.forceRefresh()
+        : await this.sharedTokenProvider.getAccessToken();
       if (!accessToken.trim()) {
         return null;
       }

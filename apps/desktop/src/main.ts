@@ -31,7 +31,10 @@ import {
   getPlatformInfo,
   getPlatformKind,
 } from "@mnevie/connector-kit/platform";
-import { createDesktopTelemetryClient } from "./runtime/desktop-telemetry.js";
+import {
+  createDesktopTelemetryClient,
+  isTransientConnectorHttpError,
+} from "./runtime/desktop-telemetry.js";
 import { createPlatformSecretStore } from "./runtime/windows-dpapi-store.js";
 import { EncryptedConnectorStore } from "@mnevie/connector-kit/storage";
 import {
@@ -527,7 +530,8 @@ async function startInteractiveDesktopConnector(): Promise<void> {
   let brainCloudSyncTimer: ReturnType<typeof setInterval> | null = null;
   let telemetryHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let unsubBrainStateChanged: (() => void) | null = null;
-  let triggerBrainCloudSessionSync: (() => void) | null = null;
+  let triggerBrainCloudSessionSync: ((options?: { forceRefresh?: boolean }) => void) | null = null;
+  let lastAuthRejectedSyncAtMs = 0;
 
   app.on("before-quit", (event) => {
     if (shuttingDown) {
@@ -591,6 +595,14 @@ async function startInteractiveDesktopConnector(): Promise<void> {
         if (serviceHandle) {
           void serviceHandle.brain.applyStatus(toBrainRuntimeUiStatus(stats)).catch(() => {});
         }
+      },
+      onAuthRejected: () => {
+        const nowMs = Date.now();
+        if (nowMs - lastAuthRejectedSyncAtMs < 5_000) {
+          return;
+        }
+        lastAuthRejectedSyncAtMs = nowMs;
+        triggerBrainCloudSessionSync?.({ forceRefresh: true });
       },
     },
   });
@@ -800,6 +812,9 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       desktopTelemetry.recordLocalMcpToolCall(event);
     },
     onError: (err) => {
+      if (isTransientConnectorHttpError(err)) {
+        return;
+      }
       void crashReporter.captureException(err).catch(() => {});
     },
   });
@@ -875,11 +890,16 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     });
   };
 
-  const runSyncBrainCloudSession = (): void => {
+  const runSyncBrainCloudSession = (options?: { forceRefresh?: boolean }): void => {
     brainCloudSyncChain = brainCloudSyncChain
       .then(async () => {
         if (shuttingDown) return;
-        const auth = await serviceHandle?.getCloudAuthContext?.();
+        const auth = await serviceHandle?.getCloudAuthContext?.(
+          options?.forceRefresh ? { forceRefresh: true } : undefined,
+        );
+        if (options?.forceRefresh) {
+          lastSyncedToken = null;
+        }
         if (!auth) {
           cachedCloudUserId = null;
           lastSyncedToken = null;
@@ -951,7 +971,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     }
     emitUsageHeartbeat(false);
   });
-  brainCloudSyncTimer = setInterval(runSyncBrainCloudSession, 30 * 60 * 1000);
+  brainCloudSyncTimer = setInterval(runSyncBrainCloudSession, 5 * 60 * 1000);
   brainCloudSyncTimer.unref();
   telemetryHeartbeatTimer = setInterval(() => {
     emitUsageHeartbeat(true);

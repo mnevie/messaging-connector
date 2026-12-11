@@ -400,6 +400,7 @@ export interface BrainInferenceHttpAdapterOptions {
   embeddingDimensions?: 768 | 1536;
   timeoutMs?: number;
   onHttpStatus?: (status: number, body: unknown) => void;
+  onAuthRejected?: (status: 401 | 403, code: string) => void;
   now?: () => number;
 }
 
@@ -418,6 +419,7 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
   private readonly defaultModelProfile?: string;
   private readonly timeoutMs: number;
   private readonly onHttpStatus?: (status: number, body: unknown) => void;
+  private readonly onAuthRejected?: (status: 401 | 403, code: string) => void;
   private readonly now: () => number;
 
   constructor(options: BrainInferenceHttpAdapterOptions) {
@@ -436,6 +438,7 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
     this.dimensions = options.embeddingDimensions ?? 768;
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.onHttpStatus = options.onHttpStatus;
+    this.onAuthRejected = options.onAuthRejected;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -505,6 +508,15 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
       this.onHttpStatus?.(res.status, body);
       const errorCode =
         typeof body?.["error"] === "string" ? body["error"] : `http_${res.status}`;
+      if (
+        res.status === 401 ||
+        (res.status === 403 &&
+          (errorCode === "unauthorized" ||
+            errorCode === "unauthenticated" ||
+            errorCode === "invalid_token"))
+      ) {
+        this.onAuthRejected?.(res.status, errorCode);
+      }
       const message =
         typeof body?.["message"] === "string"
           ? body["message"]
@@ -597,10 +609,15 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
           : {}),
         ...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
         ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
+        ...(request.structuredPlanning !== undefined
+          ? { structuredPlanning: request.structuredPlanning }
+          : {}),
         messages: request.messages.map((m) => ({
           role: m.role,
           content: m.content,
           ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
+          ...(m.name ? { name: m.name } : {}),
+          ...(m.toolCalls && m.toolCalls.length > 0 ? { toolCalls: m.toolCalls } : {}),
         })),
         ...(request.tools && request.tools.length > 0
           ? {

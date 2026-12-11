@@ -296,7 +296,9 @@ export interface DesktopHostServiceHandle {
   readonly shell: ConnectorShell | null;
   readonly adapters: PlatformAdapters | null;
   getUiState(): AppUiState;
-  getCloudAuthContext?: () => Promise<{ authBaseUrl: string; accessToken: string } | null>;
+  getCloudAuthContext?: (
+    options?: { forceRefresh?: boolean },
+  ) => Promise<{ authBaseUrl: string; accessToken: string } | null>;
   onStateChanged(listener: (state: AppUiState) => void): () => void;
   setWindowOpener(opener: (view?: DesktopNavView) => Promise<void> | void): void;
   invokeAction(
@@ -2372,7 +2374,9 @@ export async function startDesktopHostService(
     nodeCommand: process.execPath,
   });
 
-  const resolveCloudAuth = async (): Promise<{
+  const resolveCloudAuth = async (
+    authOptions?: { forceRefresh?: boolean },
+  ): Promise<{
     authBaseUrl: string;
     accessToken: string;
   } | null> => {
@@ -2381,7 +2385,7 @@ export async function startDesktopHostService(
     }
     const mnevieOut = outgoingInstances.get("mnevie");
     if (mnevieOut && typeof mnevieOut.getCloudAuthContext === "function") {
-      return await mnevieOut.getCloudAuthContext();
+      return await mnevieOut.getCloudAuthContext(authOptions);
     }
     return null;
   };
