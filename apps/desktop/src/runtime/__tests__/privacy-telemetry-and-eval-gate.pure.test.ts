@@ -844,7 +844,7 @@ describe("MNE-693 Privacy Telemetry Guards & EvalConsentStore (pure-TS)", () => 
     let currentOptIn = false;
     let currentAccountMode: "accountless" | "signed_in" = "accountless";
     let uiState: AppUiState = {
-      appName: "Messaging Connector",
+      appName: "Mnevie Brain",
       appVersion: "0.1.2",
       platform: "macos",
       updaterStatus: { state: "idle" },

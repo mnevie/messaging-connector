@@ -909,14 +909,26 @@ export class AppleMessagesIncomingInstance implements IncomingConnectorInstance 
     this.emitStateChanged();
   }
 
-  private async syncContactsInternal(opts: { forceEmit?: boolean } = {}): Promise<void> {
+  private async syncContactsInternal(
+    opts: { forceEmit?: boolean; passive?: boolean; explicitRefresh?: boolean } = {},
+  ): Promise<void> {
     if (this.isStoreUnavailable()) {
       return;
     }
     try {
       const onboarding = this.prefsStore.getContactsOnboarding();
       this.contactsSkipped = onboarding.skipped;
-      if (onboarding.skipped) {
+
+      if (opts.passive && (onboarding.skipped || this.contactsStatus === "authorized")) {
+        if (onboarding.skipped && this.contactsStatus !== "skipped") {
+          this.contactsStatus = "skipped";
+          this.contactsCount = 0;
+          this.mapper.setAddressBookContacts([]);
+        }
+        return;
+      }
+
+      if (onboarding.skipped && !opts.explicitRefresh) {
         this.contactsStatus = "skipped";
         this.contactsCount = 0;
         this.mapper.setAddressBookContacts([]);
@@ -926,18 +938,55 @@ export class AppleMessagesIncomingInstance implements IncomingConnectorInstance 
 
       const status = await this.contactsAdapter.getAuthorizationStatus();
       if (this.isStoreUnavailable()) return;
+
+      if (onboarding.skipped && opts.explicitRefresh) {
+        if (status !== "authorized") {
+          this.contactsStatus = "skipped";
+          this.contactsCount = 0;
+          this.mapper.setAddressBookContacts([]);
+          this.emitStateChanged();
+          return;
+        }
+        this.contactsSkipped = false;
+        this.prefsStore.setContactsOnboarding({ skipped: false, lastStatus: "authorized" });
+      }
+
       if (status !== "authorized") {
+        const changed =
+          this.contactsStatus !== status ||
+          this.contactsCount !== 0 ||
+          onboarding.lastStatus !== status;
         this.contactsStatus = status;
         this.contactsCount = 0;
         this.mapper.setAddressBookContacts([]);
         this.prefsStore.setContactsOnboarding({ lastStatus: status });
-        this.emitStateChanged();
+        if (!opts.passive || changed) {
+          this.emitStateChanged();
+        }
         return;
       }
 
       const loaded = await this.contactsAdapter.loadContacts();
       if (this.isStoreUnavailable()) return;
       if (loaded.status !== "authorized") {
+        if (loaded.status === "unavailable") {
+          this.contactsStatus = "authorized";
+          this.contactsSkipped = false;
+          this.prefsStore.setContactsOnboarding({ lastStatus: "authorized", skipped: false });
+          const detail = this.contactsAdapter.getLastErrorDetail?.();
+          this.recordError(
+            Object.assign(
+              new Error(
+                detail
+                  ? `Failed to load Apple Contacts (${detail})`
+                  : "Failed to load Apple Contacts",
+              ),
+              { code: "contacts_fetch_unavailable" },
+            ),
+          );
+          this.emitStateChanged();
+          return;
+        }
         this.contactsStatus = loaded.status;
         this.contactsCount = 0;
         this.mapper.setAddressBookContacts([]);
@@ -946,7 +995,11 @@ export class AppleMessagesIncomingInstance implements IncomingConnectorInstance 
         return;
       }
 
+      if (this.lastError === "contacts_fetch_unavailable") {
+        this.lastError = null;
+      }
       this.contactsStatus = "authorized";
+      this.contactsSkipped = false;
       this.contactsCount = loaded.contacts.length;
       this.prefsStore.setContactsOnboarding({ lastStatus: "authorized", skipped: false });
       this.mapper.setAddressBookContacts(loaded.contacts);
@@ -1231,6 +1284,13 @@ export class AppleMessagesIncomingInstance implements IncomingConnectorInstance 
     }
 
     try {
+      if (!this.contactsSkipped && this.contactsStatus !== "authorized") {
+        await this.syncContactsInternal({ forceEmit: false, passive: true });
+        if (!this.reader || this.isStoreUnavailable() || targetEpoch !== this.sessionEpoch) {
+          return;
+        }
+      }
+
       await this.refreshChatCatalogFromDb(this.shouldEmitEvents());
       if (!this.reader || this.isStoreUnavailable() || targetEpoch !== this.sessionEpoch) {
         return;
@@ -1512,6 +1572,12 @@ export class AppleMessagesIncomingInstance implements IncomingConnectorInstance 
         this.closeReader();
         this.lastError = probe.errorCode;
         this.scheduleFdaReprobe();
+        if (!this.contactsSkipped && this.contactsStatus !== "authorized") {
+          await this.syncContactsInternal({ forceEmit: false, passive: true });
+          if (this.isStoreUnavailable()) {
+            return;
+          }
+        }
         this.emitStateChanged();
         return;
       }
@@ -1572,25 +1638,128 @@ export class AppleMessagesIncomingInstance implements IncomingConnectorInstance 
     }
   }
 
-  private async requestContactsAccessInternal(): Promise<void> {
-    if (this.isStoreUnavailable()) return;
+  private async requestContactsAccessInternal(): Promise<ConnectorActionResult> {
+    if (this.isStoreUnavailable()) {
+      return {
+        ok: false,
+        errorCode: "store_unavailable",
+        errorMessage: "Apple Messages store is unavailable.",
+      };
+    }
     try {
+      const promptedAtIso = new Date(this.now()).toISOString();
+      this.contactsSkipped = false;
+      this.prefsStore.setContactsOnboarding({
+        skipped: false,
+        promptedAtIso,
+      });
+
       const nextStatus = await this.contactsAdapter.requestAccess();
-      if (this.isStoreUnavailable()) return;
+      if (this.isStoreUnavailable()) {
+        return {
+          ok: false,
+          errorCode: "store_unavailable",
+          errorMessage: "Apple Messages store is unavailable.",
+        };
+      }
+
       this.prefsStore.setContactsOnboarding({
         skipped: false,
         lastStatus: nextStatus,
         promptedAtIso: new Date(this.now()).toISOString(),
       });
-      this.contactsSkipped = false;
-      await this.syncContactsInternal();
-      if (this.isStoreUnavailable()) return;
-      if (this.reader) {
-        await this.refreshChatCatalogFromDb(this.shouldEmitEvents());
+
+      if (nextStatus === "authorized") {
+        await this.syncContactsInternal();
+        if (this.isStoreUnavailable()) {
+          return {
+            ok: false,
+            errorCode: "store_unavailable",
+            errorMessage: "Apple Messages store is unavailable.",
+          };
+        }
+        if (this.reader) {
+          await this.refreshChatCatalogFromDb(this.shouldEmitEvents());
+        }
+        this.emitStateChanged();
+        return {
+          ok: true,
+          data: {
+            contactsStatus: this.contactsStatus,
+            contactsCount: this.contactsCount,
+          },
+        };
       }
+
+      if (nextStatus === "denied" || nextStatus === "restricted") {
+        await this.syncContactsInternal();
+        if (this.isStoreUnavailable()) {
+          return {
+            ok: false,
+            errorCode: "store_unavailable",
+            errorMessage: "Apple Messages store is unavailable.",
+          };
+        }
+        await this.ctx.permissions.openSettings("contacts");
+        this.emitStateChanged();
+        return {
+          ok: false,
+          errorCode: "contacts_permission_denied",
+          errorMessage:
+            "Apple Contacts access is denied in macOS System Settings. Enable Mnevie Brain under Privacy & Security → Contacts, then return here.",
+        };
+      }
+
+      await this.syncContactsInternal();
+      if (this.isStoreUnavailable()) {
+        return {
+          ok: false,
+          errorCode: "store_unavailable",
+          errorMessage: "Apple Messages store is unavailable.",
+        };
+      }
+      if (this.contactsStatus === "authorized") {
+        if (this.reader) {
+          await this.refreshChatCatalogFromDb(this.shouldEmitEvents());
+        }
+        this.emitStateChanged();
+        return {
+          ok: true,
+          data: {
+            contactsStatus: this.contactsStatus,
+            contactsCount: this.contactsCount,
+          },
+        };
+      }
+
+      if (nextStatus === "not_determined") {
+        await this.ctx.permissions.openSettings("contacts");
+        this.emitStateChanged();
+        return {
+          ok: false,
+          errorCode: "contacts_not_authorized",
+          errorMessage:
+            "Apple Contacts access was not granted. Enable Mnevie Brain under Privacy & Security → Contacts in macOS System Settings.",
+        };
+      }
+
+      const detail = this.contactsAdapter.getLastErrorDetail?.();
       this.emitStateChanged();
+      return {
+        ok: false,
+        errorCode: "contacts_helper_unavailable",
+        errorMessage: detail
+          ? `Apple Contacts helper is unavailable (${detail}). Check macOS Privacy & Security → Contacts settings.`
+          : "Apple Contacts helper is unavailable on this device.",
+      };
     } catch (err) {
-      if (isDatabaseClosedError(err)) return;
+      if (isDatabaseClosedError(err)) {
+        return {
+          ok: false,
+          errorCode: "store_unavailable",
+          errorMessage: "Apple Messages store is unavailable.",
+        };
+      }
       throw err;
     }
   }
@@ -1690,6 +1859,12 @@ export class AppleMessagesIncomingInstance implements IncomingConnectorInstance 
   private async refreshChatsInternal(): Promise<void> {
     if (this.isStoreUnavailable()) return;
     await this.enqueueOrderedTask(async () => {
+      if (!this.contactsSkipped && this.contactsStatus !== "authorized") {
+        await this.syncContactsInternal({ forceEmit: false, passive: true });
+        if (this.isStoreUnavailable()) {
+          return;
+        }
+      }
       await this.refreshChatCatalogFromDb(this.shouldEmitEvents());
     });
   }
@@ -1884,14 +2059,7 @@ export class AppleMessagesIncomingInstance implements IncomingConnectorInstance 
           return { ok: true, data: { opened } };
         }
         case "request_contacts": {
-          await this.requestContactsAccessInternal();
-          return {
-            ok: true,
-            data: {
-              contactsStatus: this.contactsStatus,
-              contactsCount: this.contactsCount,
-            },
-          };
+          return await this.requestContactsAccessInternal();
         }
         case "open_contacts_settings": {
           const opened = await this.ctx.permissions.openSettings("contacts");
@@ -1902,7 +2070,14 @@ export class AppleMessagesIncomingInstance implements IncomingConnectorInstance 
           return { ok: true, data: { contactsStatus: this.contactsStatus } };
         }
         case "refresh_contacts": {
-          await this.syncContactsInternal({ forceEmit: true });
+          const passive = payload?.["passive"] === true;
+          const forceEmit =
+            typeof payload?.["forceEmit"] === "boolean" ? payload["forceEmit"] : !passive;
+          await this.syncContactsInternal({
+            forceEmit,
+            passive,
+            explicitRefresh: !passive,
+          });
           return {
             ok: true,
             data: {

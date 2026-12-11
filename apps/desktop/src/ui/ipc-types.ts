@@ -1162,6 +1162,17 @@ export interface ConnectorSlotState {
   filterState?: IncomingFilterState | null;
 }
 
+export interface EmailForwardingSummary {
+  signedIn: boolean;
+  enabled: boolean;
+  paused: boolean;
+  status: "active" | "paused" | "disabled" | "not_configured";
+  forwardingAddress: string | null;
+  usedToday: number;
+  dailyCap: number;
+  lastEmailReceivedAt: string | null;
+}
+
 export interface AppUiState {
   appName: string;
   appVersion: string;
@@ -1173,6 +1184,7 @@ export interface AppUiState {
   lastError: string | null;
   brainStatus?: BrainRuntimeUiStatus;
   vaultLifecycle?: VaultLifecycleUiState;
+  emailForwardingSummary?: EmailForwardingSummary | null;
 }
 
 export interface ExportDesktopDiagnosticsResult {

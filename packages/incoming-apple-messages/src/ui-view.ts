@@ -200,6 +200,7 @@ function buildStatusBanners(input: AppleMessagesUiStateInput): UiBlock[] {
   if (
     !input.contactsSkipped &&
     input.contactsStatus !== "authorized" &&
+    input.contactsStatus !== "skipped" &&
     input.contactsStatus !== "unavailable"
   ) {
     banners.push({
@@ -262,7 +263,10 @@ function buildOnboardingSteps(input: AppleMessagesUiStateInput): UiBlock {
     input.fdaStatus === "chat_db_invalid" ||
     !input.schemaSupported;
 
-  const contactsDone = input.contactsStatus === "authorized" || input.contactsSkipped;
+  const contactsDone =
+    input.contactsStatus === "authorized" ||
+    input.contactsSkipped ||
+    input.contactsStatus === "skipped";
   const syncDone = input.status === "connected" && fdaDone;
 
   return {
@@ -504,28 +508,42 @@ export function buildAppleMessagesConnectorSnapshot(
         },
         {
           type: "actions",
-          items: [
-            {
-              actionId: "request_contacts",
-              label: "Request Contacts Access",
-              variant: "primary",
-            },
-            {
-              actionId: "refresh_contacts",
-              label: "Refresh Contacts",
-              variant: "secondary",
-            },
-            {
-              actionId: "open_contacts_settings",
-              label: "Open Contacts Settings",
-              variant: "secondary",
-            },
-            {
-              actionId: "skip_contacts",
-              label: "Skip Contacts",
-              variant: "secondary",
-            },
-          ],
+          items:
+            input.contactsStatus === "authorized"
+              ? [
+                  {
+                    actionId: "refresh_contacts",
+                    label: "Refresh Contacts",
+                    variant: "primary",
+                  },
+                  {
+                    actionId: "open_contacts_settings",
+                    label: "Open Contacts Settings",
+                    variant: "secondary",
+                  },
+                ]
+              : [
+                  {
+                    actionId: "request_contacts",
+                    label: "Request Contacts Access",
+                    variant: "primary",
+                  },
+                  {
+                    actionId: "refresh_contacts",
+                    label: "Refresh Contacts",
+                    variant: "secondary",
+                  },
+                  {
+                    actionId: "open_contacts_settings",
+                    label: "Open Contacts Settings",
+                    variant: "secondary",
+                  },
+                  {
+                    actionId: "skip_contacts",
+                    label: "Skip Contacts",
+                    variant: "secondary",
+                  },
+                ],
         },
       ],
     },

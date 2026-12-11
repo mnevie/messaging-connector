@@ -480,7 +480,7 @@ describe("Persisted Pause Controls & Desktop UI Status (pure-TS)", () => {
 
     const pauseCalls: string[] = [];
     const baseState: AppUiState = {
-      appName: "Messaging Connector",
+      appName: "Mnevie Brain",
       appVersion: "0.1.1",
       platform: "macos",
       updaterStatus: { state: "idle" },

@@ -649,4 +649,200 @@ describe("@mnevie/incoming-apple-messages plugin", () => {
     expect(liveEvents.some((e) => e.sourceEventId === "optin-live-keep")).toBe(true);
     expect(liveEvents.some((e) => e.sourceEventId === "optin-live-drop")).toBe(false);
   });
+
+  it("handles Allow Contacts denial/unavailable errors, automatic TCC re-probe, passive vs explicit refresh, and UI state", async () => {
+    const baseDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-am-contacts-flow-"));
+    tempDirs.push(baseDir);
+    const tempChatDb = createTempChatDbPath("mnevie-am-contacts-db-");
+    cleanups.push(tempChatDb.cleanup);
+    const db = createSyntheticChatDb(tempChatDb.dbPath, "sequoia_15");
+    cleanups.push(() => {
+      db.close();
+    });
+
+    let allowFda = false;
+    let tccStatus: "not_determined" | "denied" | "restricted" | "authorized" | "unavailable" =
+      "denied";
+    let fetchStatusOverride: "authorized" | "unavailable" | null = null;
+    let lastErrorDetail: string | null = null;
+    let getStatusCalls = 0;
+    let loadCalls = 0;
+
+    const macCtx = makeMacContext(path.join(baseDir, "plugin"), {
+      autoStartSync: true,
+      watchChatDb: false,
+      fdaReprobeIntervalMs: 0,
+      pollIntervalMs: 0,
+      resyncIntervalMs: 0,
+      chatDbPath: tempChatDb.dbPath,
+      checkFullDiskAccessImpl: () =>
+        allowFda
+          ? { ok: true, status: "granted" }
+          : {
+              ok: false,
+              status: "full_disk_access_denied",
+              errorCode: "full_disk_access_denied",
+              settingsUrl:
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+              message: "Denied",
+            },
+      contactsAdapter: {
+        getAuthorizationStatus: async () => {
+          getStatusCalls += 1;
+          return tccStatus;
+        },
+        requestAccess: async () => tccStatus,
+        loadContacts: async () => {
+          loadCalls += 1;
+          const effStatus = fetchStatusOverride ?? tccStatus;
+          return {
+            status: effStatus,
+            contacts:
+              effStatus === "authorized"
+                ? [{ externalId: "c1", displayName: "Alex Rivera", phones: ["+15552345678"], emails: [] }]
+                : [],
+          };
+        },
+        getSettingsUrl: () =>
+          "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts",
+        getLastErrorDetail: () => lastErrorDetail,
+      },
+    });
+    cleanups.push(macCtx.cleanup);
+
+    const instance = await appleMessagesIncomingPlugin.create(macCtx.context);
+    cleanups.push(() => instance.stop());
+
+    await instance.start();
+
+    // 1. Clicking Allow Contacts when denied opens Contacts Settings and returns actionable error
+    const deniedRes = await instance.invokeAction("request_contacts");
+    expect(deniedRes.ok).toBe(false);
+    expect(deniedRes.errorCode).toBe("contacts_permission_denied");
+    expect(macCtx.openSettingsCalls).toEqual(["contacts"]);
+
+    // 2. Clicking Allow Contacts when not_determined opens Contacts Settings and returns contacts_not_authorized
+    tccStatus = "not_determined";
+    const notDetRes = await instance.invokeAction("request_contacts");
+    expect(notDetRes.ok).toBe(false);
+    expect(notDetRes.errorCode).toBe("contacts_not_authorized");
+    expect(macCtx.openSettingsCalls).toEqual(["contacts", "contacts"]);
+
+    // 3. Clicking Allow Contacts when helper unavailable surfaces structured error detail
+    tccStatus = "unavailable";
+    lastErrorDetail = "helper_crashed";
+    const unavailRes = await instance.invokeAction("request_contacts");
+    expect(unavailRes.ok).toBe(false);
+    expect(unavailRes.errorCode).toBe("contacts_helper_unavailable");
+    expect(unavailRes.errorMessage).toContain("helper_crashed");
+    lastErrorDetail = null;
+
+    // 4. Even while FDA is denied, probe_fda re-probes Contacts and picks up granted TCC
+    tccStatus = "authorized";
+    await instance.invokeAction("probe_fda");
+    let snap = assertValidConnectorSnapshot(instance.getSnapshot());
+    let statusSection = snap.uiView.sections.find((s) => s.id === "status")!;
+    const contactsSection = snap.uiView.sections.find((s) => s.id === "contacts")!;
+    expect(
+      statusSection.blocks.some(
+        (b) => b.type === "banner" && b.title === "Optional: Connect Apple Contacts",
+      ),
+    ).toBe(false);
+    const stepsBlock = statusSection.blocks.find((b) => b.type === "steps")!;
+    if (stepsBlock.type === "steps") {
+      const step2 = stepsBlock.items.find((i) => i.id === "contacts")!;
+      expect(step2.status).toBe("done");
+      expect(step2.actions).toBeUndefined();
+    }
+    const contactsMetrics = contactsSection.blocks.find((b) => b.type === "metrics")!;
+    if (contactsMetrics.type === "metrics") {
+      expect(contactsMetrics.items.find((m) => m.label === "Contacts Permission")?.value).toBe(
+        "Authorized",
+      );
+      expect(contactsMetrics.items.find((m) => m.label === "Loaded Contacts")?.value).toBe("1");
+    }
+    const contactsActions = contactsSection.blocks.find((b) => b.type === "actions")!;
+    if (contactsActions.type === "actions") {
+      expect(contactsActions.items).toEqual([
+        { actionId: "refresh_contacts", label: "Refresh Contacts", variant: "primary" },
+        { actionId: "open_contacts_settings", label: "Open Contacts Settings", variant: "secondary" },
+      ]);
+    }
+
+    // 5. Passive refresh_contacts short-circuits when already authorized
+    const statusCallsBeforePassive = getStatusCalls;
+    const loadCallsBeforePassive = loadCalls;
+    const passiveAuthRes = await instance.invokeAction("refresh_contacts", {
+      passive: true,
+      forceEmit: false,
+    });
+    expect(passiveAuthRes).toEqual({
+      ok: true,
+      data: { contactsStatus: "authorized", contactsCount: 1 },
+    });
+    expect(getStatusCalls).toBe(statusCallsBeforePassive);
+    expect(loadCalls).toBe(loadCallsBeforePassive);
+
+    // 6. Grant FDA and test transient --fetch unavailable preserves authorized & Step 2 done
+    allowFda = true;
+    await instance.invokeAction("probe_fda");
+    fetchStatusOverride = "unavailable";
+    lastErrorDetail = "helper_timeout";
+    await instance.invokeAction("refresh_contacts");
+    snap = assertValidConnectorSnapshot(instance.getSnapshot());
+    statusSection = snap.uiView.sections.find((s) => s.id === "status")!;
+    expect(
+      statusSection.blocks.some(
+        (b) => b.type === "banner" && b.title === "Optional: Connect Apple Contacts",
+      ),
+    ).toBe(false);
+    const stepsAfterTransient = statusSection.blocks.find((b) => b.type === "steps")!;
+    if (stepsAfterTransient.type === "steps") {
+      expect(stepsAfterTransient.items.find((i) => i.id === "contacts")?.status).toBe("done");
+    }
+    fetchStatusOverride = null;
+    lastErrorDetail = null;
+
+    // 7. Skip contacts -> passive refresh short-circuits, explicit refresh_contacts recovers if TCC is authorized
+    await instance.invokeAction("skip_contacts");
+    const statusCallsWhileSkipped = getStatusCalls;
+    const passiveSkippedRes = await instance.invokeAction("refresh_contacts", {
+      passive: true,
+      forceEmit: false,
+    });
+    expect(passiveSkippedRes).toEqual({
+      ok: true,
+      data: { contactsStatus: "skipped", contactsCount: 0 },
+    });
+    expect(getStatusCalls).toBe(statusCallsWhileSkipped);
+
+    const explicitRecoveryRes = await instance.invokeAction("refresh_contacts");
+    expect(explicitRecoveryRes).toEqual({
+      ok: true,
+      data: { contactsStatus: "authorized", contactsCount: 1 },
+    });
+
+    // 8. Automatic TCC re-probe during sync_now picks up external Contacts permission grant
+    tccStatus = "not_determined";
+    await instance.invokeAction("refresh_contacts");
+    expect(
+      assertValidConnectorSnapshot(instance.getSnapshot())
+        .uiView.sections.find((s) => s.id === "status")!
+        .blocks.some((b) => b.type === "banner" && b.title === "Optional: Connect Apple Contacts"),
+    ).toBe(true);
+
+    tccStatus = "authorized";
+    await instance.invokeAction("sync_now");
+    snap = assertValidConnectorSnapshot(instance.getSnapshot());
+    statusSection = snap.uiView.sections.find((s) => s.id === "status")!;
+    expect(
+      statusSection.blocks.some(
+        (b) => b.type === "banner" && b.title === "Optional: Connect Apple Contacts",
+      ),
+    ).toBe(false);
+    const stepsAfterSync = statusSection.blocks.find((b) => b.type === "steps")!;
+    if (stepsAfterSync.type === "steps") {
+      expect(stepsAfterSync.items.find((i) => i.id === "contacts")?.status).toBe("done");
+    }
+  });
 });

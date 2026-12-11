@@ -179,7 +179,7 @@ describe("renderer scroll preservation", () => {
     };
 
     const sampleState: AppUiState = {
-      appName: "Messaging Connector",
+      appName: "Mnevie Brain",
       appVersion: "0.1.0",
       platform: "macos",
       updaterStatus: { state: "idle" },

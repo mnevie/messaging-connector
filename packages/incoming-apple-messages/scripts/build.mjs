@@ -26,7 +26,11 @@ if (res.status !== 0) {
 const distNativeDir = path.join(distDir, "native");
 fs.mkdirSync(distNativeDir, { recursive: true });
 const swiftHelperSrc = path.join(root, "native", "contacts-helper", "ContactsHelper.swift");
+const infoPlistPath = path.join(root, "native", "contacts-helper", "Info.plist");
 if (platformKind === "macos" && fs.existsSync(swiftHelperSrc)) {
+  if (!fs.existsSync(infoPlistPath)) {
+    throw new Error(`Missing Contacts helper Info.plist at ${infoPlistPath}`);
+  }
   const outBin = path.join(distNativeDir, "mnevie-contacts-helper");
   const swiftRes = spawnSync(
     "swiftc",
@@ -38,6 +42,14 @@ if (platformKind === "macos" && fs.existsSync(swiftHelperSrc)) {
       "Contacts",
       "-framework",
       "Foundation",
+      "-Xlinker",
+      "-sectcreate",
+      "-Xlinker",
+      "__TEXT",
+      "-Xlinker",
+      "__info_plist",
+      "-Xlinker",
+      infoPlistPath,
       swiftHelperSrc,
       "-o",
       outBin,

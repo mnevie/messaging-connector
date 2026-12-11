@@ -3,7 +3,14 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, dialog, powerMonitor } from "electron";
+import {
+  app,
+  autoUpdater as nativeElectronAutoUpdater,
+  BrowserWindow,
+  dialog,
+  Menu,
+  powerMonitor,
+} from "electron";
 import {
   VAULT_CAPTURE_IPC_CHANNEL,
   type VaultCaptureRequest,
@@ -24,6 +31,7 @@ import {
 import { createContentFreeCrashReporter } from "@mnevie/connector-kit/diagnostics";
 import {
   SecretStoreUnavailableError,
+  configureElectronUserDataPath,
   createDirectoryAppPaths,
   createElectronAppPaths,
   createInMemorySecretStore,
@@ -54,9 +62,11 @@ import {
   DESKTOP_CONNECTOR_APP_ID,
   DESKTOP_CONNECTOR_APP_NAME,
   DESKTOP_CONNECTOR_VERSION,
+  createQuitLifecycleController,
   startDesktopHostService,
   type DesktopHostServiceHandle,
 } from "./runtime/desktop-host-service.js";
+import { buildApplicationMenuTemplate } from "./ui/app-menu.js";
 import {
   CONTROL_WINDOW_WEB_PREFERENCES,
   createControlWindowController,
@@ -453,9 +463,9 @@ async function startInteractiveDesktopConnector(): Promise<void> {
   let brainHost: BrainWorkerHost | null = null;
   let closeCapturePort: (() => void) | null = null;
   let windowController: ReturnType<typeof createControlWindowController> | null = null;
-  let shuttingDown = false;
   let onBatteryListener: (() => void) | null = null;
   let onAcListener: (() => void) | null = null;
+  let onBeforeQuitForUpdateNative: (() => void) | null = null;
 
   let cachedCloudUserId: string | null = null;
   const platformInfo = getPlatformInfo();
@@ -523,6 +533,29 @@ async function startInteractiveDesktopConnector(): Promise<void> {
   await app.whenReady();
   app.setAppUserModelId(DESKTOP_CONNECTOR_APP_ID);
 
+  // Preserve pre-rename (0.2.5) userData directory before setting app display name to "Mnevie Brain".
+  const legacyAppPaths = createElectronAppPaths(app, "messaging-connector");
+  const legacyUserDataDir = path.dirname(legacyAppPaths.baseDir);
+  app.setName(DESKTOP_CONNECTOR_APP_NAME);
+  configureElectronUserDataPath(legacyUserDataDir, app);
+
+  if (typeof app.setAboutPanelOptions === "function") {
+    app.setAboutPanelOptions({
+      applicationName: DESKTOP_CONNECTOR_APP_NAME,
+      applicationVersion: DESKTOP_CONNECTOR_VERSION,
+    });
+  }
+  if (
+    typeof Menu?.buildFromTemplate === "function" &&
+    typeof Menu?.setApplicationMenu === "function"
+  ) {
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate(
+        buildApplicationMenuTemplate(DESKTOP_CONNECTOR_APP_NAME, platformInfo.kind),
+      ),
+    );
+  }
+
   app.on("window-all-closed", () => {
     // Keep menu bar / tray app running in the background.
   });
@@ -533,45 +566,73 @@ async function startInteractiveDesktopConnector(): Promise<void> {
   let triggerBrainCloudSessionSync: ((options?: { forceRefresh?: boolean }) => void) | null = null;
   let lastAuthRejectedSyncAtMs = 0;
 
-  app.on("before-quit", (event) => {
-    if (shuttingDown) {
-      return;
-    }
-    event.preventDefault();
-    shuttingDown = true;
-    windowController?.closeForQuit();
-    void (async () => {
-      try {
-        if (brainCloudSyncTimer) {
-          clearInterval(brainCloudSyncTimer);
-          brainCloudSyncTimer = null;
-        }
-        if (telemetryHeartbeatTimer) {
-          clearInterval(telemetryHeartbeatTimer);
-          telemetryHeartbeatTimer = null;
-        }
-        if (unsubBrainStateChanged) {
-          unsubBrainStateChanged();
-          unsubBrainStateChanged = null;
-        }
-        await desktopTelemetry.flush().catch(() => {});
-        desktopTelemetry.dispose();
-        if (onBatteryListener) {
-          powerMonitor.off("on-battery", onBatteryListener);
-          onBatteryListener = null;
-        }
-        if (onAcListener) {
-          powerMonitor.off("on-ac", onAcListener);
-          onAcListener = null;
-        }
-        await serviceHandle?.stop();
-        closeCapturePort?.();
-        await brainHost?.stop();
-        windowController?.dispose();
-      } finally {
-        app.exit(0);
+  const quitController = createQuitLifecycleController({
+    cleanupTimeoutMs: 8_000,
+    appQuit: () => app.quit(),
+    appExit: (code) => app.exit(code),
+    performCleanup: async () => {
+      windowController?.closeForQuit();
+      if (brainCloudSyncTimer) {
+        clearInterval(brainCloudSyncTimer);
+        brainCloudSyncTimer = null;
       }
-    })();
+      if (telemetryHeartbeatTimer) {
+        clearInterval(telemetryHeartbeatTimer);
+        telemetryHeartbeatTimer = null;
+      }
+      if (unsubBrainStateChanged) {
+        unsubBrainStateChanged();
+        unsubBrainStateChanged = null;
+      }
+      if (onBeforeQuitForUpdateNative) {
+        const nativeUpdater = nativeElectronAutoUpdater as unknown as {
+          off?: (event: string, listener: () => void) => void;
+          removeListener?: (event: string, listener: () => void) => void;
+        };
+        if (typeof nativeUpdater?.off === "function") {
+          nativeUpdater.off("before-quit-for-update", onBeforeQuitForUpdateNative);
+        } else if (typeof nativeUpdater?.removeListener === "function") {
+          nativeUpdater.removeListener("before-quit-for-update", onBeforeQuitForUpdateNative);
+        }
+        onBeforeQuitForUpdateNative = null;
+      }
+      if (onBatteryListener) {
+        powerMonitor.off("on-battery", onBatteryListener);
+        onBatteryListener = null;
+      }
+      if (onAcListener) {
+        powerMonitor.off("on-ac", onAcListener);
+        onAcListener = null;
+      }
+      await Promise.race([
+        desktopTelemetry.flush().catch(() => {}),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 1_500);
+          if (typeof (t as { unref?: () => void }).unref === "function") {
+            (t as { unref: () => void }).unref();
+          }
+        }),
+      ]);
+      desktopTelemetry.dispose();
+      await serviceHandle?.stop();
+      closeCapturePort?.();
+      await brainHost?.stop();
+      windowController?.dispose();
+    },
+  });
+
+  if (typeof nativeElectronAutoUpdater?.on === "function") {
+    onBeforeQuitForUpdateNative = () => {
+      windowController?.prepareForQuit();
+    };
+    nativeElectronAutoUpdater.on("before-quit-for-update", onBeforeQuitForUpdateNative);
+  }
+
+  app.on("before-quit", (event) => {
+    quitController.handleBeforeQuit(event);
+  });
+  app.once("quit", () => {
+    quitController.markQuit();
   });
 
   const initialOnBattery =
@@ -683,6 +744,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     ? Number.parseInt(process.env.MNEVIE_LOCAL_MCP_PORT.trim(), 10)
     : undefined;
   serviceHandle = await startDesktopHostService({
+    onBeforeQuitForUpdate: () => quitController.prepareForUpdateInstall(),
     localMcpPort:
       requestedLocalMcpPort !== undefined && Number.isFinite(requestedLocalMcpPort)
         ? requestedLocalMcpPort
@@ -844,7 +906,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
   let brainCloudSyncChain: Promise<void> = Promise.resolve();
 
   const emitUsageHeartbeat = (force = false): void => {
-    if (!serviceHandle || !cachedCloudUserId || shuttingDown) {
+    if (!serviceHandle || !cachedCloudUserId || quitController.getPhase() !== "running") {
       return;
     }
     const uiState = serviceHandle.getUiState();
@@ -893,7 +955,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
   const runSyncBrainCloudSession = (options?: { forceRefresh?: boolean }): void => {
     brainCloudSyncChain = brainCloudSyncChain
       .then(async () => {
-        if (shuttingDown) return;
+        if (quitController.getPhase() !== "running") return;
         const auth = await serviceHandle?.getCloudAuthContext?.(
           options?.forceRefresh ? { forceRefresh: true } : undefined,
         );

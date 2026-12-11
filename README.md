@@ -1,4 +1,4 @@
-# Messaging Connector
+# Mnevie Brain
 
 Unified open-source Electron desktop application for [mnevie.com](https://mnevie.com) built on a configuration-driven **Incoming / Outgoing** plugin architecture:
 
@@ -21,7 +21,7 @@ Unified open-source Electron desktop application for [mnevie.com](https://mnevie
 
 ## Authoring a New Connector (Muse / Custom Sinks)
 
-New incoming sources and outgoing destinations (such as Muse or custom sinks) plug into Messaging Connector without modifying `DesktopHostService`, `ConnectorRouter`, IPC bridges, or `renderer.ts`.
+New incoming sources and outgoing destinations (such as Muse or custom sinks) plug into Mnevie Brain without modifying `DesktopHostService`, `ConnectorRouter`, IPC bridges, or `renderer.ts`.
 
 ### 1. Implement `OutgoingConnectorPlugin`
 

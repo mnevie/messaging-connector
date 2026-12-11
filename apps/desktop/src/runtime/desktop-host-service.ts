@@ -86,6 +86,7 @@ import type {
   EmailForwardingActionResult,
   EmailForwardingEnableInput,
   EmailForwardingQuarantineSummary,
+  EmailForwardingSummary,
   EmailForwardingUiState,
   EmailForwardingUpdateInput,
   EvalParticipationActionResult,
@@ -146,7 +147,7 @@ import { VaultBindingManager } from "./vault-binding-manager.js";
 
 export const DESKTOP_CONNECTOR_APP_NAME = "Mnevie Brain" as const;
 export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as const;
-export const DESKTOP_CONNECTOR_VERSION = "0.2.5" as const;
+export const DESKTOP_CONNECTOR_VERSION = "0.2.6" as const;
 export const DEFAULT_DESKTOP_UPDATE_FEED_URL =
   "https://github.com/mnevie/messaging-connector/releases/latest/download" as const;
 export const DESTINATION_CONFIG_SECRET_PREFIX = "config:" as const;
@@ -262,6 +263,7 @@ export interface DesktopHostServiceOptions {
     paths: AppPaths,
   ) => SecretStore;
   onOpenControlWindow?: (view?: DesktopNavView) => Promise<void> | void;
+  onBeforeQuitForUpdate?: () => Promise<void> | void;
   onPauseModeRequested?: (mode: BrainPauseMode) => Promise<void> | void;
   onError?: (err: unknown) => void;
   shutdownTimeoutMs?: number;
@@ -337,7 +339,7 @@ export interface DesktopHostServiceHandle {
   };
   checkForUpdates(): Promise<AppUiState>;
   downloadAndInstallUpdate(): Promise<AppUiState>;
-  quitAndInstallUpdate(): void;
+  quitAndInstallUpdate(): Promise<void>;
   dismissLastError(): Promise<AppUiState>;
   exportDiagnostics(scope?: DesktopDiagnosticsScope): Promise<ExportDesktopDiagnosticsResult>;
   vaultLifecycle: {
@@ -510,6 +512,249 @@ function createFallbackNonElectronAdapters(
   };
 }
 
+export type QuitPhase = "running" | "cleaning_up" | "ready_to_quit";
+
+export interface QuitLifecycleController {
+  getPhase(): QuitPhase;
+  isPendingUpdateInstall(): boolean;
+  prepareForUpdateInstall(): Promise<void>;
+  handleBeforeQuit(event: { preventDefault(): void }): void;
+  markQuit(): void;
+  cleanup(): Promise<void>;
+}
+
+export function createQuitLifecycleController(options: {
+  performCleanup: () => Promise<void>;
+  appQuit: () => void;
+  appExit: (code: number) => void;
+  cleanupTimeoutMs?: number;
+  normalQuitWatchdogMs?: number;
+}): QuitLifecycleController {
+  let phase: QuitPhase = "running";
+  let pendingUpdateInstall = false;
+  let cleanupPromise: Promise<void> | null = null;
+  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  const cleanupTimeoutMs = Math.max(1_000, options.cleanupTimeoutMs ?? 8_000);
+  const watchdogMs = options.normalQuitWatchdogMs ?? 2_000;
+
+  const clearWatchdog = (): void => {
+    if (watchdogTimer !== null) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
+
+  const runCleanup = (): Promise<void> => {
+    if (cleanupPromise) {
+      return cleanupPromise;
+    }
+    phase = "cleaning_up";
+    cleanupPromise = withBoundedTimeout(
+      (async () => {
+        await options.performCleanup();
+      })(),
+      cleanupTimeoutMs,
+    )
+      .catch(() => {})
+      .finally(() => {
+        phase = "ready_to_quit";
+      });
+    return cleanupPromise;
+  };
+
+  return {
+    getPhase: () => phase,
+    isPendingUpdateInstall: () => pendingUpdateInstall,
+    prepareForUpdateInstall: async () => {
+      pendingUpdateInstall = true;
+      clearWatchdog();
+      await runCleanup();
+    },
+    handleBeforeQuit: (event) => {
+      if (phase === "ready_to_quit") {
+        return;
+      }
+      event.preventDefault();
+      if (phase === "cleaning_up") {
+        return;
+      }
+      void runCleanup().finally(() => {
+        options.appQuit();
+        if (!pendingUpdateInstall && watchdogMs > 0) {
+          clearWatchdog();
+          watchdogTimer = setTimeout(() => {
+            watchdogTimer = null;
+            options.appExit(0);
+          }, watchdogMs);
+          if (typeof (watchdogTimer as { unref?: () => void }).unref === "function") {
+            (watchdogTimer as { unref: () => void }).unref();
+          }
+        }
+      });
+    },
+    markQuit: clearWatchdog,
+    cleanup: runCleanup,
+  };
+}
+
+interface NativeMacUpdaterLike {
+  on(event: "update-downloaded" | "error", listener: (...args: unknown[]) => void): unknown;
+  removeListener?(
+    event: "update-downloaded" | "error",
+    listener: (...args: unknown[]) => void,
+  ): unknown;
+  off?(event: "update-downloaded" | "error", listener: (...args: unknown[]) => void): unknown;
+  checkForUpdates?(): void;
+}
+
+export interface MacUpdaterLike extends ElectronUpdaterLike {
+  squirrelDownloadedUpdate: boolean;
+  autoInstallOnAppQuit?: boolean;
+  nativeUpdater: NativeMacUpdaterLike;
+}
+
+export interface WrappedElectronUpdater extends ElectronUpdaterLike {
+  quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): Promise<void>;
+  getInFlightQuitAndInstall(): Promise<void> | null;
+}
+
+function isMacUpdaterLike(updater: ElectronUpdaterLike): updater is MacUpdaterLike {
+  const candidate = updater as unknown as Record<string, unknown>;
+  return (
+    "squirrelDownloadedUpdate" in candidate &&
+    typeof candidate["nativeUpdater"] === "object" &&
+    candidate["nativeUpdater"] !== null &&
+    typeof (candidate["nativeUpdater"] as { on?: unknown }).on === "function"
+  );
+}
+
+function detachUpdaterListener(
+  emitter: NativeMacUpdaterLike,
+  event: "update-downloaded" | "error",
+  listener: (...args: unknown[]) => void,
+): void {
+  if (typeof emitter.removeListener === "function") {
+    emitter.removeListener(event, listener);
+  } else if (typeof emitter.off === "function") {
+    emitter.off(event, listener);
+  }
+}
+
+function waitForMacSquirrelUpdateDownloaded(
+  updater: MacUpdaterLike,
+  timeoutMs: number,
+): Promise<void> {
+  if (updater.squirrelDownloadedUpdate === true) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      detachUpdaterListener(updater.nativeUpdater, "update-downloaded", onDownloaded);
+      detachUpdaterListener(updater.nativeUpdater, "error", onError);
+    };
+
+    const onDownloaded = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const onError = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err ?? "macOS update error")));
+    };
+
+    updater.nativeUpdater.on("update-downloaded", onDownloaded);
+    updater.nativeUpdater.on("error", onError);
+
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Timed out waiting for macOS update extraction to complete."));
+    }, Math.max(1, timeoutMs));
+    if (typeof (timer as { unref?: () => void }).unref === "function") {
+      (timer as { unref: () => void }).unref();
+    }
+
+    if (updater.autoInstallOnAppQuit === false) {
+      try {
+        updater.nativeUpdater.checkForUpdates?.();
+      } catch (err) {
+        onError(err);
+      }
+    }
+  });
+}
+
+export function wrapUpdaterWithBeforeQuitHook<T extends ElectronUpdaterLike>(
+  updater: T,
+  onBeforeQuitForUpdate?: () => Promise<void> | void,
+  onInstallError?: (err: unknown) => void,
+  options?: { macDownloadTimeoutMs?: number },
+): T & WrappedElectronUpdater {
+  const origQuitAndInstall = updater.quitAndInstall.bind(updater);
+  let inFlightPromise: Promise<void> | null = null;
+  let inFlightToken: symbol | null = null;
+  const macDownloadTimeoutMs = options?.macDownloadTimeoutMs ?? 30_000;
+
+  const wrappedQuitAndInstall = (
+    isSilent?: boolean,
+    isForceRunAfter?: boolean,
+  ): Promise<void> => {
+    if (inFlightPromise) {
+      return inFlightPromise;
+    }
+    const token = Symbol("quitAndInstall");
+    inFlightToken = token;
+    const run = (async () => {
+      try {
+        if (isMacUpdaterLike(updater) && updater.squirrelDownloadedUpdate !== true) {
+          await waitForMacSquirrelUpdateDownloaded(updater, macDownloadTimeoutMs);
+        }
+        await onBeforeQuitForUpdate?.();
+        await Promise.resolve(origQuitAndInstall(isSilent, isForceRunAfter));
+      } catch (err) {
+        onInstallError?.(err);
+        throw err;
+      } finally {
+        if (inFlightToken === token) {
+          inFlightToken = null;
+          inFlightPromise = null;
+        }
+      }
+    })();
+    inFlightPromise = run;
+    return run;
+  };
+
+  return new Proxy(updater, {
+    get(target, prop) {
+      if (prop === "quitAndInstall") {
+        return wrappedQuitAndInstall;
+      }
+      if (prop === "getInFlightQuitAndInstall") {
+        return () => inFlightPromise;
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value, target);
+    },
+  }) as T & WrappedElectronUpdater;
+}
+
 export async function loadElectronAutoUpdater(
   importer: () => Promise<unknown> = () => import("electron-updater"),
 ): Promise<ElectronUpdaterLike> {
@@ -530,15 +775,47 @@ export function createDesktopAutoUpdaterAdapter(options: {
   expectedPublishers?: readonly string[];
   expectedTeamIds?: readonly string[];
   updaterLoader?: () => Promise<ElectronUpdaterLike>;
+  onBeforeQuitForUpdate?: () => Promise<void> | void;
+  onInstallError?: (err: unknown) => void;
+  macDownloadTimeoutMs?: number;
 }): ElectronAutoUpdaterAdapter {
   const feedUrl = resolveUpdateFeedUrl(options.feedUrl);
-  return new ElectronAutoUpdaterAdapter({
+  const baseLoader = options.updaterLoader ?? loadElectronAutoUpdater;
+  let wrappedUpdater: (ElectronUpdaterLike & WrappedElectronUpdater) | null = null;
+
+  const adapter = new ElectronAutoUpdaterAdapter({
     currentVersion: options.currentVersion,
     feedUrl,
     expectedPublishers: options.expectedPublishers,
     expectedTeamIds: options.expectedTeamIds,
-    updaterLoader: options.updaterLoader ?? loadElectronAutoUpdater,
+    updaterLoader: async () => {
+      const rawUpdater = await baseLoader();
+      wrappedUpdater = wrapUpdaterWithBeforeQuitHook(
+        rawUpdater,
+        options.onBeforeQuitForUpdate,
+        options.onInstallError,
+        { macDownloadTimeoutMs: options.macDownloadTimeoutMs },
+      );
+      return wrappedUpdater;
+    },
   });
+
+  const origDownloadAndInstall = adapter.downloadAndInstall.bind(adapter);
+  adapter.downloadAndInstall = async () => {
+    await origDownloadAndInstall();
+    const pending = wrappedUpdater?.getInFlightQuitAndInstall();
+    if (pending) {
+      await pending;
+    }
+  };
+
+  const origQuitAndInstall = adapter.quitAndInstall.bind(adapter);
+  adapter.quitAndInstall = (() => {
+    origQuitAndInstall();
+    return wrappedUpdater?.getInFlightQuitAndInstall() ?? Promise.resolve();
+  }) as unknown as ElectronAutoUpdaterAdapter["quitAndInstall"];
+
+  return adapter;
 }
 
 function mapConnectorStatusToShellStatus(status: ConnectorStatus): ConnectorShellStatus {
@@ -795,6 +1072,7 @@ export async function startDesktopHostService(
     await whenElectronReady();
   }
 
+  let onUpdaterInstallErrorRef: ((err: unknown) => void) | null = null;
   let adapters: PlatformAdapters;
   if (options.adapters) {
     adapters = options.adapters;
@@ -815,6 +1093,10 @@ export async function startDesktopHostService(
       feedUrl,
       expectedPublishers: options.expectedUpdatePublishers,
       expectedTeamIds: options.expectedUpdateTeamIds,
+      onBeforeQuitForUpdate: options.onBeforeQuitForUpdate,
+      onInstallError: (err) => {
+        onUpdaterInstallErrorRef?.(err);
+      },
     });
     adapters =
       platformKind === "windows"
@@ -900,6 +1182,30 @@ export async function startDesktopHostService(
     };
   };
   let cachedVaultLifecycle: VaultLifecycleUiState = buildFallbackVaultLifecycle();
+  let cachedEmailForwardingSummary: EmailForwardingSummary | null = null;
+  let lastMnevieStatus: ConnectorStatus | null = null;
+  let refreshEmailForwardingSummary: (() => Promise<void>) | null = null;
+  const clearEmailForwardingSummary = (): void => {
+    cachedEmailForwardingSummary = null;
+    if (brainStatus.emailQuota !== null) {
+      brainStatus = { ...brainStatus, emailQuota: null };
+    }
+  };
+  const handleOutgoingStatusChange = (
+    connectorId: string,
+    snapshotStatus: ConnectorStatus,
+  ): void => {
+    if (connectorId !== "mnevie") {
+      return;
+    }
+    const prev = lastMnevieStatus;
+    lastMnevieStatus = snapshotStatus;
+    if (prev !== null && prev !== "connected" && snapshotStatus === "connected") {
+      void refreshEmailForwardingSummary?.().catch(() => {});
+    } else if (prev === "connected" && snapshotStatus !== "connected") {
+      clearEmailForwardingSummary();
+    }
+  };
   if (options.vaultLifecycleBridge) {
     void options.vaultLifecycleBridge
       .getState()
@@ -994,6 +1300,9 @@ export async function startDesktopHostService(
       ...(brainStatus.shadowParity ? { shadowParity: { ...brainStatus.shadowParity } } : {}),
     },
     vaultLifecycle: cachedVaultLifecycle,
+    emailForwardingSummary: cachedEmailForwardingSummary
+      ? { ...cachedEmailForwardingSummary }
+      : null,
   });
 
   const emitState = (): void => {
@@ -1039,6 +1348,26 @@ export async function startDesktopHostService(
     }
   };
 
+  onUpdaterInstallErrorRef = (err: unknown) => {
+    if (stopped) {
+      return;
+    }
+    const code = normalizeDesktopErrorCode(err);
+    lastError = code;
+    lastErrorSource = "updater:install";
+    updaterStatus = {
+      state: "error",
+      errorCode: code,
+      message: err instanceof Error ? err.message : "Update installation failed.",
+    };
+    options.onTelemetryError?.({
+      connectorId: "updater",
+      action: "quit_and_install",
+      errorCode: code,
+    });
+    emitState();
+  };
+
   const invokeAction = async (
     direction: ConnectorDirection,
     connectorId: string,
@@ -1049,7 +1378,7 @@ export async function startDesktopHostService(
       return {
         ok: false,
         errorCode: "host_stopped",
-        errorMessage: "Messaging Connector host has stopped.",
+        errorMessage: `${appName} host has stopped.`,
       };
     }
     const instance =
@@ -1221,7 +1550,7 @@ export async function startDesktopHostService(
       invokeAction: async () => ({
         ok: false,
         errorCode: "instance_lock_not_acquired",
-        errorMessage: "Messaging Connector instance lock not acquired.",
+        errorMessage: `${appName} instance lock not acquired.`,
       }),
       filters: {
         setMode: async () => getUiState(),
@@ -1238,24 +1567,24 @@ export async function startDesktopHostService(
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
       },
       externalAssistants: {
         getState: async () => ({
           assistants: [],
           lastSyncedAtIso: null,
-          syncError: "Messaging Connector instance lock not acquired.",
+          syncError: `${appName} instance lock not acquired.`,
         }),
         discover: async () => ({
           assistants: [],
           lastSyncedAtIso: null,
-          syncError: "Messaging Connector instance lock not acquired.",
+          syncError: `${appName} instance lock not acquired.`,
         }),
         setApproval: async () => ({
           assistants: [],
           lastSyncedAtIso: null,
-          syncError: "Messaging Connector instance lock not acquired.",
+          syncError: `${appName} instance lock not acquired.`,
         }),
       },
       brain: {
@@ -1265,120 +1594,120 @@ export async function startDesktopHostService(
       },
       checkForUpdates: async () => getUiState(),
       downloadAndInstallUpdate: async () => getUiState(),
-      quitAndInstallUpdate: () => {},
+      quitAndInstallUpdate: async () => {},
       dismissLastError: async () => getUiState(),
       exportDiagnostics: async () => {
-        throw new Error("Messaging Connector instance lock not acquired.");
+        throw new Error(`${appName} instance lock not acquired.`);
       },
       vaultLifecycle: {
         evaluateSignIn: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         resolveCollision: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         signOut: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         deleteAccount: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         evaluateDeviceSwitch: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         confirmDeviceSwitch: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         acknowledgeReadOnlyMode: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         exportBackup: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         inspectBackup: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         restoreBackup: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         exportOpenBundle: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         pickOpenExportDir: async () => null,
         listCloudBackups: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         runCloudBackup: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         rotateCloudBackupPassword: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         restoreCloudBackup: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         downloadCloudBackup: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         deleteCloudBackup: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         configureCloudBackupSchedule: async () => ({
           ok: false,
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         pickCloudBackupDownloadPath: async () => null,
         pickBackupSavePath: async () => null,
@@ -1388,22 +1717,22 @@ export async function startDesktopHostService(
         getState: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         enable: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         rotate: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         update: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
       },
       getLocalMcpEndpoint: () => ({
@@ -1425,7 +1754,7 @@ export async function startDesktopHostService(
             cloudUpdatedAtIso: null,
           },
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         grantLocalApp: async () => ({
           ok: false,
@@ -1437,7 +1766,7 @@ export async function startDesktopHostService(
             cloudUpdatedAtIso: null,
           },
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         toggleLocalCapability: async () => ({
           ok: false,
@@ -1449,7 +1778,7 @@ export async function startDesktopHostService(
             cloudUpdatedAtIso: null,
           },
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         rotateLocalAppToken: async () => ({
           ok: false,
@@ -1461,7 +1790,7 @@ export async function startDesktopHostService(
             cloudUpdatedAtIso: null,
           },
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         revokeLocalApp: async () => ({
           ok: false,
@@ -1473,7 +1802,7 @@ export async function startDesktopHostService(
             cloudUpdatedAtIso: null,
           },
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         revokeCloudApp: async () => ({
           ok: false,
@@ -1485,7 +1814,7 @@ export async function startDesktopHostService(
             cloudUpdatedAtIso: null,
           },
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
       },
       brainMigration: {
@@ -1500,7 +1829,7 @@ export async function startDesktopHostService(
             availability: null,
           },
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         startMigration: async () => ({
           ok: false,
@@ -1513,7 +1842,7 @@ export async function startDesktopHostService(
             availability: null,
           },
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         abortMigration: async () => ({
           ok: false,
@@ -1526,7 +1855,7 @@ export async function startDesktopHostService(
             availability: null,
           },
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         purgeLegacyCloudData: async () => ({
           ok: false,
@@ -1539,7 +1868,7 @@ export async function startDesktopHostService(
             availability: null,
           },
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         refreshAvailability: async () => ({
           ok: false,
@@ -1552,46 +1881,46 @@ export async function startDesktopHostService(
             availability: null,
           },
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
       },
       memoryExplorer: {
         getAuthority: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         browse: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         search: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         getProvenance: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         mutate: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
       },
       evalParticipation: {
         getState: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
         setEnabled: async () => ({
           ok: false,
           errorCode: "instance_lock_not_acquired",
-          errorMessage: "Messaging Connector instance lock not acquired.",
+          errorMessage: `${appName} instance lock not acquired.`,
         }),
       },
       stop: async () => {
@@ -1755,6 +2084,7 @@ export async function startDesktopHostService(
           lastError = null;
           lastErrorSource = null;
         }
+        handleOutgoingStatusChange(desc.manifest.id, snapshot.status);
         emitState();
       });
       outgoingUnsubscribers.set(desc.manifest.id, unsub);
@@ -2080,7 +2410,7 @@ export async function startDesktopHostService(
           ok: false,
           state: getUiState(),
           errorCode: "host_stopped",
-          errorMessage: "Messaging Connector host has stopped.",
+          errorMessage: `${appName} host has stopped.`,
         };
       }
 
@@ -2291,12 +2621,16 @@ export async function startDesktopHostService(
             ok: false,
             state: getUiState(),
             errorCode: "host_stopped",
-            errorMessage: "Messaging Connector host stopped while adding destination.",
+            errorMessage: `${appName} host stopped while adding destination.`,
           };
         }
 
-        createdUnsub = createdInstance.onStateChanged(() => emitState());
+        createdUnsub = createdInstance.onStateChanged((snapshot) => {
+          handleOutgoingStatusChange(desc.manifest.id, snapshot.status);
+          emitState();
+        });
         outgoingInstances.set(desc.manifest.id, createdInstance);
+        handleOutgoingStatusChange(desc.manifest.id, createdInstance.getSnapshot().status);
         outgoingUnsubscribers.set(desc.manifest.id, createdUnsub);
         pluginUnsubscribers.push(createdUnsub);
         pluginFailures.delete(`outgoing:${desc.manifest.id}`);
@@ -2566,12 +2900,37 @@ export async function startDesktopHostService(
     };
   };
 
+  const toEmailForwardingSummary = (state: EmailForwardingUiState): EmailForwardingSummary => {
+    const addr = state.forwardingAddress;
+    const status: EmailForwardingSummary["status"] = !addr
+      ? "not_configured"
+      : state.enabled && !state.paused
+        ? "active"
+        : state.enabled && state.paused
+          ? "paused"
+          : "disabled";
+    return {
+      signedIn: state.signedIn,
+      enabled: state.enabled,
+      paused: state.paused,
+      status,
+      forwardingAddress: addr?.forwardingAddress ?? null,
+      usedToday: state.quotaMeter.used,
+      dailyCap: state.dailyCap,
+      lastEmailReceivedAt: addr?.lastEmailReceivedAt ?? null,
+    };
+  };
+
   const requestEmailForwardingApi = async (
     apiPath: string,
     init?: RequestInit,
   ): Promise<EmailForwardingActionResult> => {
     const auth = await resolveCloudAuth();
     if (!auth) {
+      if (cachedEmailForwardingSummary !== null || brainStatus.emailQuota !== null) {
+        clearEmailForwardingSummary();
+        emitState();
+      }
       return {
         ok: false,
         data: buildEmptyEmailForwardingState({
@@ -2625,6 +2984,7 @@ export async function startDesktopHostService(
     }
 
     const state = normalizeEmailForwardingDto(parsedJson);
+    cachedEmailForwardingSummary = toEmailForwardingSummary(state);
     brainStatus = {
       ...brainStatus,
       emailQuota: {
@@ -2640,6 +3000,15 @@ export async function startDesktopHostService(
       data: state,
     };
   };
+
+  refreshEmailForwardingSummary = async () => {
+    if (stopped) {
+      return;
+    }
+    await requestEmailForwardingApi("/api/connectors/email", { method: "GET" });
+  };
+  const initialMnevieOut = outgoingInstances.get("mnevie");
+  lastMnevieStatus = initialMnevieOut ? initialMnevieOut.getSnapshot().status : "disconnected";
 
   const mapLocalGrants = (
     grants: readonly AppGrantRecord[],
@@ -3068,8 +3437,16 @@ export async function startDesktopHostService(
       emitState();
       return getUiState();
     },
-    quitAndInstallUpdate: () => {
-      adapters.updater.quitAndInstall();
+    quitAndInstallUpdate: async () => {
+      if (stopped) {
+        return;
+      }
+      try {
+        await adapters.updater.quitAndInstall();
+      } catch (err) {
+        onUpdaterInstallErrorRef?.(err);
+        throw err;
+      }
     },
     dismissLastError: async () => {
       if (!stopped) {
@@ -3267,9 +3644,11 @@ export async function startDesktopHostService(
             if (options.vaultLifecycleBridge) {
               const out = await options.vaultLifecycleBridge.signOut(input);
               await clearMnevieCloudSession();
+              clearEmailForwardingSummary();
               return out;
             }
             await fallbackSignOutController.executeSignOut(input);
+            clearEmailForwardingSummary();
             return { lifecycle: buildFallbackVaultLifecycle() };
           }),
         deleteAccount: (input) =>
@@ -3277,9 +3656,11 @@ export async function startDesktopHostService(
             if (options.vaultLifecycleBridge) {
               const out = await options.vaultLifecycleBridge.deleteAccount(input);
               await clearMnevieCloudSession();
+              clearEmailForwardingSummary();
               return out;
             }
             await fallbackSignOutController.executeAccountDeletion(input);
+            clearEmailForwardingSummary();
             return { lifecycle: buildFallbackVaultLifecycle() };
           }),
         evaluateDeviceSwitch: (input) =>
