@@ -4895,15 +4895,47 @@ function renderVaultView(state: AppUiState): DocumentFragment {
   return frag;
 }
 
+function formatGlobalBannerMessage(code: string): string {
+  switch (code) {
+    case "network_error":
+      return "Network connection interrupted. Retrying automatically.";
+    case "typeerror":
+      return "An unexpected client error occurred.";
+    default:
+      return code;
+  }
+}
+
 function render(state: AppUiState): void {
   const focusSnapshot = captureFocusSnapshot();
   currentState = state;
 
   const globalErr = document.getElementById("global-error-banner");
   if (globalErr) {
-    const bannerMessage = uiTransientError ?? state.lastError ?? "";
-    globalErr.textContent = bannerMessage;
-    globalErr.classList.toggle("hidden", !bannerMessage);
+    const rawBannerMessage = uiTransientError ?? state.lastError ?? "";
+    const bannerMessage = rawBannerMessage ? formatGlobalBannerMessage(rawBannerMessage) : "";
+    if (bannerMessage) {
+      globalErr.style.display = "flex";
+      globalErr.style.alignItems = "center";
+      globalErr.style.justifyContent = "space-between";
+      globalErr.style.gap = "12px";
+      globalErr.textContent = bannerMessage;
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "btn";
+      dismissBtn.textContent = "Dismiss";
+      dismissBtn.dataset["focusKey"] = "global-error-dismiss";
+      dismissBtn.addEventListener("click", () => {
+        uiTransientError = null;
+        globalErr.classList.add("hidden");
+        void bridge.dismissLastError?.().then(handleBridgeStateUpdate).catch(() => {});
+      });
+      globalErr.append(dismissBtn);
+      globalErr.classList.remove("hidden");
+    } else {
+      globalErr.textContent = "";
+      globalErr.classList.add("hidden");
+    }
   }
 
   const brainBannersHost = document.getElementById("brain-global-banners");

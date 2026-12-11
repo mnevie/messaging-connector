@@ -309,6 +309,8 @@ const bridge: MessagingConnectorBridge = {
     ipcRenderer.invoke("mc:app:download-update") as Promise<AppUiState>,
   quitAndInstallUpdate: () =>
     ipcRenderer.invoke("mc:app:quit-install-update") as Promise<void>,
+  dismissLastError: () =>
+    ipcRenderer.invoke("mc:app:dismiss-error") as Promise<AppUiState>,
   exportDiagnostics: (scope: DesktopDiagnosticsScope) =>
     ipcRenderer.invoke(
       "mc:app:export-diagnostics",

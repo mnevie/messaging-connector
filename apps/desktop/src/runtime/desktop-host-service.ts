@@ -144,13 +144,25 @@ import { VaultBindingManager } from "./vault-binding-manager.js";
 
 export const DESKTOP_CONNECTOR_APP_NAME = "Mnevie Brain" as const;
 export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as const;
-export const DESKTOP_CONNECTOR_VERSION = "0.2.3" as const;
+export const DESKTOP_CONNECTOR_VERSION = "0.2.4" as const;
 export const DEFAULT_DESKTOP_UPDATE_FEED_URL =
   "https://github.com/mnevie/messaging-connector/releases/latest/download" as const;
 export const DESTINATION_CONFIG_SECRET_PREFIX = "config:" as const;
 
 export function getDestinationConfigSecretKey(fieldName: string): string {
   return `${DESTINATION_CONFIG_SECRET_PREFIX}${fieldName}`;
+}
+
+export function normalizeDesktopErrorCode(err: unknown): string {
+  if (
+    err instanceof TypeError &&
+    /fetch failed|network|failed to fetch|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|socket|ECONNRESET/i.test(
+      err.message,
+    )
+  ) {
+    return "network_error";
+  }
+  return sanitizeErrorCode(err);
 }
 
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
@@ -264,6 +276,18 @@ export interface DesktopHostServiceOptions {
   localMcpDelegate?: LocalMcpToolDelegate;
   localMcpPort?: number | null;
   onLocalAppGrantsChanged?: (grants: readonly AppGrantRecord[]) => Promise<void> | void;
+  onTelemetryError?: (event: {
+    connectorId: string;
+    action: string;
+    errorCode: string;
+  }) => void;
+  onLocalMcpToolInvoked?: (event: {
+    toolName: string;
+    clientId: string;
+    outcome: "ok" | "denied" | "error";
+    durationMs: number;
+    errorCode?: string;
+  }) => void;
   now?: () => number;
 }
 
@@ -310,6 +334,7 @@ export interface DesktopHostServiceHandle {
   checkForUpdates(): Promise<AppUiState>;
   downloadAndInstallUpdate(): Promise<AppUiState>;
   quitAndInstallUpdate(): void;
+  dismissLastError(): Promise<AppUiState>;
   exportDiagnostics(scope?: DesktopDiagnosticsScope): Promise<ExportDesktopDiagnosticsResult>;
   vaultLifecycle: {
     evaluateSignIn(input: VaultSignInEvaluateInput): Promise<VaultLifecycleActionResult>;
@@ -804,6 +829,7 @@ export async function startDesktopHostService(
   const stateListeners = new Set<(state: AppUiState) => void>();
   let updaterStatus: UpdaterStatusEvent = { state: "idle" };
   let lastError: string | null = null;
+  let lastErrorSource: string | null = null;
   let windowOpener = options.onOpenControlWindow;
   let shell: ConnectorShell | null = null;
   let stopped = false;
@@ -1027,12 +1053,35 @@ export async function startDesktopHostService(
     try {
       const result = await instance.invokeAction(actionId, payload);
       if (!stopped) {
-        lastError = result.ok ? null : (result.errorCode ?? result.errorMessage ?? null);
+        if (result.ok) {
+          lastError = null;
+          lastErrorSource = null;
+        } else {
+          lastError = result.errorCode ?? result.errorMessage ?? null;
+          lastErrorSource = `${direction}:${connectorId}`;
+          if (lastError) {
+            options.onTelemetryError?.({
+              connectorId,
+              action: `invoke:${actionId}`,
+              errorCode: lastError,
+            });
+          }
+        }
         emitState();
       }
       return result;
     } catch (err) {
-      const code = sanitizeErrorCode(err);
+      const code = normalizeDesktopErrorCode(err);
+      if (!stopped) {
+        lastError = code;
+        lastErrorSource = `${direction}:${connectorId}`;
+        options.onTelemetryError?.({
+          connectorId,
+          action: `invoke:${actionId}`,
+          errorCode: code,
+        });
+        emitState();
+      }
       if (!stopped) {
         lastError = code;
         options.onError?.(err);
@@ -1186,6 +1235,7 @@ export async function startDesktopHostService(
       checkForUpdates: async () => getUiState(),
       downloadAndInstallUpdate: async () => getUiState(),
       quitAndInstallUpdate: () => {},
+      dismissLastError: async () => getUiState(),
       exportDiagnostics: async () => {
         throw new Error("Messaging Connector instance lock not acquired.");
       },
@@ -1605,7 +1655,14 @@ export async function startDesktopHostService(
         if (stopped) {
           return;
         }
-        lastError = sanitizeErrorCode(err);
+        const code = normalizeDesktopErrorCode(err);
+        lastError = code;
+        lastErrorSource = `${direction}:${connectorId}`;
+        options.onTelemetryError?.({
+          connectorId,
+          action: "runtime",
+          errorCode: code,
+        });
         options.onError?.(err);
         emitState();
       },
@@ -1659,13 +1716,28 @@ export async function startDesktopHostService(
       );
       const instance = await desc.plugin.create(ctx);
       outgoingInstances.set(desc.manifest.id, instance);
-      const unsub = instance.onStateChanged(() => emitState());
+      const unsub = instance.onStateChanged((snapshot) => {
+        if (
+          snapshot.status === "connected" &&
+          (lastErrorSource === `outgoing:${desc.manifest.id}` || lastError === "network_error")
+        ) {
+          lastError = null;
+          lastErrorSource = null;
+        }
+        emitState();
+      });
       outgoingUnsubscribers.set(desc.manifest.id, unsub);
       pluginUnsubscribers.push(unsub);
     } catch (err) {
-      const code = sanitizeErrorCode(err);
+      const code = normalizeDesktopErrorCode(err);
       pluginFailures.set(`outgoing:${desc.manifest.id}`, code);
       lastError = code;
+      lastErrorSource = `outgoing:${desc.manifest.id}`;
+      options.onTelemetryError?.({
+        connectorId: desc.manifest.id,
+        action: "create",
+        errorCode: code,
+      });
       options.onError?.(err);
     }
   }
@@ -1684,13 +1756,28 @@ export async function startDesktopHostService(
       );
       const instance = await desc.plugin.create(ctx);
       incomingInstances.set(desc.manifest.id, instance);
-      const unsub = instance.onStateChanged(() => emitState());
+      const unsub = instance.onStateChanged((snapshot) => {
+        if (
+          snapshot.status === "connected" &&
+          (lastErrorSource === `incoming:${desc.manifest.id}` || lastError === "network_error")
+        ) {
+          lastError = null;
+          lastErrorSource = null;
+        }
+        emitState();
+      });
       incomingUnsubscribers.set(desc.manifest.id, unsub);
       pluginUnsubscribers.push(unsub);
     } catch (err) {
-      const code = sanitizeErrorCode(err);
+      const code = normalizeDesktopErrorCode(err);
       pluginFailures.set(`incoming:${desc.manifest.id}`, code);
       lastError = code;
+      lastErrorSource = `incoming:${desc.manifest.id}`;
+      options.onTelemetryError?.({
+        connectorId: desc.manifest.id,
+        action: "create",
+        errorCode: code,
+      });
       options.onError?.(err);
     }
   }
@@ -2256,6 +2343,7 @@ export async function startDesktopHostService(
         delegate: options.localMcpDelegate,
         port: requestedPort,
         serverInfo: { name: appName, version: appVersion },
+        onToolInvoked: options.onLocalMcpToolInvoked,
       });
     } catch (err) {
       // If the default port is busy in interactive mode, fall back to an ephemeral loopback port.
@@ -2267,6 +2355,7 @@ export async function startDesktopHostService(
           delegate: options.localMcpDelegate,
           port: 0,
           serverInfo: { name: appName, version: appVersion },
+          onToolInvoked: options.onLocalMcpToolInvoked,
         });
       } else {
         throw err;
@@ -2896,15 +2985,22 @@ export async function startDesktopHostService(
         await adapters.updater.checkForUpdates();
         if (!stopped) {
           lastError = null;
+          lastErrorSource = null;
         }
       } catch (err) {
         if (!stopped) {
-          lastError = sanitizeErrorCode(err);
+          lastError = normalizeDesktopErrorCode(err);
+          lastErrorSource = "updater:check";
           updaterStatus = {
             state: "error",
             errorCode: lastError,
             message: err instanceof Error ? err.message : "Update check failed.",
           };
+          options.onTelemetryError?.({
+            connectorId: "updater",
+            action: "check_for_updates",
+            errorCode: lastError,
+          });
         }
       }
       emitState();
@@ -2918,15 +3014,22 @@ export async function startDesktopHostService(
         await adapters.updater.downloadAndInstall?.();
         if (!stopped) {
           lastError = null;
+          lastErrorSource = null;
         }
       } catch (err) {
         if (!stopped) {
-          lastError = sanitizeErrorCode(err);
+          lastError = normalizeDesktopErrorCode(err);
+          lastErrorSource = "updater:download";
           updaterStatus = {
             state: "error",
             errorCode: lastError,
             message: err instanceof Error ? err.message : "Update download failed.",
           };
+          options.onTelemetryError?.({
+            connectorId: "updater",
+            action: "download_update",
+            errorCode: lastError,
+          });
         }
       }
       emitState();
@@ -2934,6 +3037,14 @@ export async function startDesktopHostService(
     },
     quitAndInstallUpdate: () => {
       adapters.updater.quitAndInstall();
+    },
+    dismissLastError: async () => {
+      if (!stopped) {
+        lastError = null;
+        lastErrorSource = null;
+        emitState();
+      }
+      return getUiState();
     },
     exportDiagnostics: async (scope: DesktopDiagnosticsScope = "all") => {
       const exportedAtIso = new Date().toISOString();

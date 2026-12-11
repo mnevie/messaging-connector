@@ -1,6 +1,6 @@
 {
   "name": "@mnevie/messaging-connector",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "description": "Unified Messaging Connector desktop application (Apache-2.0).",
   "license": "Apache-2.0",

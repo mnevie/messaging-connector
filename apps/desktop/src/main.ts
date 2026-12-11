@@ -28,8 +28,10 @@ import {
   createElectronAppPaths,
   createInMemorySecretStore,
   ensureAppDirectories,
+  getPlatformInfo,
   getPlatformKind,
 } from "@mnevie/connector-kit/platform";
+import { createDesktopTelemetryClient } from "./runtime/desktop-telemetry.js";
 import { createPlatformSecretStore } from "./runtime/windows-dpapi-store.js";
 import { EncryptedConnectorStore } from "@mnevie/connector-kit/storage";
 import {
@@ -452,6 +454,20 @@ async function startInteractiveDesktopConnector(): Promise<void> {
   let onBatteryListener: (() => void) | null = null;
   let onAcListener: (() => void) | null = null;
 
+  let cachedCloudUserId: string | null = null;
+  const platformInfo = getPlatformInfo();
+  const desktopTelemetry = createDesktopTelemetryClient({
+    getCloudAuth: async () => {
+      const auth = await serviceHandle?.getCloudAuthContext?.();
+      if (!auth) return null;
+      return { accessToken: auth.accessToken, baseUrl: auth.authBaseUrl };
+    },
+    getUserId: () => cachedCloudUserId,
+    appVersion: DESKTOP_CONNECTOR_VERSION,
+    platform: platformInfo.kind,
+    arch: platformInfo.arch,
+  });
+
   const crashReporter = createContentFreeCrashReporter({
     appId: DESKTOP_CONNECTOR_APP_ID,
     clientVersion: DESKTOP_CONNECTOR_VERSION,
@@ -478,6 +494,13 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       };
     },
     writeReport: (report) => {
+      desktopTelemetry.recordCrash({
+        source: "main_process",
+        errorCode: report.errorCode ?? "unknown_crash",
+        queuedEvents: report.counters?.queuedEvents,
+        queueAgeSec: report.counters?.queueAgeSec,
+      });
+      void desktopTelemetry.flush().catch(() => {});
       const crashDir = serviceHandle?.adapters?.paths.crashDir;
       if (!crashDir) return;
       fs.mkdirSync(crashDir, { recursive: true, mode: 0o700 });
@@ -502,6 +525,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
   });
 
   let brainCloudSyncTimer: ReturnType<typeof setInterval> | null = null;
+  let telemetryHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let unsubBrainStateChanged: (() => void) | null = null;
   let triggerBrainCloudSessionSync: (() => void) | null = null;
 
@@ -518,10 +542,16 @@ async function startInteractiveDesktopConnector(): Promise<void> {
           clearInterval(brainCloudSyncTimer);
           brainCloudSyncTimer = null;
         }
+        if (telemetryHeartbeatTimer) {
+          clearInterval(telemetryHeartbeatTimer);
+          telemetryHeartbeatTimer = null;
+        }
         if (unsubBrainStateChanged) {
           unsubBrainStateChanged();
           unsubBrainStateChanged = null;
         }
+        await desktopTelemetry.flush().catch(() => {});
+        desktopTelemetry.dispose();
         if (onBatteryListener) {
           powerMonitor.off("on-battery", onBatteryListener);
           onBatteryListener = null;
@@ -763,6 +793,12 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       getState: () => activeBrainHost.evalParticipationGetState(),
       setEnabled: (enabled) => activeBrainHost.evalParticipationSetEnabled(enabled),
     },
+    onTelemetryError: (event) => {
+      desktopTelemetry.recordError(event);
+    },
+    onLocalMcpToolInvoked: (event) => {
+      desktopTelemetry.recordLocalMcpToolCall(event);
+    },
     onError: (err) => {
       void crashReporter.captureException(err).catch(() => {});
     },
@@ -775,15 +811,69 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     return;
   }
 
+  let lastKnownLocalMcpRunning = false;
+  let lastKnownLocalMcpClientCount = 0;
+
   void serviceHandle.aiPermissions
     .getState()
-    .then((permState) => activeBrainHost.syncLocalAppGrants(permState.data.localApps))
+    .then((permState) => {
+      lastKnownLocalMcpRunning = Boolean(permState.data.localMcp?.running);
+      lastKnownLocalMcpClientCount = permState.data.localApps.length;
+      return activeBrainHost.syncLocalAppGrants(permState.data.localApps);
+    })
     .catch(() => {});
 
-  let cachedCloudUserId: string | null = null;
   let lastSyncedToken: string | null = null;
   let lastWasSignedIn = false;
+  let lastHeartbeatSignature = "";
   let brainCloudSyncChain: Promise<void> = Promise.resolve();
+
+  const emitUsageHeartbeat = (force = false): void => {
+    if (!serviceHandle || !cachedCloudUserId || shuttingDown) {
+      return;
+    }
+    const uiState = serviceHandle.getUiState();
+    const incomingEnabled = uiState.incoming
+      .filter((s) => s.enabled)
+      .map((s) => s.manifest.id)
+      .sort();
+    const incomingConnected = uiState.incoming
+      .filter((s) => s.snapshot?.status === "connected")
+      .map((s) => s.manifest.id)
+      .sort();
+    const outgoingEnabled = uiState.outgoing
+      .filter((s) => s.enabled)
+      .map((s) => s.manifest.id)
+      .sort();
+    const outgoingConnected = uiState.outgoing
+      .filter((s) => s.snapshot?.status === "connected")
+      .map((s) => s.manifest.id)
+      .sort();
+    const authorityMode = uiState.brainStatus?.authorityMode ?? "cloud_legacy";
+    const localMcpRunning = lastKnownLocalMcpRunning;
+    const localMcpClientCount = lastKnownLocalMcpClientCount;
+    const signature = [
+      authorityMode,
+      incomingEnabled.join(","),
+      incomingConnected.join(","),
+      outgoingEnabled.join(","),
+      outgoingConnected.join(","),
+      String(localMcpRunning),
+    ].join("|");
+    if (!force && signature === lastHeartbeatSignature) {
+      return;
+    }
+    lastHeartbeatSignature = signature;
+    desktopTelemetry.recordUsageHeartbeat({
+      authorityMode,
+      incomingEnabled,
+      incomingConnected,
+      outgoingEnabled,
+      outgoingConnected,
+      localMcpRunning,
+      localMcpClientCount,
+    });
+  };
 
   const runSyncBrainCloudSession = (): void => {
     brainCloudSyncChain = brainCloudSyncChain
@@ -842,6 +932,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
             signedInUserId: userId,
             connect: true,
           });
+          emitUsageHeartbeat(true);
         }
       })
       .catch(() => {});
@@ -858,9 +949,14 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       lastMnevieStatus = nextMnevieStatus;
       runSyncBrainCloudSession();
     }
+    emitUsageHeartbeat(false);
   });
   brainCloudSyncTimer = setInterval(runSyncBrainCloudSession, 30 * 60 * 1000);
   brainCloudSyncTimer.unref();
+  telemetryHeartbeatTimer = setInterval(() => {
+    emitUsageHeartbeat(true);
+  }, 6 * 60 * 60 * 1000);
+  telemetryHeartbeatTimer.unref();
   runSyncBrainCloudSession();
 
   await serviceHandle.brain.applyStatus(
