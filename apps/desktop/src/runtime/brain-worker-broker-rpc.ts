@@ -32,6 +32,7 @@ const BROKER_READ_THROUGH_METHODS = [
   "mcp.tool.invoke",
   "explorer.query",
   "explorer.mutate",
+  "assistant.job.execute",
 ] as const;
 
 const BrokerRequestEnvelopeSchema = z.object({
@@ -183,6 +184,9 @@ export interface BrokerRpcDependencyPorts {
   };
   fetchImpl?: typeof fetch;
   now?: () => number;
+  handleAssistantJobExecute?: (
+    payload: Record<string, unknown>,
+  ) => Promise<{ status: number; body: Record<string, unknown> }>;
   /** Optional MNE-688 hook for extended local MCP tools when brain-context@0.1.2 lands */
   extendedMcpInvoker?: (params: {
     toolName: string;
@@ -1478,6 +1482,30 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
 
       if (method === "explorer.mutate") {
         const res = await handleExplorerMutate(payload);
+        await postBrokerReply({
+          sessionId,
+          requestId,
+          status: res.status,
+          body: res.body,
+        });
+        return;
+      }
+
+      if (method === "assistant.job.execute") {
+        if (!ports.handleAssistantJobExecute) {
+          await postBrokerReply({
+            sessionId,
+            requestId,
+            status: 501,
+            body: {
+              accepted: false,
+              errorCode: "assistant_runner_unavailable",
+              errorMessage: "External assistant runner is not configured on this Desktop.",
+            },
+          });
+          return;
+        }
+        const res = await ports.handleAssistantJobExecute(payload);
         await postBrokerReply({
           sessionId,
           requestId,

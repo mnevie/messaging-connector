@@ -78,6 +78,8 @@ import {
   createBrainWorkerBrokerRpcHandler,
   type BrokerRpcDependencyPorts,
 } from "./brain-worker-broker-rpc.js";
+import { ExternalAssistantManager } from "./external-assistant-manager.js";
+import { EXTERNAL_ASSISTANTS_ENC_FILE } from "./external-assistant-store.js";
 import {
   createInMemorySecretStore,
   getPlatformKind,
@@ -1403,6 +1405,23 @@ export function createBrainWorkerController(
     now: nowFn,
   });
 
+  const externalAssistantManager = new ExternalAssistantManager({
+    getFilePath: () =>
+      vaultDir
+        ? path.join(path.dirname(vaultDir), EXTERNAL_ASSISTANTS_ENC_FILE)
+        : EXTERNAL_ASSISTANTS_ENC_FILE,
+    getCloudAuth: () => {
+      const snap = leaseStateMachine.getSnapshot();
+      return {
+        organizerBaseUrl: runtimeDashboardBaseUrl || null,
+        authToken: runtimeAuthToken || null,
+        deviceId: snap.deviceId,
+        writerGeneration: snap.writerGeneration,
+      };
+    },
+    ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+  });
+
   const handleBrokerRpcRequest = createBrainWorkerBrokerRpcHandler({
     getStorage: () => getActiveStoragePort(),
     getSearchIndex: () => getActiveSearchIndexPort(),
@@ -1415,6 +1434,8 @@ export function createBrainWorkerController(
     }),
     resolveVaultAccessState: resolveBrainAccessState,
     getBrokerConnectionInfo: () => connectionManager.getConnectionCredentials(),
+    handleAssistantJobExecute: (payload) =>
+      externalAssistantManager.handleBrokerJobExecute(payload),
     explorerMutatePort: async (mutation) => {
       if (mutation.action === "delete_source" || mutation.targetType === "evidence") {
         const res = await memoryExplorerService.mutate({

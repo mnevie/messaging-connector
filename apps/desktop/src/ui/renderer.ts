@@ -21,6 +21,7 @@ import {
   type DesktopNavView,
   type DestinationCatalogItem,
   type EmailForwardingUiState,
+  type ExternalAssistantsUiState,
   type IssuedLocalAppTokenView,
   type MessagingConnectorBridge,
   type VaultBackupInspectionView,
@@ -3904,8 +3905,187 @@ function renderSettingsView(state: AppUiState): DocumentFragment {
   }
 
   frag.appendChild(cloudCard);
+  frag.appendChild(renderExternalAssistantsCard(state));
   frag.appendChild(renderEvalParticipationPrivacyCard(state));
   return frag;
+}
+
+let cachedExternalAssistantsState: ExternalAssistantsUiState | null = null;
+let loadingExternalAssistantsState = false;
+
+function renderExternalAssistantsCard(state: AppUiState): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.dataset["externalAssistantsCard"] = "true";
+
+  const headRow = document.createElement("div");
+  headRow.className = "card-head";
+  const title = document.createElement("h3");
+  title.textContent = "AI Assistants (Local CLI Subscriptions)";
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "btn btn-sm";
+  refreshBtn.textContent = loadingExternalAssistantsState ? "Scanning..." : "Refresh";
+  refreshBtn.disabled = loadingExternalAssistantsState;
+  refreshBtn.addEventListener("click", () => {
+    const api = window.messagingConnector.externalAssistants;
+    if (!api) return;
+    loadingExternalAssistantsState = true;
+    render(state);
+    void api
+      .discover()
+      .then((next) => {
+        cachedExternalAssistantsState = next;
+      })
+      .finally(() => {
+        loadingExternalAssistantsState = false;
+        if (currentState) render(currentState);
+      });
+  });
+  headRow.append(title, refreshBtn);
+
+  const desc = document.createElement("p");
+  desc.className = "muted";
+  desc.textContent =
+    "Mnevie discovers local AI CLIs (Claude, ChatGPT Codex, Gemini) strictly on this device. Only assistants you explicitly approve below become visible in the Organizer.";
+  card.append(headRow, desc);
+
+  const api = window.messagingConnector.externalAssistants;
+  if (!api) {
+    return card;
+  }
+
+  if (!cachedExternalAssistantsState && !loadingExternalAssistantsState) {
+    loadingExternalAssistantsState = true;
+    void api
+      .getState()
+      .then((next) => {
+        cachedExternalAssistantsState = next;
+      })
+      .finally(() => {
+        loadingExternalAssistantsState = false;
+        if (currentState) render(currentState);
+      });
+  }
+
+  if (!cachedExternalAssistantsState) {
+    const loadingEl = document.createElement("div");
+    loadingEl.className = "muted";
+    loadingEl.textContent = "Discovering local AI CLIs…";
+    card.appendChild(loadingEl);
+    return card;
+  }
+
+  const list = document.createElement("div");
+  list.style.display = "grid";
+  list.style.gap = "8px";
+  list.style.marginTop = "10px";
+
+  for (const item of cachedExternalAssistantsState.assistants) {
+    const row = document.createElement("div");
+    row.style.border = "1px solid var(--border)";
+    row.style.borderRadius = "8px";
+    row.style.padding = "10px 12px";
+
+    const top = document.createElement("div");
+    top.style.display = "flex";
+    top.style.justifyContent = "space-between";
+    top.style.alignItems = "center";
+    top.style.gap = "8px";
+
+    const info = document.createElement("div");
+    const nameEl = document.createElement("strong");
+    nameEl.textContent = `${item.displayName} (${item.cliBinary})`;
+    const statusEl = document.createElement("div");
+    statusEl.className = "muted";
+    statusEl.style.fontSize = "12px";
+    statusEl.textContent = `${item.statusLabel}${item.cliVersion ? ` · ${item.cliVersion}` : ""}${item.accountLabel ? ` · ${item.accountLabel}` : ""}`;
+    info.append(nameEl, statusEl);
+
+    const approveLabel = document.createElement("label");
+    approveLabel.style.display = "inline-flex";
+    approveLabel.style.alignItems = "center";
+    approveLabel.style.gap = "6px";
+    const approveCb = document.createElement("input");
+    approveCb.type = "checkbox";
+    approveCb.checked = item.approved;
+    approveCb.disabled = !item.installed;
+    approveCb.addEventListener("change", () => {
+      void api
+        .setApproval({ provider: item.provider, approved: approveCb.checked })
+        .then((next) => {
+          cachedExternalAssistantsState = next;
+          if (currentState) render(currentState);
+        });
+    });
+    const approveText = document.createElement("span");
+    approveText.textContent = "Approve for Organizer";
+    approveLabel.append(approveCb, approveText);
+
+    top.append(info, approveLabel);
+    row.appendChild(top);
+
+    if (item.approved) {
+      const caps = document.createElement("div");
+      caps.style.display = "flex";
+      caps.style.gap = "14px";
+      caps.style.marginTop = "8px";
+      caps.style.fontSize = "12.5px";
+
+      const makeCap = (
+        labelText: string,
+        checked: boolean,
+        onToggle: (val: boolean) => void,
+      ) => {
+        const lbl = document.createElement("label");
+        lbl.style.display = "inline-flex";
+        lbl.style.alignItems = "center";
+        lbl.style.gap = "5px";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = checked;
+        cb.addEventListener("change", () => onToggle(cb.checked));
+        const txt = document.createElement("span");
+        txt.textContent = labelText;
+        lbl.append(cb, txt);
+        return lbl;
+      };
+
+      caps.append(
+        makeCap("Allow Task Delegation", item.canTaskDelegation, (val) => {
+          void api
+            .setApproval({ provider: item.provider, canTaskDelegation: val })
+            .then((next) => {
+              cachedExternalAssistantsState = next;
+              if (currentState) render(currentState);
+            });
+        }),
+        makeCap("Allow Feed Q&A", item.canFeedQa, (val) => {
+          void api
+            .setApproval({ provider: item.provider, canFeedQa: val })
+            .then((next) => {
+              cachedExternalAssistantsState = next;
+              if (currentState) render(currentState);
+            });
+        }),
+      );
+      row.appendChild(caps);
+    }
+
+    list.appendChild(row);
+  }
+
+  card.appendChild(list);
+
+  if (cachedExternalAssistantsState.syncError) {
+    const errEl = document.createElement("div");
+    errEl.className = "muted";
+    errEl.style.marginTop = "8px";
+    errEl.textContent = `Sync status: ${cachedExternalAssistantsState.syncError}`;
+    card.appendChild(errEl);
+  }
+  return card;
 }
 
 function renderVaultView(state: AppUiState): DocumentFragment {
