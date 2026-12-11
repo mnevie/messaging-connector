@@ -449,7 +449,7 @@ export function createBrainWorkerController(
   deps: BrainWorkerControllerDeps = {},
 ): BrainWorkerController {
   const nowFn = deps.now ?? (() => Date.now());
-  const defaultBrainVersion = deps.brainVersion ?? "0.2.1";
+  const defaultBrainVersion = deps.brainVersion ?? "0.2.2";
   let runtimeBrainVersion = defaultBrainVersion;
   const ocrPort: OcrPort =
     deps.ocrPort ??
@@ -3579,6 +3579,20 @@ export function createBrainWorkerController(
         }
         for (const c of msg.snapshot.vaultBundleSeed.captureCursors ?? []) {
           trackedCursors.set(`${c.sourceAccountId}:${c.channelId}`, c.cursorCheckpoint);
+        }
+
+        if (bindingManager.getRecord().boundUserId === null && msg.snapshot.userId) {
+          const bindEval = bindingManager.evaluateSignIn({
+            userId: msg.snapshot.userId,
+            cloudActiveVaultId: null,
+          });
+          vaultId = bindEval.record.vaultId;
+          vaultLocked = bindEval.record.vaultLocked;
+          signedOutLocked = bindEval.record.signedOutLocked;
+          bundle.vaultCapture.setVaultLocked(vaultLocked);
+          if (bindEval.status === "bound") {
+            leaseStateMachine.onSignedIn({ userId: msg.snapshot.userId });
+          }
         }
 
         const stats = await buildStats();

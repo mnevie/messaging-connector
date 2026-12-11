@@ -19,6 +19,8 @@ import type {
 import type { ConnectorSnapshot } from "@mnevie/connector-core/ui";
 import { BrainConnectionManager } from "./brain-connection-manager.js";
 import { BrainMigrationController } from "./brain-migration-controller.js";
+import { createBrainWorkerController } from "./brain-worker.js";
+import { BrainWorkerHost } from "./brain-worker-host.js";
 import { startDesktopHostService } from "./desktop-host-service.js";
 import { LeaseStateMachine } from "./lease-state-machine.js";
 
@@ -947,5 +949,114 @@ describe("BrainMigrationController & R3 / Authority Sync (pure-TS)", () => {
     expect(purgeOk.data.inProgress).toBe(false);
     expect(purgeOk.data.currentStep).toBe("idle");
     void userId;
+  });
+
+  it("MNE-703: binds an accountless Vault to snapshot.userId during importLegacyCloudSnapshot", async () => {
+    const dir = makeTempDir();
+    const userId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const migrationId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const snapshot = buildTestSnapshot(migrationId, userId);
+
+    const hostMessageListeners = new Set<(msg: unknown) => void>();
+    const hostExitListeners = new Set<(code: number) => void>();
+    const workerMessageListeners = new Set<(ev: { data: unknown; ports?: unknown[] }) => void>();
+
+    const hostTransport = {
+      postMessage(message: unknown) {
+        queueMicrotask(() => {
+          for (const listener of workerMessageListeners) {
+            listener({ data: message });
+          }
+        });
+      },
+      onMessage(listener: (msg: unknown) => void) {
+        hostMessageListeners.add(listener);
+        return () => {
+          hostMessageListeners.delete(listener);
+        };
+      },
+      onExit(listener: (code: number) => void) {
+        hostExitListeners.add(listener);
+        return () => {
+          hostExitListeners.delete(listener);
+        };
+      },
+      kill() {
+        for (const listener of hostExitListeners) {
+          listener(0);
+        }
+        return true;
+      },
+    };
+
+    const workerPort = {
+      postMessage(message: unknown) {
+        queueMicrotask(() => {
+          for (const listener of hostMessageListeners) {
+            listener(message);
+          }
+        });
+      },
+      on(event: string, listener: (ev: { data: unknown; ports?: unknown[] }) => void) {
+        if (event === "message") {
+          workerMessageListeners.add(listener);
+        }
+      },
+    };
+
+    const memSecrets = new Map<string, string>();
+    const memSecretStore = {
+      getSecret: async (k: string) => memSecrets.get(k) ?? null,
+      setSecret: async (k: string, v: string) => {
+        memSecrets.set(k, v);
+      },
+      deleteSecret: async (k: string) => {
+        memSecrets.delete(k);
+      },
+      hasSecret: async (k: string) => memSecrets.has(k),
+      clearAll: async () => {
+        memSecrets.clear();
+      },
+    };
+    const host = new BrainWorkerHost({
+      transport: hostTransport,
+      secretStore: memSecretStore,
+    });
+
+    const ctrl = createBrainWorkerController(workerPort, {
+      secretStore: memSecretStore,
+      importLegacyCloudSnapshot: async ({ snapshot: snap, deviceId, vaultId }) => ({
+        migrationId: snap.migrationId,
+        deviceId,
+        vaultId,
+        inboxPublicKey: "pk-test",
+        snapshotSha256: snap.snapshotSha256,
+        restoredCounts: snap.counts,
+        sqliteQuickCheckOk: true,
+        hasInboxKeypair: true,
+        verifiedAt: new Date().toISOString(),
+      }),
+    });
+    await host.waitUntilReady();
+    await host.init({
+      deviceId: "mac-test-1",
+      vaultDir: dir,
+      useSqliteVault: false,
+      signedInUserId: null,
+      authorityMode: "cloud_legacy",
+      shadowMode: true,
+    });
+
+    try {
+      const before = await host.getVaultLifecycleState();
+      expect(before.boundUserId).toBeNull();
+
+      const res = await host.importLegacyCloudSnapshot(snapshot);
+      expect(res.lifecycle.boundUserId).toBe(userId);
+      expect(res.lifecycle.vaultLocked).toBe(false);
+    } finally {
+      await host.stop(500);
+      ctrl.dispose();
+    }
   });
 });
