@@ -331,8 +331,18 @@ export function zodSchemaToJsonSchema(schema: z.ZodTypeAny): Record<string, unkn
     case "ZodBoolean":
       return { type: "boolean" };
 
-    case "ZodLiteral":
-      return { const: def.value };
+    case "ZodLiteral": {
+      const val = def.value;
+      return {
+        type:
+          typeof val === "number"
+            ? "number"
+            : typeof val === "boolean"
+              ? "boolean"
+              : "string",
+        enum: [val],
+      };
+    }
 
     case "ZodEnum":
       return {
@@ -359,6 +369,9 @@ export function zodSchemaToJsonSchema(schema: z.ZodTypeAny): Record<string, unkn
           required.push(key);
         }
       }
+      if (Object.keys(properties).length === 0) {
+        return { type: "string" };
+      }
       return {
         type: "object",
         properties,
@@ -369,8 +382,7 @@ export function zodSchemaToJsonSchema(schema: z.ZodTypeAny): Record<string, unkn
 
     case "ZodRecord":
       return {
-        type: "object",
-        additionalProperties: def.valueType ? zodSchemaToJsonSchema(def.valueType) : true,
+        type: "string",
       };
 
     case "ZodUnion":

@@ -98,6 +98,7 @@ import type {
   VaultCapturePortResponseMessage,
 } from "./brain-ipc-protocol.js";
 import { BrainInferenceHttpAdapter } from "./brain-inference-http.js";
+import { BrainOrganizerHttpAdapter } from "./brain-organizer-http.js";
 import {
   isMainToBrainMessage,
   isVaultCapturePortRequest,
@@ -501,6 +502,7 @@ export function createBrainWorkerController(
   let localMemoryExtractions = 0;
   let telemetryEmittedCount = 0;
   let lastShadowRunAtIso: string | null = null;
+  let lastCompactionTickAtMs = 0;
   const excludedConversations = new Set<string>();
   let shadowDrainChain: Promise<void> = Promise.resolve();
   let shadowSweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -1697,6 +1699,33 @@ export function createBrainWorkerController(
     now: nowFn,
   });
 
+  const httpOrganizerAdapter = new BrainOrganizerHttpAdapter({
+    getDashboardBaseUrl: () => runtimeDashboardBaseUrl,
+    getAuthToken: () => runtimeAuthToken,
+    getBrainVersion: () => runtimeBrainVersion,
+    getDeviceId: () => deviceId,
+    fetchImpl: deps.fetchImpl,
+    onHttpStatus: (status, body) => {
+      if (status === 426) {
+        connectionManager.notifyUpgradeRequired(body);
+        publishStatusChanged();
+      }
+    },
+    onAuthRejected: (status, code) => {
+      post({ type: "auth_rejected", status, code });
+    },
+  });
+
+  function resolveLiveOrganizerPort() {
+    if (deps.organizer) {
+      return deps.organizer;
+    }
+    if (authorityMode === "desktop_primary" && !shadowMode && httpOrganizerAdapter.isConfigured()) {
+      return httpOrganizerAdapter;
+    }
+    return bundle.organizer;
+  }
+
   function getMemoryExplorerWriteAuthority() {
     const rec = bindingManager.getRecord();
     const leaseSnap = leaseStateMachine.getSnapshot();
@@ -1722,7 +1751,7 @@ export function createBrainWorkerController(
     getStorage: getActiveStoragePort,
     getSearchIndex: getActiveSearchIndexPort,
     getSqliteDb: () => activeSqliteStorage?.db ?? null,
-    getOrganizer: () => deps.organizer ?? bundle.organizer,
+    getOrganizer: () => resolveLiveOrganizerPort(),
     getContextQueries: () => brainContext.getActiveContextQueries(),
     getEmbeddingPort: () => deps.embedding ?? httpInferenceAdapter,
     getInferencePort: () => deps.inference ?? httpInferenceAdapter,
@@ -1862,7 +1891,7 @@ export function createBrainWorkerController(
 
     const actionProcessor = new OpenBufferActionProcessor({
       storage,
-      organizer: shadowOrganizer ?? deps.organizer ?? bundle.organizer,
+      organizer: shadowOrganizer ?? resolveLiveOrganizerPort(),
       inference: activeInference,
       leaseProvider: createShadowLeaseProvider(),
       brainDeviceId: deviceId,
@@ -2012,11 +2041,13 @@ export function createBrainWorkerController(
     const pipeline = ensureShadowPipeline();
     const workerId = `brain-shadow-${deviceId}`;
 
+    let processedAnyJob = false;
     while (!disposed && canRunShadowInference()) {
       const job = await pipeline.scheduler.dequeueNextJob(workerId, 60_000);
       if (!job) {
         break;
       }
+      processedAnyJob = true;
       try {
         if (job.jobType === "assess_open_buffer_settled") {
           const payload = job.payload as Record<string, unknown>;
@@ -2062,6 +2093,7 @@ export function createBrainWorkerController(
             localActionRuns += 1;
           }
           lastShadowRunAtIso = new Date(nowFn()).toISOString();
+          leaseStateMachine.recordProcessedAt(lastShadowRunAtIso);
           await emitShadowParityTelemetry({
             actionResult,
             localMemoryCandidateCount: 0,
@@ -2114,6 +2146,7 @@ export function createBrainWorkerController(
           }
 
           lastShadowRunAtIso = new Date(nowFn()).toISOString();
+          leaseStateMachine.recordProcessedAt(lastShadowRunAtIso);
           await emitShadowParityTelemetry({
             actionResult,
             localMemoryCandidateCount,
@@ -2149,18 +2182,29 @@ export function createBrainWorkerController(
         await pipeline.scheduler.failJob(job.jobId, job.leaseToken, nowFn() + 5_000, code);
       }
     }
-    if (!disposed && canRunShadowInference()) {
-      const leaseSnap = leaseStateMachine.getSnapshot();
-      const sysDecision = systemResourceMonitor.getDecision();
-      await memoryExplorerService
-        .runCompactionTick({
-          pauseMode: leaseSnap.pauseMode,
-          onBattery: sysDecision.sample.onBattery,
-          lowDiskSpace: sysDecision.lowDiskSpace,
-          liveQueued,
-          backfillQueued,
-        })
-        .catch(() => {});
+    const COMPACTION_TICK_MIN_INTERVAL_MS = 5 * 60_000;
+    const nowMs = nowFn();
+    if (
+      !disposed &&
+      canRunShadowInference() &&
+      !processedAnyJob &&
+      nowMs - lastCompactionTickAtMs >= COMPACTION_TICK_MIN_INTERVAL_MS
+    ) {
+      const openBuffers = await pipeline.storage.listOpenBuffers({ status: "open" });
+      if (openBuffers.length === 0) {
+        lastCompactionTickAtMs = nowMs;
+        const leaseSnap = leaseStateMachine.getSnapshot();
+        const sysDecision = systemResourceMonitor.getDecision();
+        await memoryExplorerService
+          .runCompactionTick({
+            pauseMode: leaseSnap.pauseMode,
+            onBattery: sysDecision.sample.onBattery,
+            lowDiskSpace: sysDecision.lowDiskSpace,
+            liveQueued,
+            backfillQueued,
+          })
+          .catch(() => {});
+      }
     }
     publishStatusChanged();
   }
@@ -2971,6 +3015,7 @@ export function createBrainWorkerController(
           if (msg.authToken !== undefined) {
             runtimeAuthToken = msg.authToken ?? undefined;
           }
+          rebindShadowPipeline();
           organizerProfileSync?.updateConfig({
             apiBaseUrl: runtimeDashboardBaseUrl ?? null,
             authToken: runtimeAuthToken ?? null,

@@ -399,6 +399,7 @@ export async function runCompactionSchedulerTick(
     const res = await input.compactionService.compactHistoricalWindows({
       nowMs,
       scopeKey: "global_historical",
+      maxPeriodsPerRun: 1,
     });
     compactedDelta = res.compactedWindowCount;
     lastPeriod = res.compactedPeriodKeys[res.compactedPeriodKeys.length - 1] ?? null;
