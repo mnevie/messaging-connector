@@ -1316,6 +1316,37 @@ export interface MessagingConnectorBridge {
     reloadOrganizer(): Promise<void>;
     openOrganizerExternal(): Promise<void>;
   };
+
+  externalAssistants?: {
+    getState(): Promise<ExternalAssistantsUiState>;
+    discover(): Promise<ExternalAssistantsUiState>;
+    setApproval(input: {
+      provider: "chatgpt" | "claude" | "gemini";
+      approved?: boolean;
+      canFeedQa?: boolean;
+      canTaskDelegation?: boolean;
+    }): Promise<ExternalAssistantsUiState>;
+  };
+}
+
+export interface ExternalAssistantUiItem {
+  provider: "chatgpt" | "claude" | "gemini";
+  displayName: string;
+  cliBinary: string;
+  installed: boolean;
+  signedIn: boolean;
+  statusLabel: string;
+  cliVersion: string | null;
+  accountLabel: string | null;
+  approved: boolean;
+  canFeedQa: boolean;
+  canTaskDelegation: boolean;
+}
+
+export interface ExternalAssistantsUiState {
+  assistants: ExternalAssistantUiItem[];
+  lastSyncedAtIso: string | null;
+  syncError: string | null;
 }
 
 export type WorkspaceTab = "organizer" | "brain";

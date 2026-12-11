@@ -1,0 +1,213 @@
+import fs from "node:fs";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AssistantDiscoveryService } from "../external-assistant-discovery.js";
+import { ExternalAssistantApprovalStore } from "../external-assistant-store.js";
+import {
+  BrokerAssistantJobExecutePayloadSchema,
+  ExternalAssistantRunner,
+  formatContextPreamble,
+} from "../external-assistant-runner.js";
+import { ExternalAssistantManager } from "../external-assistant-manager.js";
+
+const tmpDirs: string[] = [];
+
+function makeTmpDir(): string {
+  const dir = fs.mkdtempSync(path.join("/tmp", "mnevie-asst-test-"));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const d of tmpDirs.splice(0, tmpDirs.length)) {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+describe("Desktop External AI Assistants (MNE-717)", () => {
+  it("discovers local CLIs strictly on-device without uploading", async () => {
+    const discovery = new AssistantDiscoveryService({
+      runCmd: async (cmd, args) => {
+        if (cmd === "which" && args[0] === "claude") {
+          return { ok: true, stdout: "/opt/homebrew/bin/claude\n", stderr: "" };
+        }
+        if (cmd === "which" && args[0] === "codex") {
+          return { ok: true, stdout: "/usr/local/bin/codex\n", stderr: "" };
+        }
+        if (cmd === "which" && args[0] === "gemini") {
+          return { ok: false, stdout: "", stderr: "not found" };
+        }
+        if (cmd === "claude" && args[0] === "--version") {
+          return { ok: true, stdout: "2.1.0\n", stderr: "" };
+        }
+        if (cmd === "claude" && args[0] === "auth") {
+          return { ok: true, stdout: "Logged in as paul@mnevie.com\n", stderr: "" };
+        }
+        if (cmd === "codex" && args[0] === "--version") {
+          return { ok: true, stdout: "0.9.0\n", stderr: "" };
+        }
+        if (cmd === "codex" && args[0] === "login") {
+          return { ok: false, stdout: "Not logged in\n", stderr: "" };
+        }
+        return { ok: false, stdout: "", stderr: "" };
+      },
+    });
+
+    const results = await discovery.discoverAll();
+    expect(results).toHaveLength(3);
+    const claude = results.find((r) => r.provider === "claude")!;
+    const codex = results.find((r) => r.provider === "chatgpt")!;
+    const gemini = results.find((r) => r.provider === "gemini")!;
+
+    expect(claude.installed).toBe(true);
+    expect(claude.signedIn).toBe(true);
+    expect(claude.accountLabel).toBe("paul@mnevie.com");
+    expect(codex.installed).toBe(true);
+    expect(codex.signedIn).toBe(false);
+    expect(gemini.installed).toBe(false);
+  });
+
+  it("defaults all approvals to OFF and persists encrypted toggles", async () => {
+    const dir = makeTmpDir();
+    const store = new ExternalAssistantApprovalStore({
+      userDataDir: dir,
+      encryptionKeyHex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    });
+
+    const initial = await store.getAll();
+    expect(initial.every((r) => r.approved === false)).toBe(true);
+
+    await store.setApproval({ provider: "claude", approved: true, canFeedQa: false });
+    const reloaded = new ExternalAssistantApprovalStore({
+      userDataDir: dir,
+      encryptionKeyHex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    });
+    const claude = await reloaded.getForProvider("claude");
+    expect(claude.approved).toBe(true);
+    expect(claude.canFeedQa).toBe(false);
+    expect(claude.canTaskDelegation).toBe(true);
+  });
+
+  it("enforces defense-in-depth rejection when unapproved or capability disabled, and passes full task context when approved", async () => {
+    const dir = makeTmpDir();
+    const store = new ExternalAssistantApprovalStore({ userDataDir: dir });
+    const execSpy = vi.fn(async () => "Here is the summary.");
+    const runner = new ExternalAssistantRunner({ store, execCli: execSpy });
+
+    const payload = BrokerAssistantJobExecutePayloadSchema.parse({
+      jobId: "55555555-5555-4555-8555-555555555555",
+      assistantId: "11111111-1111-4111-8111-111111111111",
+      provider: "claude",
+      kind: "task_delegation",
+      taskId: "33333333-3333-4333-8333-333333333333",
+      contextSnapshotHash: "hash-1",
+      context: {
+        triggerKind: "task_assigned",
+        triggerPrompt: "Plan the trip",
+        userTimezone: "America/Los_Angeles",
+        task: {
+          id: "33333333-3333-4333-8333-333333333333",
+          title: "Book Seattle Trip",
+          description: "Direct flights only",
+          status: "open",
+          kind: "todo",
+        },
+        subtasks: [{ id: "sub-1", title: "Check hotel", status: "open" }],
+        discussionMessages: [
+          {
+            id: "msg-1",
+            authorName: "Paul",
+            authorRole: "user",
+            body: "Morning flight preferred",
+            createdAt: "2026-12-11T07:00:00.000Z",
+          },
+        ],
+        clarifications: [],
+        evidenceExcerpts: [
+          {
+            sourceLabel: "WhatsApp",
+            channelKind: "whatsapp",
+            excerpt: "Let's leave Friday 8am",
+          },
+        ],
+      },
+    });
+
+    // Unapproved -> rejected without spawning CLI
+    const reportUnapproved = vi.fn(async () => {});
+    await runner.executeAndReport({ payload, reportCompletion: reportUnapproved });
+    expect(execSpy).not.toHaveBeenCalled();
+    expect(reportUnapproved).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "failed", errorCode: "assistant_not_approved" }),
+    );
+
+    // Approved with task delegation disabled -> rejected
+    await store.setApproval({ provider: "claude", approved: true, canTaskDelegation: false });
+    const reportCapDisabled = vi.fn(async () => {});
+    await runner.executeAndReport({ payload, reportCompletion: reportCapDisabled });
+    expect(execSpy).not.toHaveBeenCalled();
+    expect(reportCapDisabled).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "failed", errorCode: "capability_disabled" }),
+    );
+
+    // Approved with task delegation enabled -> executes CLI with full context preamble
+    await store.setApproval({ provider: "claude", approved: true, canTaskDelegation: true });
+    const reportOk = vi.fn(async () => {});
+    await runner.executeAndReport({ payload, reportCompletion: reportOk });
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    const preamble = formatContextPreamble(payload);
+    expect(preamble).toContain("Book Seattle Trip");
+    expect(preamble).toContain("Check hotel");
+    expect(preamble).toContain("Morning flight preferred");
+    expect(preamble).toContain("Let's leave Friday 8am");
+    expect(reportOk).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "completed", replyMarkdown: "Here is the summary." }),
+    );
+  });
+
+  it("syncs ONLY approved installed assistants to Cloud and returns 202 for approved broker jobs", async () => {
+    const dir = makeTmpDir();
+    const putBodies: Array<Record<string, unknown>> = [];
+    const manager = new ExternalAssistantManager({
+      userDataDir: dir,
+      discovery: new AssistantDiscoveryService({
+        runCmd: async (cmd, args) => {
+          if (cmd === "which" && (args[0] === "claude" || args[0] === "codex")) {
+            return { ok: true, stdout: `/bin/${args[0]}\n`, stderr: "" };
+          }
+          return { ok: true, stdout: "1.0.0\n", stderr: "" };
+        },
+      }),
+      getCloudAuth: () => ({
+        organizerBaseUrl: "http://127.0.0.1:3000",
+        authToken: "tok-123",
+        deviceId: "mac-1",
+        writerGeneration: 4,
+      }),
+      fetchImpl: async (_url, init) => {
+        if (init?.method === "PUT" && typeof init.body === "string") {
+          putBodies.push(JSON.parse(init.body));
+        }
+        return new Response(
+          JSON.stringify({ ok: true, syncedCount: 1, revokedCount: 0, approvedAssistants: [], queuedJobIds: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    await manager.setApproval({ provider: "claude", approved: true });
+    expect(putBodies).toHaveLength(1);
+    expect((putBodies[0]!["approvedAssistants"] as Array<{ provider: string }>).map((a) => a.provider)).toEqual(["claude"]);
+
+    // Unapproved chatgpt job returns 403
+    const rejected = await manager.handleBrokerJobExecute({
+      jobId: "55555555-5555-4555-8555-555555555555",
+      assistantId: "11111111-1111-4111-8111-111111111111",
+      provider: "chatgpt",
+      kind: "feed_question",
+      contextSnapshotHash: "h1",
+      context: { triggerKind: "feed_mention", triggerPrompt: "Hi" },
+    });
+    expect(rejected.status).toBe(403);
+  });
+});

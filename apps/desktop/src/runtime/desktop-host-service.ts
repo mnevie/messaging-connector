@@ -52,6 +52,7 @@ import {
   type UpdaterStatusEvent,
 } from "@mnevie/connector-kit/platform";
 import { createPlatformSecretStore } from "./windows-dpapi-store.js";
+import { ExternalAssistantManager } from "./external-assistant-manager.js";
 import {
   createConnectorShell,
   type ConnectorShell,
@@ -89,6 +90,7 @@ import type {
   EmailForwardingUpdateInput,
   EvalParticipationActionResult,
   ExportDesktopDiagnosticsResult,
+  ExternalAssistantsUiState,
   IssuedLocalAppTokenView,
   LocalAiAppGrantView,
   LocalMcpEndpointUiInfo,
@@ -379,6 +381,16 @@ export interface DesktopHostServiceHandle {
     rotateLocalAppToken(clientId: string): Promise<AiPermissionsActionResult>;
     revokeLocalApp(clientId: string): Promise<AiPermissionsActionResult>;
     revokeCloudApp(clientId: string): Promise<AiPermissionsActionResult>;
+  };
+  externalAssistants: {
+    getState(): Promise<ExternalAssistantsUiState>;
+    discover(): Promise<ExternalAssistantsUiState>;
+    setApproval(input: {
+      provider: "chatgpt" | "claude" | "gemini";
+      approved?: boolean;
+      canFeedQa?: boolean;
+      canTaskDelegation?: boolean;
+    }): Promise<ExternalAssistantsUiState>;
   };
   getLocalMcpEndpoint(): LocalMcpEndpointUiInfo;
   brainMigration: {
@@ -1225,6 +1237,23 @@ export async function startDesktopHostService(
           state: getUiState(),
           errorCode: "instance_lock_not_acquired",
           errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+      },
+      externalAssistants: {
+        getState: async () => ({
+          assistants: [],
+          lastSyncedAtIso: null,
+          syncError: "Messaging Connector instance lock not acquired.",
+        }),
+        discover: async () => ({
+          assistants: [],
+          lastSyncedAtIso: null,
+          syncError: "Messaging Connector instance lock not acquired.",
+        }),
+        setApproval: async () => ({
+          assistants: [],
+          lastSyncedAtIso: null,
+          syncError: "Messaging Connector instance lock not acquired.",
         }),
       },
       brain: {
@@ -3614,6 +3643,26 @@ export async function startDesktopHostService(
         }
       },
     },
+    externalAssistants: (() => {
+      let cachedCloudAuth: { authBaseUrl: string; accessToken: string } | null = null;
+      const manager = new ExternalAssistantManager({
+        userDataDir: hostPaths.baseDir,
+        getCloudAuth: () => ({
+          organizerBaseUrl: cachedCloudAuth?.authBaseUrl ?? null,
+          authToken: cachedCloudAuth?.accessToken ?? null,
+          deviceId: "desktop-device-1",
+          writerGeneration: 1,
+        }),
+      });
+      return {
+        getState: () => manager.getState(),
+        discover: () => manager.discoverAndGetState(),
+        setApproval: async (input) => {
+          cachedCloudAuth = await resolveCloudAuth();
+          return manager.setApproval(input);
+        },
+      };
+    })(),
     brainMigration: {
       getState: () => brainMigrationController.getState(),
       startMigration: (input) => brainMigrationController.runMigration(input),

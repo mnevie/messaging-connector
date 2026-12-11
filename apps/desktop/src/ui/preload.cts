@@ -21,6 +21,7 @@ import type {
   EmailForwardingUpdateInput,
   EvalParticipationActionResult,
   ExportDesktopDiagnosticsResult,
+  ExternalAssistantsUiState,
   MemoryExplorerActionResult,
   MemoryExplorerBrowseInput,
   MemoryExplorerBrowseResult,
@@ -333,6 +334,22 @@ const bridge: MessagingConnectorBridge = {
       ipcRenderer.invoke("mc:workspace:reload-organizer") as Promise<void>,
     openOrganizerExternal: () =>
       ipcRenderer.invoke("mc:workspace:open-organizer-external") as Promise<void>,
+  },
+
+  externalAssistants: {
+    getState: () =>
+      ipcRenderer.invoke(
+        "mc:external-assistants:get-state",
+      ) as Promise<ExternalAssistantsUiState>,
+    discover: () =>
+      ipcRenderer.invoke(
+        "mc:external-assistants:discover",
+      ) as Promise<ExternalAssistantsUiState>,
+    setApproval: (input) =>
+      ipcRenderer.invoke(
+        "mc:external-assistants:set-approval",
+        input,
+      ) as Promise<ExternalAssistantsUiState>,
   },
 };
 

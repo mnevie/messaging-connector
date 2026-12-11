@@ -587,6 +587,28 @@ export function registerControlWindowIpcHandlers(
     return service.aiPermissions.revokeCloudApp(assertNonEmptyString(clientId, "clientId"));
   });
 
+  handle("mc:external-assistants:get-state", () =>
+    service.externalAssistants.getState(),
+  );
+  handle("mc:external-assistants:discover", () =>
+    service.externalAssistants.discover(),
+  );
+  handle("mc:external-assistants:set-approval", (rawInput) => {
+    const valid = assertPlainRecord(rawInput, "input");
+    const provider = assertNonEmptyString(valid["provider"], "provider");
+    if (provider !== "chatgpt" && provider !== "claude" && provider !== "gemini") {
+      throw new TypeError(`Invalid IPC argument "provider".`);
+    }
+    return service.externalAssistants.setApproval({
+      provider,
+      ...(typeof valid["approved"] === "boolean" ? { approved: valid["approved"] } : {}),
+      ...(typeof valid["canFeedQa"] === "boolean" ? { canFeedQa: valid["canFeedQa"] } : {}),
+      ...(typeof valid["canTaskDelegation"] === "boolean"
+        ? { canTaskDelegation: valid["canTaskDelegation"] }
+        : {}),
+    });
+  });
+
   handle("mc:brain-migration:get-state", () => service.brainMigration.getState());
   handle("mc:brain-migration:start", (rawInput) => {
     const valid = assertOptionalPlainRecord(rawInput, "input");
