@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { BrainInferenceHttpAdapter, BrainInferenceHttpError } from "./brain-inference-http.js";
+import { z } from "zod";
+import {
+  BrainInferenceHttpAdapter,
+  BrainInferenceHttpError,
+  zodSchemaToJsonSchema,
+} from "./brain-inference-http.js";
 import type { WorkerProcessTransport } from "./brain-ipc-protocol.js";
 import { BrainWorkerHost } from "./brain-worker-host.js";
 
@@ -138,5 +143,26 @@ describe("BrainInferenceHttpAdapter & BrainWorkerHost auth recovery (MNE-714)", 
     expect(onAuthRejected).toHaveBeenCalledTimes(1);
     expect(onAuthRejected).toHaveBeenCalledWith({ status: 401, code: "unauthorized" });
     void host.dispose();
+  });
+
+  it("zodSchemaToJsonSchema converts ZodLiteral, ZodRecord, and empty ZodObject to Vertex-compatible schemas", () => {
+    const schema = z.object({
+      kind: z.literal("reminder"),
+      count: z.literal(1),
+      flag: z.literal(true),
+      metadata: z.record(z.unknown()),
+      emptyObj: z.object({}),
+    });
+
+    const jsonSchema = zodSchemaToJsonSchema(schema) as {
+      type: string;
+      properties: Record<string, unknown>;
+    };
+    expect(jsonSchema.type).toBe("object");
+    expect(jsonSchema.properties["kind"]).toEqual({ type: "string", enum: ["reminder"] });
+    expect(jsonSchema.properties["count"]).toEqual({ type: "number", enum: [1] });
+    expect(jsonSchema.properties["flag"]).toEqual({ type: "boolean", enum: [true] });
+    expect(jsonSchema.properties["metadata"]).toEqual({ type: "string" });
+    expect(jsonSchema.properties["emptyObj"]).toEqual({ type: "string" });
   });
 });
