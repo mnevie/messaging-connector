@@ -643,4 +643,63 @@ describe("Persisted Pause Controls & Desktop UI Status (pure-TS)", () => {
       g["HTMLElement"] = prevHtmlElement;
     }
   });
+
+  it("persists autoPausedIncomingIds across restarts and resumes incoming connectors when halt clears (MNE-749)", async () => {
+    const userDataDir = makeTempDir();
+    const cfg: ConnectorAppConfig = {
+      incoming: [{ id: "synthetic-in", package: "@mnevie/synthetic-in", enabled: true, config: {} }],
+      outgoing: [{ id: "mnevie", package: "@mnevie/synthetic-mnevie", enabled: true, config: {} }],
+      routes: [{ incomingId: "synthetic-in", outgoingId: "mnevie", enabled: true }],
+    };
+
+    const host1 = await startDesktopHostService({
+      userDataDir,
+      connectorsConfig: cfg,
+      pluginOverrides: {
+        "@mnevie/synthetic-in": createControllableIncomingPlugin("synthetic-in"),
+        "@mnevie/synthetic-mnevie": createNoopOutgoingCloudPlugin(),
+      },
+    });
+    try {
+      await host1.brain.setPauseMode("paused_all");
+      expect(host1.getUiState().incoming[0]?.snapshot?.status).toBe("paused");
+    } finally {
+      await host1.stop();
+    }
+
+    // Verify autoPausedIncomingIds persisted in brain-pause-state.json
+    const pauseFile = path.join(userDataDir, "brain-pause-state.json");
+    const persisted = JSON.parse(fs.readFileSync(pauseFile, "utf8")) as {
+      pauseMode: string;
+      autoPausedIncomingIds?: string[];
+    };
+    expect(persisted.pauseMode).toBe("paused_all");
+    expect(persisted.autoPausedIncomingIds).toContain("synthetic-in");
+
+    // Simulate a restart where the incoming plugin starts paused (e.g. persisted pause in connector DB)
+    const basePlugin = createControllableIncomingPlugin("synthetic-in");
+    const restartPlugin: IncomingConnectorPlugin = {
+      ...basePlugin,
+      create: async (ctx) => {
+        const inst = await basePlugin.create(ctx);
+        await inst.invokeAction("pause");
+        return inst;
+      },
+    };
+    const host2 = await startDesktopHostService({
+      userDataDir,
+      connectorsConfig: cfg,
+      pluginOverrides: {
+        "@mnevie/synthetic-in": restartPlugin,
+        "@mnevie/synthetic-mnevie": createNoopOutgoingCloudPlugin(),
+      },
+    });
+    try {
+      expect(host2.getUiState().incoming[0]?.snapshot?.status).toBe("paused");
+      await host2.brain.setPauseMode("active");
+      expect(host2.getUiState().incoming[0]?.snapshot?.status).toBe("connected");
+    } finally {
+      await host2.stop();
+    }
+  });
 });

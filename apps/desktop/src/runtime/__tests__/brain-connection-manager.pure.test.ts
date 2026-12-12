@@ -327,4 +327,193 @@ describe("BrainConnectionManager (pure-TS)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("reconnects and re-acquires lease on 409 lease_expired without entering confirmed_another_holder (MNE-749)", async () => {
+    vi.useFakeTimers();
+    try {
+      let acquireCount = 0;
+      const leaseStateMachine = new LeaseStateMachine({ deviceId: "mac-1" });
+      leaseStateMachine.onSignedIn({ userId: "user-1" });
+
+      const manager = new BrainConnectionManager(
+        {
+          brokerBaseUrl: "https://broker.example.test",
+          authToken: "bearer-test-token",
+          deviceId: "mac-1",
+          brainVersion: "0.2.7",
+          reconnectBaseDelayMs: 500,
+          reconnectMaxDelayMs: 2_000,
+          sessionHeartbeatMs: 0,
+          leaseHeartbeatMs: 0,
+        },
+        {
+          leaseStateMachine,
+          fetchImpl: async (input) => {
+            const url = new URL(String(input));
+            if (url.pathname === "/v1/brain/handshake") {
+              return jsonResponse(200, {
+                status: "ok",
+                serverProtocolVersion: "1.0.0",
+                minSupportedBrainVersion: "0.1.0",
+                brainAuthorityMode: "desktop_primary",
+              });
+            }
+            if (url.pathname === "/v1/brain/lease/acquire") {
+              acquireCount += 1;
+              return jsonResponse(200, {
+                leaseId: `lease-${acquireCount}`,
+                brainDeviceId: "mac-1",
+                writerGeneration: acquireCount,
+                acquiredAt: "2026-12-11T00:00:00.000Z",
+                expiresAt: "2026-12-11T00:01:00.000Z",
+                status: "active",
+              });
+            }
+            if (url.pathname === "/v1/sessions/register") {
+              return jsonResponse(200, { registered: true, writerGeneration: acquireCount });
+            }
+            if (url.pathname === "/v1/brain/lease/heartbeat") {
+              return jsonResponse(409, {
+                error: "lease_expired",
+                currentWriterGeneration: 1,
+                status: "expired",
+              });
+            }
+            return jsonResponse(404, {});
+          },
+          streamConnector: async () => ({ close: () => {} }),
+        },
+      );
+
+      await manager.start();
+      expect(leaseStateMachine.getSnapshot().state).toBe("online_lease_held");
+
+      expect(await manager.sendLeaseHeartbeat()).toBe(false);
+      expect(leaseStateMachine.getSnapshot().state).toBe("offline_lease_unverified");
+      expect(leaseStateMachine.getSnapshot().holderDeviceId).toBeNull();
+      expect(manager.getStatus().status).toBe("offline");
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(acquireCount).toBe(2);
+      expect(manager.getStatus().status).toBe("connected");
+      expect(leaseStateMachine.getSnapshot().state).toBe("online_lease_held");
+      expect(leaseStateMachine.getSnapshot().writerGeneration).toBe(2);
+      manager.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconnects on same-device 403 rejected_stale_generation but locks out on superseded other-device 403 (MNE-749)", async () => {
+    vi.useFakeTimers();
+    try {
+      let heartbeatResponse: { status: number; body: Record<string, unknown> } = {
+        status: 403,
+        body: {
+          error: "rejected_stale_generation",
+          currentWriterGeneration: 2,
+          status: "active",
+          activeLease: {
+            leaseId: "lease-2",
+            brainDeviceId: "mac-1",
+            writerGeneration: 2,
+          },
+        },
+      };
+
+      const leaseStateMachine = new LeaseStateMachine({ deviceId: "mac-1" });
+      leaseStateMachine.onSignedIn({ userId: "user-1" });
+
+      const manager = new BrainConnectionManager(
+        {
+          brokerBaseUrl: "https://broker.example.test",
+          authToken: "bearer-test-token",
+          deviceId: "mac-1",
+          brainVersion: "0.2.7",
+          reconnectBaseDelayMs: 500,
+          reconnectMaxDelayMs: 2_000,
+          sessionHeartbeatMs: 0,
+          leaseHeartbeatMs: 0,
+        },
+        {
+          leaseStateMachine,
+          fetchImpl: async (input) => {
+            const url = new URL(String(input));
+            if (url.pathname === "/v1/brain/handshake") {
+              return jsonResponse(200, {
+                status: "ok",
+                serverProtocolVersion: "1.0.0",
+                minSupportedBrainVersion: "0.1.0",
+                brainAuthorityMode: "desktop_primary",
+              });
+            }
+            if (url.pathname === "/v1/brain/lease/acquire") {
+              return jsonResponse(200, {
+                leaseId: "lease-2",
+                brainDeviceId: "mac-1",
+                writerGeneration: 2,
+                acquiredAt: "2026-12-11T00:00:00.000Z",
+                expiresAt: "2026-12-11T00:01:00.000Z",
+                status: "active",
+              });
+            }
+            if (url.pathname === "/v1/sessions/register") {
+              return jsonResponse(200, { registered: true, writerGeneration: 2 });
+            }
+            if (url.pathname === "/v1/brain/lease/heartbeat") {
+              return jsonResponse(heartbeatResponse.status, heartbeatResponse.body);
+            }
+            return jsonResponse(404, {});
+          },
+          streamConnector: async () => ({ close: () => {} }),
+        },
+      );
+
+      await manager.start();
+      expect(leaseStateMachine.getSnapshot().state).toBe("online_lease_held");
+
+      // 1. Same-device activeLease -> reconnects instead of confirmed_another_holder
+      expect(await manager.sendLeaseHeartbeat()).toBe(false);
+      expect(leaseStateMachine.getSnapshot().state).toBe("offline_lease_unverified");
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(leaseStateMachine.getSnapshot().state).toBe("online_lease_held");
+
+      // 2. Legacy server without activeLease and status !== "superseded" -> reconnects
+      heartbeatResponse = {
+        status: 403,
+        body: {
+          error: "rejected_stale_generation",
+          currentWriterGeneration: 2,
+          status: "active",
+        },
+      };
+      expect(await manager.sendLeaseHeartbeat()).toBe(false);
+      expect(leaseStateMachine.getSnapshot().state).toBe("offline_lease_unverified");
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(leaseStateMachine.getSnapshot().state).toBe("online_lease_held");
+
+      // 3. Genuine other-device superseded -> transitions to confirmed_another_holder
+      heartbeatResponse = {
+        status: 403,
+        body: {
+          error: "rejected_stale_generation",
+          currentWriterGeneration: 3,
+          status: "superseded",
+          activeLease: {
+            leaseId: "lease-3",
+            brainDeviceId: "mac-2",
+            writerGeneration: 3,
+          },
+        },
+      };
+      expect(await manager.sendLeaseHeartbeat()).toBe(false);
+      expect(leaseStateMachine.getSnapshot().state).toBe("confirmed_another_holder");
+      expect(leaseStateMachine.getSnapshot().holderDeviceId).toBe("mac-2");
+      manager.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -487,6 +487,53 @@ export class BrainConnectionManager {
     return !hasExplicitHolder && (errCode === "session_superseded" || errCode === "");
   }
 
+  private extractHolderDeviceId(payload: unknown): string | null {
+    if (!payload || typeof payload !== "object") {
+      return null;
+    }
+    const record = payload as Record<string, unknown>;
+    const activeLease =
+      record["activeLease"] && typeof record["activeLease"] === "object"
+        ? (record["activeLease"] as Record<string, unknown>)
+        : {};
+    const raw =
+      typeof activeLease["brainDeviceId"] === "string"
+        ? activeLease["brainDeviceId"]
+        : typeof record["holderDeviceId"] === "string"
+          ? record["holderDeviceId"]
+          : null;
+    const trimmed = raw?.trim();
+    return trimmed ? trimmed : null;
+  }
+
+  private isReconnectableLeaseLoss(payload: unknown): boolean {
+    if (!payload || typeof payload !== "object") {
+      return false;
+    }
+    const record = payload as Record<string, unknown>;
+    const errCode = typeof record["error"] === "string" ? record["error"] : "";
+    const status = typeof record["status"] === "string" ? record["status"] : "";
+
+    // Own lease expired while asleep/offline: no other device holds it; reconnect to re-acquire.
+    if (errCode === "lease_expired" || status === "expired") {
+      return true;
+    }
+
+    const holderDeviceId = this.extractHolderDeviceId(payload);
+    // Active lease is still held by this same device (e.g. stale generation after reconnect race).
+    if (holderDeviceId !== null && holderDeviceId === this.deviceId) {
+      return true;
+    }
+
+    // Legacy server without activeLease on rejected_stale_generation: only treat as another holder
+    // when status === "superseded" (which session-broker sets when brainDeviceId !== existing.brainDeviceId).
+    if (errCode === "rejected_stale_generation" && status !== "superseded" && holderDeviceId === null) {
+      return true;
+    }
+
+    return false;
+  }
+
   private isLeaseConflict403(payload: unknown): boolean {
     if (!payload || typeof payload !== "object") {
       return false;
@@ -545,23 +592,26 @@ export class BrainConnectionManager {
   }
 
   private handle409AnotherHolder(payload: unknown): void {
+    const record =
+      payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
+    const errCode =
+      typeof record["error"] === "string" ? record["error"] : "confirmed_another_holder";
+    const holderDeviceId = this.extractHolderDeviceId(payload);
+
+    if (holderDeviceId !== null && holderDeviceId === this.deviceId) {
+      this.scheduleReconnect(errCode);
+      return;
+    }
+
     this.running = false;
     this.clearAllTimers();
     this.closeStream();
     this.nextReconnectDelayMs = null;
 
-    const record =
-      payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
     const activeLease =
       record["activeLease"] && typeof record["activeLease"] === "object"
         ? (record["activeLease"] as Record<string, unknown>)
         : {};
-    const holderDeviceId =
-      typeof activeLease["brainDeviceId"] === "string"
-        ? activeLease["brainDeviceId"]
-        : typeof record["holderDeviceId"] === "string"
-          ? record["holderDeviceId"]
-          : null;
     const holderDeviceLabel =
       typeof record["holderDeviceLabel"] === "string"
         ? record["holderDeviceLabel"]
@@ -573,8 +623,7 @@ export class BrainConnectionManager {
           ? activeLease["writerGeneration"]
           : undefined;
 
-    this.lastError =
-      typeof record["error"] === "string" ? record["error"] : "confirmed_another_holder";
+    this.lastError = errCode;
     this.leaseStateMachine.onAnotherHolderConfirmed({
       holderDeviceId,
       holderDeviceLabel,
@@ -708,11 +757,27 @@ export class BrainConnectionManager {
         return false;
       }
       if (res.status === 409) {
+        if (this.isReconnectableLeaseLoss(res.data)) {
+          const errCode =
+            res.data && typeof res.data === "object" && typeof res.data["error"] === "string"
+              ? res.data["error"]
+              : "lease_expired";
+          this.scheduleReconnect(errCode);
+          return false;
+        }
         this.handle409AnotherHolder(res.data);
         return false;
       }
       if (res.status === 401 || res.status === 403) {
         if (res.status === 403 && this.isLeaseConflict403(res.data)) {
+          if (this.isReconnectableLeaseLoss(res.data)) {
+            const errCode =
+              res.data && typeof res.data === "object" && typeof res.data["error"] === "string"
+                ? res.data["error"]
+                : "rejected_stale_generation";
+            this.scheduleReconnect(errCode);
+            return false;
+          }
           this.handle409AnotherHolder(res.data);
           return false;
         }
@@ -759,6 +824,14 @@ export class BrainConnectionManager {
       return null;
     }
     if (res.status === 409) {
+      if (this.isReconnectableLeaseLoss(res.data)) {
+        const errCode =
+          res.data && typeof res.data === "object" && typeof res.data["error"] === "string"
+            ? res.data["error"]
+            : "lease_conflict_self";
+        this.scheduleReconnect(errCode);
+        return null;
+      }
       this.handle409AnotherHolder(res.data);
       return null;
     }

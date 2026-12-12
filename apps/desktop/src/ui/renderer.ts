@@ -891,8 +891,15 @@ function renderSidebar(state: AppUiState): void {
   navList.replaceChildren(fragment);
 }
 
-function getRouteStatusBadge(route: RouteStatusView): { status: string; label: string } {
+function getRouteStatusBadge(
+  route: RouteStatusView,
+  state?: AppUiState,
+): { status: string; label: string } {
   if (!route.enabled) {
+    return { status: "paused", label: "Paused" };
+  }
+  const incomingSlot = state?.incoming.find((s) => s.manifest.id === route.incomingId);
+  if (incomingSlot?.snapshot?.status === "paused") {
     return { status: "paused", label: "Paused" };
   }
   if (route.lastError) {
@@ -1157,7 +1164,7 @@ function renderRoutesTable(
     }
 
     const tdStatus = document.createElement("td");
-    const badgeInfo = getRouteStatusBadge(route);
+    const badgeInfo = getRouteStatusBadge(route, state);
     tdStatus.appendChild(createBadge(badgeInfo.status, badgeInfo.label));
     tr.appendChild(tdStatus);
 
