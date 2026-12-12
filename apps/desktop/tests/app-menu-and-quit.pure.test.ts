@@ -111,8 +111,17 @@ describe("R5 application menu, naming, userData continuity & version", () => {
     expect(postRenamePaths.baseDir).toBe(legacyPaths.baseDir);
   });
 
-  it("bumps version to 0.2.6 while preserving compatibility identifiers and using Mnevie Brain in host errors", async () => {
-    expect(DESKTOP_CONNECTOR_VERSION).toBe("0.2.6");
+  it("derives DESKTOP_CONNECTOR_VERSION from package.json while preserving compatibility identifiers and using Mnevie Brain in host errors", async () => {
+    const desktopPkg = JSON.parse(
+      fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    ) as { version: string };
+    const rootPkg = JSON.parse(
+      fs.readFileSync(new URL("../../../package.json", import.meta.url), "utf8"),
+    ) as { version: string };
+
+    expect(desktopPkg.version).toMatch(/^\d+\.\d+\.\d+/);
+    expect(rootPkg.version).toBe(desktopPkg.version);
+    expect(DESKTOP_CONNECTOR_VERSION).toBe(desktopPkg.version);
     expect(DESKTOP_CONNECTOR_APP_NAME).toBe("Mnevie Brain");
     expect(DESKTOP_CONNECTOR_APP_ID).toBe("com.mnevie.messaging-connector");
     expect(DEFAULT_DESKTOP_UPDATE_FEED_URL).toBe(
@@ -125,7 +134,7 @@ describe("R5 application menu, naming, userData continuity & version", () => {
       connectorsConfig: { incoming: [], outgoing: [], routes: [] },
     });
     expect(handle.getUiState().appName).toBe("Mnevie Brain");
-    expect(handle.getUiState().appVersion).toBe("0.2.6");
+    expect(handle.getUiState().appVersion).toBe(desktopPkg.version);
     await handle.stop();
 
     const stoppedRes = await handle.invokeAction("incoming", "whatsapp", "resume");
