@@ -143,11 +143,12 @@ import { BrainMigrationController } from "./brain-migration-controller.js";
 import { DeviceSwitchController } from "./device-switch-controller.js";
 import { SignOutLifecycleController } from "./sign-out-lifecycle.js";
 import { migrateLegacyChannelStorage } from "./storage-migration.js";
+import { DESKTOP_CONNECTOR_VERSION } from "./app-version.js";
 import { VaultBindingManager } from "./vault-binding-manager.js";
 
 export const DESKTOP_CONNECTOR_APP_NAME = "Mnevie Brain" as const;
 export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as const;
-export const DESKTOP_CONNECTOR_VERSION = "0.2.6" as const;
+export { DESKTOP_CONNECTOR_VERSION };
 export const DEFAULT_DESKTOP_UPDATE_FEED_URL =
   "https://github.com/mnevie/messaging-connector/releases/latest/download" as const;
 export const DESTINATION_CONFIG_SECRET_PREFIX = "config:" as const;

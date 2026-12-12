@@ -77,6 +77,7 @@ import type {
   ShadowParityDiagnosticsView,
   VaultLifecycleUiState,
 } from "../ui/ipc-types.js";
+import { DESKTOP_CONNECTOR_VERSION } from "./app-version.js";
 import {
   BrainConnectionManager,
   type BrokerStreamConnector,
@@ -461,7 +462,7 @@ export function createBrainWorkerController(
   deps: BrainWorkerControllerDeps = {},
 ): BrainWorkerController {
   const nowFn = deps.now ?? (() => Date.now());
-  const defaultBrainVersion = deps.brainVersion ?? "0.2.6";
+  const defaultBrainVersion = deps.brainVersion ?? DESKTOP_CONNECTOR_VERSION;
   let runtimeBrainVersion = defaultBrainVersion;
   const ocrPort: OcrPort =
     deps.ocrPort ??
