@@ -85,6 +85,7 @@ describe("Desktop Primary E2E: WhatsApp ingestion -> inference -> Cloud Organize
 
     const httpRequests: Array<{ url: string; method: string; body: unknown }> = [];
     const proposalUpsertPayloads: Array<Record<string, unknown>> = [];
+    const inferencePayloads: Array<Record<string, unknown>> = [];
 
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -137,6 +138,7 @@ describe("Desktop Primary E2E: WhatsApp ingestion -> inference -> Cloud Organize
       }
 
       if (url.endsWith("/api/mobile/brain/inference")) {
+        if (body) inferencePayloads.push(body);
         const reqBody = body as { kind?: string };
         if (reqBody.kind === "structured") {
           return new Response(
@@ -213,6 +215,7 @@ describe("Desktop Primary E2E: WhatsApp ingestion -> inference -> Cloud Organize
       secretStore: createInMemorySecretStore(),
       fetchImpl,
       now: () => nowMs,
+      timeZone: "America/Los_Angeles",
       onShadowActionResult: (res) => {
         actionResults.push(res);
       },
@@ -355,6 +358,7 @@ describe("Desktop Primary E2E: WhatsApp ingestion -> inference -> Cloud Organize
     let nowMs = t0;
 
     const proposalUpsertPayloads: Array<Record<string, unknown>> = [];
+    const inferencePayloads: Array<Record<string, unknown>> = [];
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const bodyRaw = typeof init?.body === "string" ? init.body : undefined;
@@ -402,6 +406,7 @@ describe("Desktop Primary E2E: WhatsApp ingestion -> inference -> Cloud Organize
         );
       }
       if (url.endsWith("/api/mobile/brain/inference")) {
+        if (body) inferencePayloads.push(body);
         const reqBody = body as { kind?: string };
         if (reqBody.kind === "structured") {
           return new Response(
@@ -469,6 +474,7 @@ describe("Desktop Primary E2E: WhatsApp ingestion -> inference -> Cloud Organize
       secretStore: createInMemorySecretStore(),
       fetchImpl,
       now: () => nowMs,
+      timeZone: "America/Los_Angeles",
       onShadowActionResult: (res) => {
         actionResults.push(res as { status?: string; source?: string });
       },
@@ -560,6 +566,7 @@ describe("Desktop Primary E2E: WhatsApp ingestion -> inference -> Cloud Organize
       await ctrl.flushShadowPipeline({ sweepNowMs: nowMs });
 
       expect(proposalUpsertPayloads).toHaveLength(1);
+      expect(JSON.stringify(inferencePayloads)).toContain("America/Los_Angeles");
       expect(proposalUpsertPayloads[0]?.["operation"]).toMatchObject({
         resource: "reminder",
         operation: "create",

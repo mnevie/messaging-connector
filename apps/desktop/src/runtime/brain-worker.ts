@@ -219,6 +219,19 @@ export interface BrainWorkerControllerDeps {
   onShadowMemoryResult?: (result: ClosedWindowExtractionResult) => void;
   cloudBackupClient?: CloudBackupClient;
   brokerRpcPorts?: Partial<BrokerRpcDependencyPorts>;
+  timeZone?: string;
+}
+
+function resolveHostTimeZone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (typeof tz === "string" && tz.trim().length > 0) {
+      return tz.trim();
+    }
+  } catch {
+    // Fallback to UTC when host timezone cannot be resolved
+  }
+  return "UTC";
 }
 
 export interface BrainWorkerCaptureWithAttachmentsResult extends VaultCaptureDetailedResult {
@@ -2226,8 +2239,10 @@ export function createBrainWorkerController(
             settledAt: String(payload["settledAt"] ?? new Date(nowFn()).toISOString()),
           };
 
+          const actionTimeZone = deps.timeZone?.trim() || resolveHostTimeZone();
           const actionResult = await pipeline.actionProcessor.processOpenBufferSettled(
             settledEvent,
+            { timeZone: actionTimeZone },
           );
           deps.onShadowActionResult?.(actionResult);
           if (
@@ -2271,7 +2286,11 @@ export function createBrainWorkerController(
             continue;
           }
 
-          const actionResult = await pipeline.actionProcessor.processClosedWindow(closedWindow);
+          const actionTimeZone = deps.timeZone?.trim() || resolveHostTimeZone();
+          const actionResult = await pipeline.actionProcessor.processClosedWindow(
+            closedWindow,
+            { timeZone: actionTimeZone },
+          );
           deps.onShadowActionResult?.(actionResult);
           const fenced =
             actionResult.status === "aborted_lease_expired" ||
