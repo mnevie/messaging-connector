@@ -884,4 +884,50 @@ describe("R2 & R4 Overview, Email Forwarding row, Configure buttons, and Filters
       ctx.cleanup();
     }
   });
+
+  it("shows Paused badge on Overview route when the incoming connector is paused (MNE-749)", async () => {
+    const pausedIncoming = makeIncomingSlot("apple-messages", "Apple Messages", 5);
+    pausedIncoming.snapshot = {
+      ...pausedIncoming.snapshot!,
+      status: "paused",
+      statusLabel: "Paused",
+    };
+
+    const state = makeBaseState({
+      incoming: [
+        pausedIncoming,
+        makeIncomingSlot("whatsapp", "WhatsApp", 2),
+        makeIncomingSlot("google-messages", "Google Messages", 4),
+      ],
+      routes: [
+        {
+          incomingId: "apple-messages",
+          outgoingId: "local-brain",
+          enabled: true,
+          queuedEvents: 0,
+          droppedEvents: 0,
+          deliveredEvents: 10,
+          failedDeliveries: 0,
+          lastError: null,
+          lastDeliveredAtIso: "2026-12-11T10:15:30.000Z",
+        },
+      ],
+    });
+
+    const ctx = await mountRenderer(state);
+    try {
+      await new Promise((r) => setTimeout(r, 15));
+      const badges = collectAll(ctx.viewHost).filter((el) => el.className === "badge");
+      const routeRowBadge = badges.find(
+        (b) => b.dataset["status"] === "paused" && getDeepText(b) === "Paused",
+      );
+      expect(routeRowBadge).toBeDefined();
+      const activeRouteBadge = badges.find(
+        (b) => b.dataset["status"] === "ok" && getDeepText(b) === "Active",
+      );
+      expect(activeRouteBadge).toBeUndefined();
+    } finally {
+      ctx.cleanup();
+    }
+  });
 });

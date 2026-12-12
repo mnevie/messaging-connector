@@ -998,24 +998,44 @@ function savePersistedRoutes(
   writeFileAtomic(routesFilePath, `${JSON.stringify(payload, null, 2)}\n`);
 }
 
-function loadPersistedPauseMode(filePath: string): BrainPauseMode {
+interface PersistedPauseState {
+  pauseMode: BrainPauseMode;
+  autoPausedIncomingIds: string[];
+}
+
+function loadPersistedPauseState(filePath: string): PersistedPauseState {
   if (!fs.existsSync(filePath)) {
-    return "active";
+    return { pauseMode: "active", autoPausedIncomingIds: [] };
   }
   try {
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
     const mode = raw?.["pauseMode"];
-    if (mode === "paused_processing" || mode === "paused_all" || mode === "active") {
-      return mode;
-    }
-    return "active";
+    const pauseMode: BrainPauseMode =
+      mode === "paused_processing" || mode === "paused_all" || mode === "active"
+        ? mode
+        : "active";
+    const rawIds = Array.isArray(raw?.["autoPausedIncomingIds"])
+      ? raw["autoPausedIncomingIds"]
+      : [];
+    const autoPausedIncomingIds = rawIds.filter(
+      (id): id is string => typeof id === "string" && id.trim().length > 0,
+    );
+    return { pauseMode, autoPausedIncomingIds };
   } catch {
-    return "active";
+    return { pauseMode: "active", autoPausedIncomingIds: [] };
   }
 }
 
-function savePersistedPauseMode(filePath: string, pauseMode: BrainPauseMode): void {
-  writeFileAtomic(filePath, `${JSON.stringify({ version: 1, pauseMode }, null, 2)}\n`);
+function savePersistedPauseState(
+  filePath: string,
+  pauseMode: BrainPauseMode,
+  autoPausedIncomingIds: Iterable<string>,
+): void {
+  const uniqueIds = Array.from(new Set(autoPausedIncomingIds));
+  writeFileAtomic(
+    filePath,
+    `${JSON.stringify({ version: 1, pauseMode, autoPausedIncomingIds: uniqueIds }, null, 2)}\n`,
+  );
 }
 
 function loadPersistedHostAuthorityMode(filePath: string): BrainAuthorityMode {
@@ -1140,11 +1160,12 @@ export async function startDesktopHostService(
   if (currentAuthorityMode === "desktop_primary") {
     savePersistedHostAuthorityMode(authorityStateFilePath, "desktop_primary");
   }
+  const initialPauseState = loadPersistedPauseState(pauseStateFilePath);
   let brainStatus: BrainRuntimeUiStatus = createDefaultBrainStatus(
-    loadPersistedPauseMode(pauseStateFilePath),
+    initialPauseState.pauseMode,
     currentAuthorityMode,
   );
-  const autoPausedIncomingIds = new Set<string>();
+  const autoPausedIncomingIds = new Set<string>(initialPauseState.autoPausedIncomingIds);
   let pauseSyncChain: Promise<void> = Promise.resolve();
 
   const fallbackBindingManager = new VaultBindingManager({
@@ -2323,21 +2344,30 @@ export async function startDesktopHostService(
     }
 
     if (shouldHaltCapture) {
+      let changed = false;
       for (const [id, instance] of incomingInstances.entries()) {
         const snap = instance.getSnapshot();
         if (snap.status !== "paused") {
           const res = await instance.invokeAction("pause").catch(() => ({ ok: false }));
-          if (res.ok) {
+          if (res.ok && !autoPausedIncomingIds.has(id)) {
             autoPausedIncomingIds.add(id);
+            changed = true;
           }
         }
       }
+      if (changed) {
+        savePersistedPauseState(pauseStateFilePath, nextStatus.pauseMode, autoPausedIncomingIds);
+      }
     } else if (nextStatus.leaseState !== "confirmed_another_holder") {
-      for (const id of Array.from(autoPausedIncomingIds)) {
-        autoPausedIncomingIds.delete(id);
-        const instance = incomingInstances.get(id);
-        if (instance && instance.getSnapshot().status === "paused") {
-          await instance.invokeAction("resume").catch(() => {});
+      if (autoPausedIncomingIds.size > 0) {
+        const idsToResume = Array.from(autoPausedIncomingIds);
+        autoPausedIncomingIds.clear();
+        savePersistedPauseState(pauseStateFilePath, nextStatus.pauseMode, autoPausedIncomingIds);
+        for (const id of idsToResume) {
+          const instance = incomingInstances.get(id);
+          if (instance && instance.getSnapshot().status === "paused") {
+            await instance.invokeAction("resume").catch(() => {});
+          }
         }
       }
     }
@@ -3309,7 +3339,7 @@ export async function startDesktopHostService(
         if (stopped) {
           return getUiState();
         }
-        savePersistedPauseMode(pauseStateFilePath, mode);
+        savePersistedPauseState(pauseStateFilePath, mode, autoPausedIncomingIds);
         brainStatus = {
           ...brainStatus,
           pauseMode: mode,
@@ -3328,7 +3358,7 @@ export async function startDesktopHostService(
         if (stopped) {
           return getUiState();
         }
-        savePersistedPauseMode(pauseStateFilePath, nextStatus.pauseMode);
+        savePersistedPauseState(pauseStateFilePath, nextStatus.pauseMode, autoPausedIncomingIds);
         const resolvedAuthority: BrainAuthorityMode =
           currentAuthorityMode === "desktop_primary" ||
           nextStatus.authorityMode === "desktop_primary" ||
