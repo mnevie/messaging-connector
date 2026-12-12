@@ -566,6 +566,12 @@ describe("Desktop Primary E2E: WhatsApp ingestion -> inference -> Cloud Organize
         title: "Pickup SL",
       });
       expect(actionResults).toHaveLength(1);
+
+      const diagLog = fs.readFileSync(path.join(vaultDir, "brain-worker.log"), "utf8");
+      expect(diagLog).toContain('"event":"capture_committed"');
+      expect(diagLog).toContain('"event":"job_completed"');
+      expect(diagLog).not.toContain("Remind me to pickup SL");
+      expect(diagLog).not.toContain("tok-e2e-746");
     } finally {
       await host.stop();
       ctrl.dispose();
