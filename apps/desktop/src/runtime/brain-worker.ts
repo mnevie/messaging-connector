@@ -44,6 +44,13 @@ import {
   type WriterLeaseProvider,
 } from "@mnevie/brain-actions";
 import {
+  DEFAULT_SELF_CHAT_CLOSE_AFTER_SETTLE_MS,
+  DEFAULT_SELF_CHAT_IDLE_GAP_MS,
+  SelfChatAwareBoundaryDetector,
+  extractOwnIdentifiersFromAccountProfile,
+  isSelfChatMessageEvent,
+} from "./brain-self-chat-buffer.js";
+import {
   validateBrainAuthorityTransition,
   type BrainAuthorityMode,
   type BrainStoragePort,
@@ -205,6 +212,8 @@ export interface BrainWorkerControllerDeps {
   shadowMode?: boolean;
   shadowParityEnabled?: boolean;
   openBufferProfileOverrides?: OpenBufferManagerOptions["profileOverrides"];
+  selfChatIdleGapMs?: number;
+  selfChatCloseAfterSettleMs?: number;
   onShadowActionResult?: (result: ActionProcessingResult) => void;
   onShadowMemoryResult?: (result: ClosedWindowExtractionResult) => void;
   cloudBackupClient?: CloudBackupClient;
@@ -504,8 +513,25 @@ export function createBrainWorkerController(
   let lastShadowRunAtIso: string | null = null;
   let lastCompactionTickAtMs = 0;
   const excludedConversations = new Set<string>();
+  const selfChatConversations = new Map<string, boolean>();
+  const ownIdentifiersByAccount = new Map<string, Set<string>>();
+  const selfChatIdleGapMs = deps.selfChatIdleGapMs ?? DEFAULT_SELF_CHAT_IDLE_GAP_MS;
+  const selfChatCloseAfterSettleMs =
+    deps.selfChatCloseAfterSettleMs ?? DEFAULT_SELF_CHAT_CLOSE_AFTER_SETTLE_MS;
   let shadowDrainChain: Promise<void> = Promise.resolve();
   let shadowSweepTimer: ReturnType<typeof setInterval> | null = null;
+  let selfChatSweepTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function scheduleSelfChatSweep(): void {
+    if (selfChatSweepTimer) {
+      clearTimeout(selfChatSweepTimer);
+    }
+    selfChatSweepTimer = setTimeout(() => {
+      selfChatSweepTimer = null;
+      void flushShadowPipeline().catch(() => {});
+    }, selfChatIdleGapMs + 250);
+    selfChatSweepTimer.unref?.();
+  }
 
   interface ShadowPipelineContext {
     storage: BrainStoragePort;
@@ -1847,6 +1873,21 @@ export function createBrainWorkerController(
     });
     const openBufferManager = new OpenBufferManager({
       storage,
+      detector: new SelfChatAwareBoundaryDetector({
+        storage,
+        isKnownSelfChat: (sourceAccountId, channelId, conversationExternalId) =>
+          selfChatConversations.get(`${sourceAccountId}::${channelId}::${conversationExternalId}`),
+        markSelfChat: (sourceAccountId, channelId, conversationExternalId, isSelf) => {
+          selfChatConversations.set(
+            `${sourceAccountId}::${channelId}::${conversationExternalId}`,
+            isSelf,
+          );
+        },
+        getOwnIdentifiers: (sourceAccountId, channelId) =>
+          ownIdentifiersByAccount.get(`${sourceAccountId}::${channelId}`),
+        selfChatIdleGapMs,
+        selfChatCloseAfterSettleMs,
+      }),
       profileOverrides: deps.openBufferProfileOverrides,
       now: nowFn,
     });
@@ -2392,8 +2433,25 @@ export function createBrainWorkerController(
     const jobQueue = getActiveJobQueuePort();
     const pipeline = ensureShadowPipeline();
 
+    let hasLiveSelfChatCommit = false;
+    const accountKey = `${input.sourceAccountId}::${input.channelId}`;
     const filteredEvents: VaultCaptureWithAttachmentsInput["events"] = [];
     for (const ev of input.events) {
+      if (ev.kind === "account.profile") {
+        const extracted = extractOwnIdentifiersFromAccountProfile(ev);
+        if (extracted.length > 0) {
+          let ownSet = ownIdentifiersByAccount.get(accountKey);
+          if (!ownSet) {
+            ownSet = new Set<string>();
+            ownIdentifiersByAccount.set(accountKey, ownSet);
+          }
+          for (const id of extracted) {
+            ownSet.add(id);
+          }
+        }
+        filteredEvents.push(ev);
+        continue;
+      }
       if (ev.kind === "conversation.upserted") {
         const key = `${input.sourceAccountId}::${input.channelId}::${ev.conversation.externalId}`;
         if (ev.excluded) {
@@ -2412,6 +2470,17 @@ export function createBrainWorkerController(
         isConversationExcluded(input.sourceAccountId, input.channelId, ev.conversation.externalId)
       ) {
         continue;
+      }
+      if (ev.kind === "message.created") {
+        const convKey = `${accountKey}::${ev.conversation.externalId}`;
+        if (ev.sender.isSelf !== true) {
+          selfChatConversations.set(convKey, false);
+        } else if (isSelfChatMessageEvent(ev, ownIdentifiersByAccount.get(accountKey))) {
+          selfChatConversations.set(convKey, true);
+          if (ev.mode !== "backfill") {
+            hasLiveSelfChatCommit = true;
+          }
+        }
       }
       filteredEvents.push(ev);
     }
@@ -2525,6 +2594,9 @@ export function createBrainWorkerController(
         )
       ) {
         void scheduleShadowDrain();
+      }
+      if (hasLiveSelfChatCommit && detailed.response.committedEvidenceIds.length > 0) {
+        scheduleSelfChatSweep();
       }
     }
 
@@ -3821,6 +3893,10 @@ export function createBrainWorkerController(
           clearInterval(shadowSweepTimer);
           shadowSweepTimer = null;
         }
+        if (selfChatSweepTimer) {
+          clearTimeout(selfChatSweepTimer);
+          selfChatSweepTimer = null;
+        }
         closeActiveSqliteStorage();
         detachCapturePort();
         unsubLease?.();
@@ -3901,6 +3977,10 @@ export function createBrainWorkerController(
       if (shadowSweepTimer) {
         clearInterval(shadowSweepTimer);
         shadowSweepTimer = null;
+      }
+      if (selfChatSweepTimer) {
+        clearTimeout(selfChatSweepTimer);
+        selfChatSweepTimer = null;
       }
       closeActiveSqliteStorage();
       port.off?.("message", onMessage);

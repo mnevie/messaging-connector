@@ -347,4 +347,228 @@ describe("Desktop Primary E2E: WhatsApp ingestion -> inference -> Cloud Organize
       }),
     );
   });
+
+  it("fast-tracks self-chat settle at ~15s without flushOpenBuffers while keeping 5m for other 1:1 chats", async () => {
+    const vaultDir = makeTempDir("mnevie-e2e-746-");
+    const pair = createInMemoryWorkerPair();
+    const t0 = Date.parse("2026-12-11T15:00:00.000Z");
+    let nowMs = t0;
+
+    const proposalUpsertPayloads: Array<Record<string, unknown>> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const bodyRaw = typeof init?.body === "string" ? init.body : undefined;
+      const body = bodyRaw ? (JSON.parse(bodyRaw) as Record<string, unknown>) : undefined;
+
+      if (url.endsWith("/api/mobile/brain/lease")) {
+        return new Response(
+          JSON.stringify({
+            leaseId: "lease-e2e-746",
+            brainDeviceId: "mac-e2e-746",
+            writerGeneration: 1,
+            acquiredAt: new Date(nowMs).toISOString(),
+            expiresAt: new Date(nowMs + 120_000).toISOString(),
+            status: "active",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/mobile/organizer/search")) {
+        return new Response(
+          JSON.stringify({
+            tasks: [],
+            events: [],
+            reminders: [],
+            lists: [],
+            persons: [],
+            pendingProposals: [],
+            fetchedAt: new Date(nowMs).toISOString(),
+            ttlMs: 30_000,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/mobile/brain/embeddings")) {
+        const reqBody = body as { texts?: string[] };
+        const count = Array.isArray(reqBody?.texts) ? reqBody.texts.length : 1;
+        return new Response(
+          JSON.stringify({
+            embeddings: Array.from({ length: count }, () => [0.1, 0.2, 0.3]),
+            model: "gemini-embedding-001",
+            dimensions: 3,
+            usage: { inputTokens: 5, outputTokens: 0, totalTokens: 5, costUsd: 0, latencyMs: 10 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/mobile/brain/inference")) {
+        const reqBody = body as { kind?: string };
+        if (reqBody.kind === "structured") {
+          return new Response(
+            JSON.stringify({
+              data: {
+                shouldFlush: false,
+                reason: "same_topic",
+                confidence: 0.9,
+              },
+              usage: {
+                inputTokens: 50,
+                outputTokens: 10,
+                totalTokens: 60,
+                costUsd: 0.0001,
+                latencyMs: 20,
+                model: "gemini-2.5-flash",
+                provider: "vertex",
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            text: JSON.stringify({
+              resource: "reminder",
+              operation: "create",
+              title: "Pickup SL",
+              triggerAt: "2026-12-11T23:00:00.000Z",
+              timeZone: "America/Los_Angeles",
+              channel: "whatsapp",
+            }),
+            toolCalls: [],
+            finishReason: "stop",
+            usage: {
+              inputTokens: 80,
+              outputTokens: 30,
+              totalTokens: 110,
+              costUsd: 0.0001,
+              latencyMs: 15,
+              model: "gemini-2.5-flash",
+              provider: "vertex",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/mobile/brain/proposals/upsert")) {
+        if (body) proposalUpsertPayloads.push(body);
+        return new Response(
+          JSON.stringify({
+            actionId: "00000000-0000-4000-8000-000000000746",
+            outcome: "created",
+            currentWriterGeneration: 1,
+            shouldNotify: true,
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const actionResults: Array<{ status?: string; source?: string }> = [];
+    const ctrl = createBrainWorkerController(pair.workerPort, {
+      secretStore: createInMemorySecretStore(),
+      fetchImpl,
+      now: () => nowMs,
+      onShadowActionResult: (res) => {
+        actionResults.push(res as { status?: string; source?: string });
+      },
+      resourceProbe: () => ({
+        onBattery: false,
+        cpuLoadRatio: 0.1,
+        memoryPressure: "nominal",
+        freeDiskBytes: 20_000_000_000,
+        sampledAtIso: new Date(nowMs).toISOString(),
+      }),
+      authorityMode: "desktop_primary",
+      shadowMode: false,
+    });
+    const host = new BrainWorkerHost({ transport: pair.hostTransport });
+
+    try {
+      await host.waitUntilReady();
+      await host.init({
+        deviceId: "mac-e2e-746",
+        vaultDir,
+        useSqliteVault: true,
+        dashboardBaseUrl: "https://mnevie.test",
+        authToken: "tok-e2e-746",
+        authorityMode: "desktop_primary",
+        shadowMode: false,
+      });
+      await host.configureBrokerSession({
+        signedInUserId: "144e4b12-b244-4131-a098-a39f4ce59172",
+        dashboardBaseUrl: "https://mnevie.test",
+        authToken: "tok-e2e-746",
+      });
+      await host.setLeaseMode("active_self", 1);
+
+      await ctrl.captureWithAttachments({
+        requestId: "req-746",
+        connectorId: "local-brain",
+        sourceAccountId: "wa-acct-1",
+        channelId: "whatsapp",
+        cursorCheckpoint: "cursor-746",
+        events: [
+          {
+            sourceEventId: "wa_self_746",
+            kind: "message.created",
+            occurredAt: new Date(t0).toISOString(),
+            mode: "live",
+            conversation: {
+              externalId: "15555550101@wa.test",
+              type: "direct",
+            },
+            direction: "outbound",
+            sender: {
+              externalId: "15555550101@wa.test",
+              isSelf: true,
+              identifiers: [{ type: "phone_e164", value: "+15555550101" }],
+            },
+            message: {
+              transport: "whatsapp",
+              contentType: "text",
+              text: "Remind me to pickup SL at 3pm today",
+            },
+          },
+          {
+            sourceEventId: "wa_other_746",
+            kind: "message.created",
+            occurredAt: new Date(t0).toISOString(),
+            mode: "live",
+            conversation: {
+              externalId: "15555550199@wa.test",
+              type: "direct",
+            },
+            direction: "outbound",
+            sender: {
+              externalId: "15555550101@wa.test",
+              isSelf: true,
+              identifiers: [{ type: "phone_e164", value: "+15555550101" }],
+            },
+            message: {
+              transport: "whatsapp",
+              contentType: "text",
+              text: "Can you send me the SL doc later?",
+            },
+          },
+        ],
+      });
+
+      // Sweep at t0 + 16s without flushOpenBuffers: ONLY the self-chat settles and creates a reminder
+      nowMs = t0 + 16_000;
+      await host.setLeaseMode("active_self", 1);
+      await ctrl.flushShadowPipeline({ sweepNowMs: nowMs });
+
+      expect(proposalUpsertPayloads).toHaveLength(1);
+      expect(proposalUpsertPayloads[0]?.["operation"]).toMatchObject({
+        resource: "reminder",
+        operation: "create",
+        title: "Pickup SL",
+      });
+      expect(actionResults).toHaveLength(1);
+    } finally {
+      await host.stop();
+      ctrl.dispose();
+    }
+  });
 });
