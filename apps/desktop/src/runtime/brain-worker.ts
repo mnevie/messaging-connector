@@ -57,8 +57,10 @@ import {
   type ClosedWindow,
   type EmbeddingPort,
   type InferencePort,
+  type JobLane,
   type JobQueueMode,
   type JobQueuePort,
+  type LeasedJob,
   type LegacyCloudMigrationSnapshotInput,
   type OrganizerPort,
   type PromptBundleProvider,
@@ -274,6 +276,7 @@ export interface BrainWorkerController {
   flushShadowPipeline(options?: {
     sweepNowMs?: number;
     flushOpenBuffers?: boolean;
+    awaitBackground?: boolean;
   }): Promise<void>;
   dispose(): void;
 }
@@ -532,7 +535,10 @@ export function createBrainWorkerController(
   const selfChatIdleGapMs = deps.selfChatIdleGapMs ?? DEFAULT_SELF_CHAT_IDLE_GAP_MS;
   const selfChatCloseAfterSettleMs =
     deps.selfChatCloseAfterSettleMs ?? DEFAULT_SELF_CHAT_CLOSE_AFTER_SETTLE_MS;
-  let shadowDrainChain: Promise<void> = Promise.resolve();
+  const LIVE_JOB_LEASE_TTL_MS = 10 * 60_000;
+  const BACKGROUND_JOB_LEASE_TTL_MS = 60 * 60_000;
+  let liveDrainChain: Promise<void> = Promise.resolve();
+  let backgroundDrainChain: Promise<void> = Promise.resolve();
   let shadowSweepTimer: ReturnType<typeof setInterval> | null = null;
   let selfChatSweepTimer: ReturnType<typeof setTimeout> | null = null;
   let lastDrainSkippedDiagAtMs = 0;
@@ -2151,7 +2157,7 @@ export function createBrainWorkerController(
     }
   }
 
-  async function drainShadowJobs(): Promise<void> {
+  async function canDrainShadowJobs(): Promise<boolean> {
     if (!canRunShadowInference()) {
       const diagNowMs = nowFn();
       if (diagNowMs - lastDrainSkippedDiagAtMs >= 30_000) {
@@ -2175,7 +2181,7 @@ export function createBrainWorkerController(
           connStatus: connectionManager.getStatus().status,
         });
       }
-      return;
+      return false;
     }
     const effectiveMode = await syncRuntimeModes();
     if (effectiveMode !== "active") {
@@ -2194,178 +2200,248 @@ export function createBrainWorkerController(
           connStatus: connectionManager.getStatus().status,
         });
       }
-      return;
+      return false;
     }
-    const pipeline = ensureShadowPipeline();
-    const workerId = `brain-shadow-${deviceId}`;
+    return true;
+  }
 
-    let processedAnyJob = false;
-    while (!disposed && canRunShadowInference()) {
-      const job = await pipeline.scheduler.dequeueNextJob(workerId, 60_000);
-      if (!job) {
-        break;
-      }
-      processedAnyJob = true;
-      try {
-        if (job.jobType === "assess_open_buffer_settled") {
-          const payload = job.payload as Record<string, unknown>;
-          const sourceAccountId = String(payload["sourceAccountId"] ?? "local-default");
-          const channelId = String(payload["channelId"] ?? "unknown");
-          const conversationExternalId = String(payload["conversationExternalId"] ?? "");
-          if (isConversationExcluded(sourceAccountId, channelId, conversationExternalId)) {
-            await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
-            continue;
+  async function canDequeueFromQueue(pipeline: ShadowPipelineContext): Promise<boolean> {
+    const mode = await pipeline.jobQueue.getMode();
+    if (mode !== "active") {
+      return false;
+    }
+    const leaseStatus = createLeaseResolver().getLeaseStatus();
+    if (leaseStatus === "superseded_other") {
+      return false;
+    }
+    return true;
+  }
+
+  async function executeShadowJob(
+    pipeline: ShadowPipelineContext,
+    job: LeasedJob,
+  ): Promise<void> {
+    let workCompleted = false;
+    try {
+      if (job.jobType === "assess_open_buffer_settled") {
+        const payload = job.payload as Record<string, unknown>;
+        const sourceAccountId = String(payload["sourceAccountId"] ?? "local-default");
+        const channelId = String(payload["channelId"] ?? "unknown");
+        const conversationExternalId = String(payload["conversationExternalId"] ?? "");
+        if (isConversationExcluded(sourceAccountId, channelId, conversationExternalId)) {
+          workCompleted = true;
+          await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+          return;
+        }
+        const settledEvent: OpenBufferSettledEvent = {
+          bufferId: String(payload["bufferId"] ?? ""),
+          bufferRevision: Number(payload["bufferRevision"] ?? 1),
+          channelId,
+          sourceAccountId,
+          conversationExternalId,
+          conversationType:
+            (payload["conversationType"] as OpenBufferSettledEvent["conversationType"]) ?? "direct",
+          channelProfile:
+            (payload["channelProfile"] as OpenBufferSettledEvent["channelProfile"]) ?? "direct_chat",
+          evidenceIds: Array.isArray(payload["evidenceIds"])
+            ? payload["evidenceIds"].filter((x): x is string => typeof x === "string")
+            : [],
+          isBackfill: payload["isBackfill"] === true,
+          suppressPush: payload["suppressPush"] === true,
+          settledReason:
+            (payload["settledReason"] as OpenBufferSettledEvent["settledReason"]) ?? "idle_timeout",
+          settledAt: String(payload["settledAt"] ?? new Date(nowFn()).toISOString()),
+        };
+
+        const actionTimeZone = deps.timeZone?.trim() || resolveHostTimeZone();
+        const actionResult = await pipeline.actionProcessor.processOpenBufferSettled(
+          settledEvent,
+          { timeZone: actionTimeZone },
+        );
+        deps.onShadowActionResult?.(actionResult);
+        if (
+          actionResult.status !== "skipped_already_assessed" &&
+          actionResult.status !== "aborted_lease_expired" &&
+          actionResult.status !== "aborted_stale_generation"
+        ) {
+          localActionRuns += 1;
+        }
+        lastShadowRunAtIso = new Date(nowFn()).toISOString();
+        leaseStateMachine.recordProcessedAt(lastShadowRunAtIso);
+        appendBrainWorkerDiag("job_completed", {
+          jobType: job.jobType,
+          actionStatus: actionResult.status,
+          upserted: actionResult.upsertedProposals.length,
+          withdrawn: actionResult.withdrawnProposals.length,
+          clarifications: actionResult.submittedClarifications.length,
+        });
+        await emitShadowParityTelemetry({
+          actionResult,
+          localMemoryCandidateCount: 0,
+          channelProfile: settledEvent.channelProfile,
+          isBackfill: settledEvent.isBackfill,
+        });
+        workCompleted = true;
+        await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+      } else if (job.jobType === "extract_closed_window") {
+        const payload = job.payload as Record<string, unknown>;
+        const windowId = String(payload["windowId"] ?? "");
+        const closedWindow: ClosedWindow | null = windowId
+          ? await pipeline.storage.getClosedWindow(windowId)
+          : null;
+        if (
+          !closedWindow ||
+          isConversationExcluded(
+            closedWindow.sourceAccountId,
+            closedWindow.channelId,
+            closedWindow.conversationExternalId,
+          )
+        ) {
+          workCompleted = true;
+          await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+          return;
+        }
+
+        const actionTimeZone = deps.timeZone?.trim() || resolveHostTimeZone();
+        const actionResult = await pipeline.actionProcessor.processClosedWindow(
+          closedWindow,
+          { timeZone: actionTimeZone },
+        );
+        deps.onShadowActionResult?.(actionResult);
+        const fenced =
+          actionResult.status === "aborted_lease_expired" ||
+          actionResult.status === "aborted_stale_generation";
+
+        let localMemoryCandidateCount = 0;
+        if (!fenced) {
+          const memoryResult = await pipeline.memoryExtractor.extractFromClosedWindow(closedWindow);
+          deps.onShadowMemoryResult?.(memoryResult);
+          if (memoryResult.status === "processed") {
+            localMemoryExtractions += 1;
+            localMemoryCandidateCount =
+              memoryResult.episodes.length +
+              memoryResult.facts.length +
+              memoryResult.preferences.length +
+              memoryResult.routines.length +
+              memoryResult.relationships.length;
           }
-          const settledEvent: OpenBufferSettledEvent = {
-            bufferId: String(payload["bufferId"] ?? ""),
-            bufferRevision: Number(payload["bufferRevision"] ?? 1),
-            channelId,
-            sourceAccountId,
-            conversationExternalId,
-            conversationType:
-              (payload["conversationType"] as OpenBufferSettledEvent["conversationType"]) ??
-              "direct",
-            channelProfile:
-              (payload["channelProfile"] as OpenBufferSettledEvent["channelProfile"]) ??
-              "direct_chat",
-            evidenceIds: Array.isArray(payload["evidenceIds"])
-              ? payload["evidenceIds"].filter((x): x is string => typeof x === "string")
-              : [],
-            isBackfill: payload["isBackfill"] === true,
-            suppressPush: payload["suppressPush"] === true,
-            settledReason:
-              (payload["settledReason"] as OpenBufferSettledEvent["settledReason"]) ??
-              "idle_timeout",
-            settledAt: String(payload["settledAt"] ?? new Date(nowFn()).toISOString()),
-          };
-
-          const actionTimeZone = deps.timeZone?.trim() || resolveHostTimeZone();
-          const actionResult = await pipeline.actionProcessor.processOpenBufferSettled(
-            settledEvent,
-            { timeZone: actionTimeZone },
-          );
-          deps.onShadowActionResult?.(actionResult);
-          if (
-            actionResult.status !== "skipped_already_assessed" &&
-            actionResult.status !== "aborted_lease_expired" &&
-            actionResult.status !== "aborted_stale_generation"
-          ) {
+          if (actionResult.status !== "skipped_already_assessed") {
             localActionRuns += 1;
           }
-          lastShadowRunAtIso = new Date(nowFn()).toISOString();
-          leaseStateMachine.recordProcessedAt(lastShadowRunAtIso);
-          appendBrainWorkerDiag("job_completed", {
-            jobType: job.jobType,
-            actionStatus: actionResult.status,
-            upserted: actionResult.upsertedProposals.length,
-            withdrawn: actionResult.withdrawnProposals.length,
-            clarifications: actionResult.submittedClarifications.length,
-          });
-          await emitShadowParityTelemetry({
-            actionResult,
-            localMemoryCandidateCount: 0,
-            channelProfile: settledEvent.channelProfile,
-            isBackfill: settledEvent.isBackfill,
-          });
-          await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
-        } else if (job.jobType === "extract_closed_window") {
-          const payload = job.payload as Record<string, unknown>;
-          const windowId = String(payload["windowId"] ?? "");
-          const closedWindow: ClosedWindow | null = windowId
-            ? await pipeline.storage.getClosedWindow(windowId)
-            : null;
-          if (
-            !closedWindow ||
-            isConversationExcluded(
-              closedWindow.sourceAccountId,
-              closedWindow.channelId,
-              closedWindow.conversationExternalId,
-            )
-          ) {
-            await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
-            continue;
-          }
-
-          const actionTimeZone = deps.timeZone?.trim() || resolveHostTimeZone();
-          const actionResult = await pipeline.actionProcessor.processClosedWindow(
-            closedWindow,
-            { timeZone: actionTimeZone },
-          );
-          deps.onShadowActionResult?.(actionResult);
-          const fenced =
-            actionResult.status === "aborted_lease_expired" ||
-            actionResult.status === "aborted_stale_generation";
-
-          let localMemoryCandidateCount = 0;
-          if (!fenced) {
-            const memoryResult = await pipeline.memoryExtractor.extractFromClosedWindow(
-              closedWindow,
-            );
-            deps.onShadowMemoryResult?.(memoryResult);
-            if (memoryResult.status === "processed") {
-              localMemoryExtractions += 1;
-              localMemoryCandidateCount =
-                memoryResult.episodes.length +
-                memoryResult.facts.length +
-                memoryResult.preferences.length +
-                memoryResult.routines.length +
-                memoryResult.relationships.length;
-            }
-            if (actionResult.status !== "skipped_already_assessed") {
-              localActionRuns += 1;
-            }
-          }
-
-          lastShadowRunAtIso = new Date(nowFn()).toISOString();
-          leaseStateMachine.recordProcessedAt(lastShadowRunAtIso);
-          appendBrainWorkerDiag("job_completed", {
-            jobType: job.jobType,
-            actionStatus: actionResult.status,
-            upserted: actionResult.upsertedProposals.length,
-            withdrawn: actionResult.withdrawnProposals.length,
-            clarifications: actionResult.submittedClarifications.length,
-            memoryCandidates: localMemoryCandidateCount,
-          });
-          await emitShadowParityTelemetry({
-            actionResult,
-            localMemoryCandidateCount,
-            channelProfile: mapConversationTypeToProfile(closedWindow.conversationType),
-            isBackfill: closedWindow.isBackfill || payload["isBackfill"] === true,
-          });
-          await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
-        } else if (job.jobType === "compact_historical_windows") {
-          const payload = job.payload as Record<string, unknown>;
-          const granularities = Array.isArray(payload["granularities"])
-            ? payload["granularities"].filter(
-                (g): g is CompactionGranularity =>
-                  g === "monthly" || g === "quarterly" || g === "yearly",
-              )
-            : undefined;
-          await pipeline.compactionService.compactHistoricalWindows({
-            ...(typeof payload["scopeKey"] === "string" && payload["scopeKey"].length > 0
-              ? { scopeKey: payload["scopeKey"] }
-              : {}),
-            ...(granularities && granularities.length > 0 ? { granularities } : {}),
-            ...(typeof payload["maxPeriodsPerRun"] === "number"
-              ? { maxPeriodsPerRun: payload["maxPeriodsPerRun"] }
-              : {}),
-          });
-          lastShadowRunAtIso = new Date(nowFn()).toISOString();
-          await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
-        } else {
-          await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
         }
-      } catch (err) {
-        const code = err instanceof Error && err.name ? err.name.slice(0, 64) : "shadow_job_failed";
-        const errorMessage = sanitizeDiagErrorMessage(err);
-        appendBrainWorkerDiag("job_failed", {
+
+        lastShadowRunAtIso = new Date(nowFn()).toISOString();
+        leaseStateMachine.recordProcessedAt(lastShadowRunAtIso);
+        appendBrainWorkerDiag("job_completed", {
+          jobType: job.jobType,
+          actionStatus: actionResult.status,
+          upserted: actionResult.upsertedProposals.length,
+          withdrawn: actionResult.withdrawnProposals.length,
+          clarifications: actionResult.submittedClarifications.length,
+          memoryCandidates: localMemoryCandidateCount,
+        });
+        await emitShadowParityTelemetry({
+          actionResult,
+          localMemoryCandidateCount,
+          channelProfile: mapConversationTypeToProfile(closedWindow.conversationType),
+          isBackfill: closedWindow.isBackfill || payload["isBackfill"] === true,
+        });
+        workCompleted = true;
+        await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+      } else if (job.jobType === "compact_historical_windows") {
+        const payload = job.payload as Record<string, unknown>;
+        const granularities = Array.isArray(payload["granularities"])
+          ? payload["granularities"].filter(
+              (g): g is CompactionGranularity =>
+                g === "monthly" || g === "quarterly" || g === "yearly",
+            )
+          : undefined;
+        await pipeline.compactionService.compactHistoricalWindows({
+          ...(typeof payload["scopeKey"] === "string" && payload["scopeKey"].length > 0
+            ? { scopeKey: payload["scopeKey"] }
+            : {}),
+          ...(granularities && granularities.length > 0 ? { granularities } : {}),
+          ...(typeof payload["maxPeriodsPerRun"] === "number"
+            ? { maxPeriodsPerRun: payload["maxPeriodsPerRun"] }
+            : {}),
+        });
+        lastShadowRunAtIso = new Date(nowFn()).toISOString();
+        workCompleted = true;
+        await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+      } else {
+        workCompleted = true;
+        await pipeline.scheduler.completeJob(job.jobId, job.leaseToken);
+      }
+    } catch (err) {
+      const code = err instanceof Error && err.name ? err.name.slice(0, 64) : "shadow_job_failed";
+      const errorMessage = sanitizeDiagErrorMessage(err);
+      if (workCompleted) {
+        appendBrainWorkerDiag("job_complete_failed", {
           jobType: job.jobType,
           errorName: code,
           errorMessage,
         });
-        console.warn(`[brain-worker] shadow job failed: ${code}: ${errorMessage}`);
-        await pipeline.scheduler.failJob(job.jobId, job.leaseToken, nowFn() + 5_000, code);
+        console.warn(`[brain-worker] shadow job complete failed: ${code}: ${errorMessage}`);
+        return;
       }
+      appendBrainWorkerDiag("job_failed", {
+        jobType: job.jobType,
+        errorName: code,
+        errorMessage,
+      });
+      console.warn(`[brain-worker] shadow job failed: ${code}: ${errorMessage}`);
+      await pipeline.scheduler.failJob(job.jobId, job.leaseToken, nowFn() + 5_000, code);
+    }
+  }
+
+  async function drainLiveJobs(): Promise<void> {
+    if (!(await canDrainShadowJobs())) {
+      return;
+    }
+    const pipeline = ensureShadowPipeline();
+    const workerId = `brain-live-${deviceId}`;
+
+    while (!disposed && canRunShadowInference()) {
+      if (!(await canDequeueFromQueue(pipeline))) {
+        break;
+      }
+      const job = await pipeline.jobQueue.leaseNext(["live"], workerId, LIVE_JOB_LEASE_TTL_MS);
+      if (!job) {
+        break;
+      }
+      await executeShadowJob(pipeline, job);
+    }
+    publishStatusChanged();
+  }
+
+  async function drainBackgroundJobs(): Promise<void> {
+    if (!(await canDrainShadowJobs())) {
+      return;
+    }
+    const pipeline = ensureShadowPipeline();
+    const workerId = `brain-bg-${deviceId}`;
+
+    let processedAnyJob = false;
+    while (!disposed && canRunShadowInference()) {
+      if (!(await canDequeueFromQueue(pipeline))) {
+        break;
+      }
+      const bgLanes: JobLane[] = [];
+      if (pipeline.scheduler.getEffectiveMaxBackfillConcurrency() > 0) {
+        bgLanes.push("backfill");
+      }
+      if (pipeline.scheduler.getEffectiveMaxCompactionConcurrency() > 0) {
+        bgLanes.push("compaction");
+      }
+      if (bgLanes.length === 0) {
+        break;
+      }
+      const job = await pipeline.jobQueue.leaseNext(bgLanes, workerId, BACKGROUND_JOB_LEASE_TTL_MS);
+      if (!job) {
+        break;
+      }
+      processedAnyJob = true;
+      await executeShadowJob(pipeline, job);
     }
     const COMPACTION_TICK_MIN_INTERVAL_MS = 5 * 60_000;
     const nowMs = nowFn();
@@ -2394,14 +2470,29 @@ export function createBrainWorkerController(
     publishStatusChanged();
   }
 
-  function scheduleShadowDrain(): Promise<void> {
-    const next = shadowDrainChain.then(() => drainShadowJobs());
-    shadowDrainChain = next.catch(() => {});
-    return shadowDrainChain;
+  function scheduleLiveDrain(): Promise<void> {
+    const next = liveDrainChain.then(() => drainLiveJobs());
+    liveDrainChain = next.catch(() => {});
+    return liveDrainChain;
+  }
+
+  function scheduleBackgroundDrain(): Promise<void> {
+    const next = backgroundDrainChain.then(() => drainBackgroundJobs());
+    backgroundDrainChain = next.catch(() => {});
+    return backgroundDrainChain;
+  }
+
+  function scheduleShadowDrain(options: { awaitBackground?: boolean } = {}): Promise<void> {
+    const livePromise = scheduleLiveDrain();
+    const bgPromise = scheduleBackgroundDrain();
+    if (options.awaitBackground) {
+      return Promise.all([livePromise, bgPromise]).then(() => undefined);
+    }
+    return livePromise;
   }
 
   async function flushShadowPipeline(
-    options: { sweepNowMs?: number; flushOpenBuffers?: boolean } = {},
+    options: { sweepNowMs?: number; flushOpenBuffers?: boolean; awaitBackground?: boolean } = {},
   ): Promise<void> {
     const pipeline = ensureShadowPipeline();
     const sweepMs = options.sweepNowMs ?? nowFn();
@@ -2437,7 +2528,11 @@ export function createBrainWorkerController(
         nowMs: sweepMs,
       });
     }
-    await scheduleShadowDrain();
+    await scheduleShadowDrain({
+      awaitBackground:
+        options.awaitBackground ??
+        Boolean(options.flushOpenBuffers || options.sweepNowMs !== undefined),
+    });
   }
 
   function createLeaseResolver() {
