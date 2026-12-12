@@ -521,6 +521,43 @@ export function createBrainWorkerController(
   let shadowDrainChain: Promise<void> = Promise.resolve();
   let shadowSweepTimer: ReturnType<typeof setInterval> | null = null;
   let selfChatSweepTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastDrainSkippedDiagAtMs = 0;
+
+  function sanitizeDiagErrorMessage(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err ?? "unknown");
+    return raw
+      .replace(/Bearer\s+[A-Za-z0-9._\-~+/]+=*/gi, "Bearer [REDACTED]")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 200);
+  }
+
+  function appendBrainWorkerDiag(
+    event: string,
+    fields: Record<string, string | number | boolean | null | undefined> = {},
+  ): void {
+    const targetDir = vaultDir?.trim();
+    if (!targetDir) {
+      return;
+    }
+    try {
+      const logPath = path.join(targetDir, "brain-worker.log");
+      if (fs.existsSync(logPath)) {
+        const st = fs.statSync(logPath);
+        if (st.size > 512 * 1024) {
+          fs.renameSync(logPath, `${logPath}.1`);
+        }
+      }
+      const line = JSON.stringify({
+        ts: new Date(nowFn()).toISOString(),
+        event,
+        ...fields,
+      });
+      fs.appendFileSync(logPath, `${line}\n`, "utf8");
+    } catch {
+      // Best-effort diagnostics must never break worker execution
+    }
+  }
 
   function scheduleSelfChatSweep(): void {
     if (selfChatSweepTimer) {
@@ -528,7 +565,16 @@ export function createBrainWorkerController(
     }
     selfChatSweepTimer = setTimeout(() => {
       selfChatSweepTimer = null;
-      void flushShadowPipeline().catch(() => {});
+      void flushShadowPipeline().catch((err) => {
+        const errorName = err instanceof Error ? err.name : "Error";
+        const errorMessage = sanitizeDiagErrorMessage(err);
+        appendBrainWorkerDiag("flush_shadow_failed", {
+          source: "self_chat_sweep",
+          errorName,
+          errorMessage,
+        });
+        console.warn(`[brain-worker] self-chat sweep failed: ${errorName}: ${errorMessage}`);
+      });
     }, selfChatIdleGapMs + 250);
     selfChatSweepTimer.unref?.();
   }
@@ -1015,7 +1061,16 @@ export function createBrainWorkerController(
     }
     if (cfg.vaultDir) {
       shadowSweepTimer = setInterval(() => {
-        void flushShadowPipeline().catch(() => {});
+        void flushShadowPipeline().catch((err) => {
+          const errorName = err instanceof Error ? err.name : "Error";
+          const errorMessage = sanitizeDiagErrorMessage(err);
+          appendBrainWorkerDiag("flush_shadow_failed", {
+            source: "periodic_sweep",
+            errorName,
+            errorMessage,
+          });
+          console.warn(`[brain-worker] periodic sweep failed: ${errorName}: ${errorMessage}`);
+        });
       }, 60_000);
       shadowSweepTimer.unref?.();
     }
@@ -1032,11 +1087,22 @@ export function createBrainWorkerController(
       lastBrokerConnStatus = statusSnap.status;
       if (statusSnap.status === "connected") {
         void contactsSyncManager?.onReconnect().catch(() => {});
-        if (prev !== "connected" && runtimeDashboardBaseUrl && runtimeAuthToken) {
-          void organizerProfileSync
-            ?.drainPendingInbox()
-            .then(() => organizerProfileSync?.reconcileOnReconnect())
-            .catch(() => {});
+        if (prev !== "connected") {
+          void flushShadowPipeline().catch((err) => {
+            const errorName = err instanceof Error ? err.name : "Error";
+            const errorMessage = sanitizeDiagErrorMessage(err);
+            appendBrainWorkerDiag("flush_on_reconnect_failed", {
+              errorName,
+              errorMessage,
+            });
+            console.warn(`[brain-worker] reconnect flush failed: ${errorName}: ${errorMessage}`);
+          });
+          if (runtimeDashboardBaseUrl && runtimeAuthToken) {
+            void organizerProfileSync
+              ?.drainPendingInbox()
+              .then(() => organizerProfileSync?.reconcileOnReconnect())
+              .catch(() => {});
+          }
         }
       }
       publishStatusChanged();
@@ -2073,10 +2139,44 @@ export function createBrainWorkerController(
 
   async function drainShadowJobs(): Promise<void> {
     if (!canRunShadowInference()) {
+      const diagNowMs = nowFn();
+      if (diagNowMs - lastDrainSkippedDiagAtMs >= 30_000) {
+        lastDrainSkippedDiagAtMs = diagNowMs;
+        const leaseSnap = leaseStateMachine.getSnapshot();
+        const sysDecision = systemResourceMonitor.getDecision();
+        appendBrainWorkerDiag("drain_skipped", {
+          reason: "canRunShadowInference_false",
+          disposed,
+          shadowParityEnabled,
+          vaultLocked,
+          signedOutLocked,
+          pendingCollision: Boolean(bindingManager.getPendingCollision()),
+          readOnlyMode: deviceSwitchController.getState().readOnlyMode,
+          leaseState: leaseSnap.state,
+          lastKnownLeaseState: leaseSnap.lastKnownLeaseState,
+          pauseMode: leaseSnap.pauseMode,
+          lowDiskSpace: sysDecision.lowDiskSpace,
+          httpInferenceConfigured: httpInferenceAdapter.isConfigured(),
+          brokerConfigured,
+          connStatus: connectionManager.getStatus().status,
+        });
+      }
       return;
     }
     const effectiveMode = await syncRuntimeModes();
     if (effectiveMode !== "active") {
+      const diagNowMs = nowFn();
+      if (diagNowMs - lastDrainSkippedDiagAtMs >= 30_000) {
+        lastDrainSkippedDiagAtMs = diagNowMs;
+        const leaseSnap = leaseStateMachine.getSnapshot();
+        appendBrainWorkerDiag("drain_skipped", {
+          reason: "effective_mode_not_active",
+          effectiveMode,
+          leaseState: leaseSnap.state,
+          pauseMode: leaseSnap.pauseMode,
+          connStatus: connectionManager.getStatus().status,
+        });
+      }
       return;
     }
     const pipeline = ensureShadowPipeline();
@@ -2135,6 +2235,13 @@ export function createBrainWorkerController(
           }
           lastShadowRunAtIso = new Date(nowFn()).toISOString();
           leaseStateMachine.recordProcessedAt(lastShadowRunAtIso);
+          appendBrainWorkerDiag("job_completed", {
+            jobType: job.jobType,
+            actionStatus: actionResult.status,
+            upserted: actionResult.upsertedProposals.length,
+            withdrawn: actionResult.withdrawnProposals.length,
+            clarifications: actionResult.submittedClarifications.length,
+          });
           await emitShadowParityTelemetry({
             actionResult,
             localMemoryCandidateCount: 0,
@@ -2188,6 +2295,14 @@ export function createBrainWorkerController(
 
           lastShadowRunAtIso = new Date(nowFn()).toISOString();
           leaseStateMachine.recordProcessedAt(lastShadowRunAtIso);
+          appendBrainWorkerDiag("job_completed", {
+            jobType: job.jobType,
+            actionStatus: actionResult.status,
+            upserted: actionResult.upsertedProposals.length,
+            withdrawn: actionResult.withdrawnProposals.length,
+            clarifications: actionResult.submittedClarifications.length,
+            memoryCandidates: localMemoryCandidateCount,
+          });
           await emitShadowParityTelemetry({
             actionResult,
             localMemoryCandidateCount,
@@ -2219,7 +2334,13 @@ export function createBrainWorkerController(
         }
       } catch (err) {
         const code = err instanceof Error && err.name ? err.name.slice(0, 64) : "shadow_job_failed";
-        console.warn(`[brain-worker] shadow job failed: ${code}`);
+        const errorMessage = sanitizeDiagErrorMessage(err);
+        appendBrainWorkerDiag("job_failed", {
+          jobType: job.jobType,
+          errorName: code,
+          errorMessage,
+        });
+        console.warn(`[brain-worker] shadow job failed: ${code}: ${errorMessage}`);
         await pipeline.scheduler.failJob(job.jobId, job.leaseToken, nowFn() + 5_000, code);
       }
     }
@@ -2585,6 +2706,13 @@ export function createBrainWorkerController(
       }
 
       if (detailed.response.committedEvidenceIds.length > 0) {
+        appendBrainWorkerDiag("capture_committed", {
+          channelId: input.channelId,
+          committed: detailed.response.committedEvidenceIds.length,
+          hasLiveSelfChatCommit,
+          settled: detailed.bufferResults.reduce((sum, b) => sum + b.settledEvents.length, 0),
+          closed: detailed.bufferResults.reduce((sum, b) => sum + b.closedWindows.length, 0),
+        });
         publishStatusChanged();
       }
       if (

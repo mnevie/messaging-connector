@@ -98,6 +98,8 @@ export interface WorkerProcessTransport {
 
 interface ElectronUtilityProcessLike {
   pid?: number;
+  stdout?: NodeJS.ReadableStream | null;
+  stderr?: NodeJS.ReadableStream | null;
   postMessage(message: unknown, transfer?: unknown[]): void;
   on(event: "message", listener: (message: unknown) => void): unknown;
   on(event: "exit", listener: (code: number) => void): unknown;
@@ -113,6 +115,7 @@ interface ElectronRuntimeApis {
       args?: string[],
       options?: {
         serviceName?: string;
+        stdio?: "inherit" | "ignore" | "pipe" | Array<"inherit" | "ignore" | "pipe">;
         env?: Record<string, string | undefined>;
       },
     ): ElectronUtilityProcessLike;
@@ -146,7 +149,14 @@ export function createElectronUtilityProcessTransport(options: {
   }
   const child = electronMod.utilityProcess.fork(options.workerModulePath, [], {
     serviceName: options.serviceName,
+    stdio: "pipe",
     ...(options.env ? { env: options.env } : {}),
+  });
+  child.stdout?.on("data", (chunk: string | Uint8Array) => {
+    process.stdout.write(chunk);
+  });
+  child.stderr?.on("data", (chunk: string | Uint8Array) => {
+    process.stderr.write(chunk);
   });
 
   return {
