@@ -2169,11 +2169,14 @@ export function createBrainWorkerController(
       if (diagNowMs - lastDrainSkippedDiagAtMs >= 30_000) {
         lastDrainSkippedDiagAtMs = diagNowMs;
         const leaseSnap = leaseStateMachine.getSnapshot();
+        const sysDecision = systemResourceMonitor.getDecision();
         appendBrainWorkerDiag("drain_skipped", {
           reason: "effective_mode_not_active",
           effectiveMode,
           leaseState: leaseSnap.state,
           pauseMode: leaseSnap.pauseMode,
+          allowLiveLane: sysDecision.allowLiveLane,
+          sysWarningCode: sysDecision.warningCode,
           connStatus: connectionManager.getStatus().status,
         });
       }

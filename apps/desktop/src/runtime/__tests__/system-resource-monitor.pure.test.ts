@@ -1,3 +1,4 @@
+import { getPlatformKind } from "@mnevie/connector-kit/platform";
 import { VAULT_CAPTURE_IPC_CHANNEL } from "@mnevie/brain-ports/ipc";
 import { describe, expect, it } from "vitest";
 import {
@@ -11,6 +12,8 @@ import {
   DEFAULT_SYSTEM_RESOURCE_THRESHOLDS,
   SystemResourceMonitor,
   evaluateSystemResourceSchedule,
+  parseMacOsVmPressureLevel,
+  probePlatformMemoryPressure,
 } from "../system-resource-monitor.js";
 
 function createInMemoryBrainWorkerPair(deps: Parameters<typeof createBrainWorkerController>[1] = {}) {
@@ -239,6 +242,18 @@ describe("SystemResourceMonitor & Low-Disk Non-Destructive Capture Pause (pure-T
       ch.port1.close();
       ch.port2.close();
       await host.stop();
+    }
+  });
+
+  it("parses macOS kern.memorystatus_vm_pressure_level and avoids false-critical os.freemem pauses on darwin", () => {
+    expect(parseMacOsVmPressureLevel("1\n")).toBe("nominal");
+    expect(parseMacOsVmPressureLevel("2\n")).toBe("moderate");
+    expect(parseMacOsVmPressureLevel("4\n")).toBe("critical");
+    expect(parseMacOsVmPressureLevel("")).toBeNull();
+    expect(parseMacOsVmPressureLevel("abc")).toBeNull();
+
+    if (getPlatformKind() === "macos") {
+      expect(["nominal", "moderate"]).toContain(probePlatformMemoryPressure());
     }
   });
 });

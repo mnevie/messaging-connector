@@ -1,6 +1,8 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { cpus, freemem, loadavg, totalmem } from "node:os";
 import path from "node:path";
+import { getPlatformKind } from "@mnevie/connector-kit/platform";
 
 export type MemoryPressureLevel = "nominal" | "moderate" | "critical";
 
@@ -94,6 +96,67 @@ export function deriveMemoryPressure(
     return "moderate";
   }
   return "nominal";
+}
+
+/**
+ * Parses macOS `kern.memorystatus_vm_pressure_level` sysctl output (`1` = normal,
+ * `2` = warn/moderate, `4` = critical).
+ */
+export function parseMacOsVmPressureLevel(
+  raw: string | null | undefined,
+): MemoryPressureLevel | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const level = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(level)) {
+    return null;
+  }
+  if (level === 1) {
+    return "nominal";
+  }
+  if (level === 2) {
+    return "moderate";
+  }
+  if (level >= 4) {
+    return "critical";
+  }
+  return null;
+}
+
+/**
+ * Queries macOS kernel VM pressure level. Returns `null` on non-darwin platforms
+ * or if `sysctl` fails.
+ */
+export function probeMacOsMemoryPressure(): MemoryPressureLevel | null {
+  if (getPlatformKind() !== "macos") {
+    return null;
+  }
+  try {
+    const out = execFileSync("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"], {
+      encoding: "utf8",
+      timeout: 1000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return parseMacOsVmPressureLevel(out);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Probes platform memory pressure. On macOS, uses kernel VM pressure level
+ * (never raw `os.freemem()` which excludes reclaimable inactive/purgeable pages
+ * and causes false-critical pauses).
+ */
+export function probePlatformMemoryPressure(
+  thresholds: SystemResourceThresholds = DEFAULT_SYSTEM_RESOURCE_THRESHOLDS,
+): MemoryPressureLevel {
+  if (getPlatformKind() === "macos") {
+    return probeMacOsMemoryPressure() ?? "nominal";
+  }
+  return deriveMemoryPressure(freemem(), totalmem(), thresholds);
 }
 
 export function evaluateSystemResourceSchedule(
@@ -214,7 +277,7 @@ export class SystemResourceMonitor {
         const cpuCount = Math.max(1, cpus().length);
         const load1m = loadavg()[0] ?? 0;
         const cpuLoadRatio = Math.max(0, load1m / cpuCount);
-        const memoryPressure = deriveMemoryPressure(freemem(), totalmem(), thresholds);
+        const memoryPressure = probePlatformMemoryPressure(thresholds);
         const freeDiskBytes = probeFreeDiskBytes(vaultDir);
         return {
           onBattery,
