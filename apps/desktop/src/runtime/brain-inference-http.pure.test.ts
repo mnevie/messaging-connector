@@ -165,4 +165,45 @@ describe("BrainInferenceHttpAdapter & BrainWorkerHost auth recovery (MNE-714)", 
     expect(jsonSchema.properties["metadata"]).toEqual({ type: "string" });
     expect(jsonSchema.properties["emptyObj"]).toEqual({ type: "string" });
   });
+
+  it("embedBatch chunks >64 texts into batches of at most 64 and preserves order (MNE-764)", async () => {
+    const batchSizes: number[] = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { texts?: string[] };
+      const texts = body.texts ?? [];
+      batchSizes.push(texts.length);
+      return new Response(
+        JSON.stringify({
+          requestId: "req_1",
+          model: "gemini-embedding-001",
+          dimensions: 4,
+          embeddings: texts.map((t) => {
+            const idx = Number(t.replace("item_", ""));
+            return [idx, 0, 0, 1];
+          }),
+          promptTokens: texts.length,
+          estimatedCostMicroUsd: 0,
+          latencyMs: 5,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const adapter = new BrainInferenceHttpAdapter({
+      getDashboardBaseUrl: () => "https://example.invalid",
+      getAuthToken: () => "tok_test",
+      getVaultId: () => "vault_test",
+      fetchImpl,
+    });
+
+    const input = Array.from({ length: 130 }, (_, i) => `item_${i}`);
+    const vectors = await adapter.embedBatch(input);
+
+    expect(batchSizes).toEqual([64, 64, 2]);
+    expect(vectors).toHaveLength(130);
+    expect(vectors[0]?.[0]).toBe(0);
+    expect(vectors[63]?.[0]).toBe(63);
+    expect(vectors[64]?.[0]).toBe(64);
+    expect(vectors[129]?.[0]).toBe(129);
+  });
 });
