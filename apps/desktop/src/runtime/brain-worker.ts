@@ -157,7 +157,9 @@ import { EvalConsentStore } from "./eval-consent-store.js";
 
 const VAULT_DEK_SECRET_KEY = "vault_dek_v1";
 const VAULT_INBOX_KEYS_SECRET_KEY = "vault_inbox_keys_v1";
+const VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY = "vault_cloud_backup_password_v1";
 const VAULT_ARCHIVED_DEK_PREFIX = "vault_dek_archived_";
+const CLOUD_BACKUP_SCHEDULE_FILENAME = "cloud-backup-schedule.json";
 
 export interface AttachmentRetentionRecord {
   attachmentId: string;
@@ -220,6 +222,7 @@ export interface BrainWorkerControllerDeps {
   onShadowActionResult?: (result: ActionProcessingResult) => void;
   onShadowMemoryResult?: (result: ClosedWindowExtractionResult) => void;
   cloudBackupClient?: CloudBackupClient;
+  cloudBackupCatchUpDelayMs?: number;
   brokerRpcPorts?: Partial<BrokerRpcDependencyPorts>;
   timeZone?: string;
 }
@@ -516,6 +519,8 @@ export function createBrainWorkerController(
   let brokerConfigured = false;
   let lastBackupAtIso: string | null = null;
   let lastBackupPath: string | null = null;
+  let hasStoredCloudBackupPassword = false;
+  let cloudBackupInFlight = false;
   let organizerProfileSync: OrganizerProfileSyncManager | null = null;
   let lastBrokerConnStatus: string | null = null;
   let runtimeDashboardBaseUrl: string | undefined;
@@ -690,10 +695,99 @@ export function createBrainWorkerController(
     now: nowFn,
   });
 
+  const getCloudBackupScheduleStatePath = (): string | undefined =>
+    vaultDir ? path.join(vaultDir, CLOUD_BACKUP_SCHEDULE_FILENAME) : undefined;
+
   const cloudBackupManager = new VaultCloudBackupManager({
     sqliteLoader: deps.sqliteLoader,
     now: nowFn,
+    onScheduleStateChanged: () => {
+      publishStatusChanged();
+    },
   });
+
+  const getCloudBackupScheduleView = () => ({
+    ...cloudBackupManager.getScheduleState(),
+    hasStoredPassword: hasStoredCloudBackupPassword,
+  });
+
+  const executeCloudBackup = async (params: {
+    password: string;
+    dashboardBaseUrl?: string;
+    authToken?: string;
+  }) => {
+    if (cloudBackupInFlight) {
+      throw new Error("A cloud backup is already in progress.");
+    }
+    cloudBackupInFlight = true;
+    const wasOpen = Boolean(activeSqliteStorage);
+    closeActiveSqliteStorage();
+    try {
+      const dbPath = await ensureSqliteVaultSeededIfNeeded();
+      if (!vaultDek) {
+        throw new Error("Vault DEK is unavailable for cloud backup.");
+      }
+      const client = resolveCloudBackupClient({
+        dashboardBaseUrl: params.dashboardBaseUrl,
+        authToken: params.authToken,
+      });
+      const result = await cloudBackupManager.runCloudBackup({
+        dbPath,
+        encryptionKeyHexOrBuffer: vaultDek,
+        vaultId,
+        deviceId,
+        snapshotDir: vaultDir ? path.join(vaultDir, "snapshots") : undefined,
+        password: params.password,
+        cloudClient: client,
+        manifestCachePath: vaultDir
+          ? path.join(vaultDir, "cloud-backup-manifest-cache.json")
+          : undefined,
+      });
+      lastBackupAtIso = result.backup.verifiedAt ?? result.backup.createdAt;
+      return result;
+    } finally {
+      cloudBackupInFlight = false;
+      if (wasOpen) {
+        await openActiveSqliteStorageIfNeeded();
+        rebindOrganizerProfileSync();
+        rebindShadowPipeline();
+      }
+    }
+  };
+
+  const runScheduledCloudBackupTick = async (): Promise<void> => {
+    if (disposed || !initialized) {
+      return;
+    }
+    if (vaultLocked || signedOutLocked || bindingManager.getRecord().boundUserId === null) {
+      throw new Error("Auto-backup paused while Vault is locked or signed out.");
+    }
+    if (!deps.cloudBackupClient && (!runtimeDashboardBaseUrl || !runtimeAuthToken)) {
+      throw new Error("Auto-backup waiting for Mnevie Cloud sign-in.");
+    }
+    const store = await resolveSecretStore();
+    const storedPassword = await store.getSecret(VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY);
+    if (!storedPassword) {
+      hasStoredCloudBackupPassword = false;
+      throw new Error(
+        "Saved backup password is missing. Re-enter your backup password to resume daily auto-backups.",
+      );
+    }
+    try {
+      const result = await executeCloudBackup({ password: storedPassword });
+      appendBrainWorkerDiag("cloud_backup_scheduled_completed", {
+        sequenceNumber: result.backup.sequenceNumber,
+        uploadedBlobCount: result.uploadedBlobCount,
+        deduplicatedCount: result.deduplicatedCount,
+        backupWatermarkSeq: result.backupWatermarkSeq,
+      });
+    } catch (err) {
+      appendBrainWorkerDiag("cloud_backup_scheduled_failed", {
+        error: sanitizeDiagErrorMessage(err),
+      });
+      throw err;
+    }
+  };
 
   const resolveCloudBackupClient = (overrides?: {
     dashboardBaseUrl?: string;
@@ -804,6 +898,7 @@ export function createBrainWorkerController(
       deviceSwitch: deviceSwitchController.getState(),
       lastBackupAtIso,
       lastBackupPath,
+      cloudBackupSchedule: getCloudBackupScheduleView(),
     };
   }
 
@@ -1200,6 +1295,7 @@ export function createBrainWorkerController(
         clearAll: async () => {
           await callHostSecretStore("delete", VAULT_DEK_SECRET_KEY);
           await callHostSecretStore("delete", VAULT_INBOX_KEYS_SECRET_KEY);
+          await callHostSecretStore("delete", VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY);
         },
       };
       return resolvedSecretStore;
@@ -1223,6 +1319,9 @@ export function createBrainWorkerController(
 
   async function loadOrProvisionVaultSecrets(): Promise<void> {
     const store = await resolveSecretStore();
+    hasStoredCloudBackupPassword = Boolean(
+      await store.getSecret(VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY),
+    );
     const existingDekHex = await store.getSecret(VAULT_DEK_SECRET_KEY);
     if (existingDekHex && /^[0-9a-f]{64}$/i.test(existingDekHex.trim())) {
       vaultDek = Buffer.from(existingDekHex.trim(), "hex");
@@ -1283,6 +1382,9 @@ export function createBrainWorkerController(
     }
     await store.deleteSecret(VAULT_DEK_SECRET_KEY);
     await store.deleteSecret(VAULT_INBOX_KEYS_SECRET_KEY);
+    await store.deleteSecret(VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY);
+    hasStoredCloudBackupPassword = false;
+    cloudBackupManager.resetScheduleState(getCloudBackupScheduleStatePath());
 
     if (vaultDek) {
       vaultDek.fill(0);
@@ -1302,6 +1404,8 @@ export function createBrainWorkerController(
         "vault.sqlite-wal",
         "vault.sqlite-shm",
         "snapshots",
+        CLOUD_BACKUP_SCHEDULE_FILENAME,
+        "cloud-backup-manifest-cache.json",
         BRAIN_AUTHORITY_STATE_FILENAME,
         ...(clearArchives ? ["archived-vaults"] : []),
       ];
@@ -3232,6 +3336,18 @@ export function createBrainWorkerController(
         }
 
         initialized = true;
+        {
+          const restoredSchedule = cloudBackupManager.loadPersistedSchedule({
+            scheduleStatePath: getCloudBackupScheduleStatePath(),
+            onScheduledTick: runScheduledCloudBackupTick,
+            ...(deps.cloudBackupCatchUpDelayMs !== undefined
+              ? { startupCatchUpDelayMs: deps.cloudBackupCatchUpDelayMs }
+              : {}),
+          });
+          if (restoredSchedule.lastScheduledRunAt && !lastBackupAtIso) {
+            lastBackupAtIso = restoredSchedule.lastScheduledRunAt;
+          }
+        }
         if (
           loadedRec.boundUserId !== null &&
           !signedOutLocked &&
@@ -3239,6 +3355,7 @@ export function createBrainWorkerController(
           runtimeAuthToken
         ) {
           void evalConsentStore.syncFromCloud().catch(() => {});
+          void cloudBackupManager.triggerIfDue().catch(() => {});
         }
         const stats = await buildStats();
         post({ type: "rpc_result", requestId: msg.requestId, data: stats });
@@ -3421,6 +3538,13 @@ export function createBrainWorkerController(
             runtimeAuthToken
           ) {
             void evalConsentStore.syncFromCloud().catch(() => {});
+          }
+          if (
+            !signedOutLocked &&
+            bindingManager.getRecord().boundUserId !== null &&
+            (deps.cloudBackupClient || (runtimeDashboardBaseUrl && runtimeAuthToken))
+          ) {
+            void cloudBackupManager.triggerIfDue().catch(() => {});
           }
         }
         const stats = await buildStats();
@@ -3772,49 +3896,31 @@ export function createBrainWorkerController(
           data: {
             backups: list.backups,
             health: list.health,
-            schedule: cloudBackupManager.getScheduleState(),
+            schedule: getCloudBackupScheduleView(),
           },
         });
         return;
       }
 
       case "run_cloud_backup": {
-        const wasOpen = Boolean(activeSqliteStorage);
-        closeActiveSqliteStorage();
-        const dbPath = await ensureSqliteVaultSeededIfNeeded();
-        if (!vaultDek) {
-          throw new Error("Vault DEK is unavailable for cloud backup.");
-        }
-        const client = resolveCloudBackupClient({
+        const result = await executeCloudBackup({
+          password: msg.input.password,
           dashboardBaseUrl: msg.dashboardBaseUrl,
           authToken: msg.authToken,
         });
-        try {
-          const result = await cloudBackupManager.runCloudBackup({
-            dbPath,
-            encryptionKeyHexOrBuffer: vaultDek,
-            vaultId,
-            deviceId,
-            snapshotDir: vaultDir ? path.join(vaultDir, "snapshots") : undefined,
-            password: msg.input.password,
-            cloudClient: client,
-            manifestCachePath: vaultDir
-              ? path.join(vaultDir, "cloud-backup-manifest-cache.json")
-              : undefined,
-          });
-          lastBackupAtIso = result.backup.verifiedAt ?? result.backup.createdAt;
-          post({
-            type: "rpc_result",
-            requestId: msg.requestId,
-            data: { result, lifecycle: buildLifecycleState() },
-          });
-        } finally {
-          if (wasOpen) {
-            await openActiveSqliteStorageIfNeeded();
-            rebindOrganizerProfileSync();
-            rebindShadowPipeline();
-          }
+        if (hasStoredCloudBackupPassword) {
+          const store = await resolveSecretStore();
+          await store.setSecret(VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY, msg.input.password);
         }
+        cloudBackupManager.recordManualBackupSuccess(
+          result.backup.verifiedAt ?? result.backup.createdAt,
+        );
+        post({
+          type: "rpc_result",
+          requestId: msg.requestId,
+          data: { result, lifecycle: buildLifecycleState() },
+        });
+        publishStatusChanged();
         return;
       }
 
@@ -3833,12 +3939,17 @@ export function createBrainWorkerController(
             ? path.join(vaultDir, "cloud-backup-manifest-cache.json")
             : undefined,
         });
+        if (hasStoredCloudBackupPassword) {
+          const store = await resolveSecretStore();
+          await store.setSecret(VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY, msg.input.newPassword);
+        }
         lastBackupAtIso = result.backup.verifiedAt ?? result.backup.createdAt;
         post({
           type: "rpc_result",
           requestId: msg.requestId,
           data: { result, lifecycle: buildLifecycleState() },
         });
+        publishStatusChanged();
         return;
       }
 
@@ -3939,15 +4050,38 @@ export function createBrainWorkerController(
       }
 
       case "configure_cloud_backup_schedule": {
-        const schedule = cloudBackupManager.configureSchedule({
+        const store = await resolveSecretStore();
+        if (msg.input.clearStoredPassword) {
+          await store.deleteSecret(VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY);
+          hasStoredCloudBackupPassword = false;
+        }
+        if (typeof msg.input.password === "string" && msg.input.password.length > 0) {
+          await store.setSecret(VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY, msg.input.password);
+          hasStoredCloudBackupPassword = true;
+        }
+        if (msg.input.enabled && !hasStoredCloudBackupPassword) {
+          throw new Error(
+            "Enter your cloud backup encryption password before enabling daily auto-backup.",
+          );
+        }
+        cloudBackupManager.configureSchedule({
           enabled: msg.input.enabled,
           intervalMs: msg.input.intervalMs,
+          scheduleStatePath: getCloudBackupScheduleStatePath(),
+          onScheduledTick: runScheduledCloudBackupTick,
+        });
+        const scheduleView = getCloudBackupScheduleView();
+        appendBrainWorkerDiag("cloud_backup_schedule_updated", {
+          enabled: scheduleView.enabled,
+          intervalMs: scheduleView.intervalMs,
+          hasStoredPassword: scheduleView.hasStoredPassword ?? false,
         });
         post({
           type: "rpc_result",
           requestId: msg.requestId,
-          data: schedule,
+          data: scheduleView,
         });
+        publishStatusChanged();
         return;
       }
 

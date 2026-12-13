@@ -654,7 +654,9 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     handlers: {
       onBrainStatusChanged: (stats) => {
         if (serviceHandle) {
-          void serviceHandle.brain.applyStatus(toBrainRuntimeUiStatus(stats)).catch(() => {});
+          void serviceHandle.brain
+            .applyStatus(toBrainRuntimeUiStatus(stats), stats.lifecycle)
+            .catch(() => {});
         }
       },
       onAuthRejected: () => {

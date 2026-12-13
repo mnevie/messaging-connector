@@ -11,6 +11,7 @@ import {
 export const WINDOWS_DPAPI_SECRET_KEYS = [
   "vault_dek_v1",
   "vault_inbox_keys_v1",
+  "vault_cloud_backup_password_v1",
   "ai_permissions_enc_key_v1",
 ] as const;
 

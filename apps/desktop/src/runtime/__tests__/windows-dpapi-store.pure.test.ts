@@ -95,6 +95,7 @@ describe("WindowsDpapiSecretStore & createPlatformSecretStore (pure-TS)", () => 
         privateKeyPem: "MOCK-PRIVATE-PEM",
         publicKeyPem: "MOCK-PUBLIC-PEM",
       }),
+      vault_cloud_backup_password_v1: "mock-cloud-backup-passphrase",
       ai_permissions_enc_key_v1: "b".repeat(64),
     };
 
