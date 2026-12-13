@@ -1,6 +1,7 @@
 import type {
   AppUiState,
   CloudBackupListResultView,
+  CloudBackupScheduleView,
   MessagingConnectorBridge,
   VaultOpenExportResultView,
 } from "./ipc-types.js";
@@ -17,6 +18,9 @@ let openExportIncludeAttachments = true;
 let lastOpenExportResult: VaultOpenExportResultView | null = null;
 
 let cloudBackupListState: CloudBackupListResultView | null = null;
+let cloudBackupScheduleState: CloudBackupScheduleView | null = null;
+let cloudBackupAutoLoadAttempted = false;
+let cloudBackupAutoLoadInFlight = false;
 let cloudBackupPasswordDraft = "";
 let cloudRotateOldPasswordDraft = "";
 let cloudRotateNewPasswordDraft = "";
@@ -152,6 +156,41 @@ export function renderOpenExportAndCloudBackupCards(
     "Self-contained password-encrypted Vault snapshots with deduplicated content-addressed encrypted attachment blobs. Download any version before ending a subscription.";
   cloudCard.append(ch2, cSub);
 
+  const currentUiState = callbacks.getCurrentState();
+  const effectiveSchedule: CloudBackupScheduleView | null =
+    currentUiState?.vaultLifecycle?.cloudBackupSchedule ??
+    cloudBackupScheduleState ??
+    cloudBackupListState?.schedule ??
+    null;
+
+  // Auto-load cloud backup status once per session when signed in so users don't have to click Refresh first.
+  if (
+    vaultApi &&
+    !cloudBackupAutoLoadAttempted &&
+    !cloudBackupAutoLoadInFlight &&
+    cloudBackupListState === null &&
+    currentUiState?.vaultLifecycle?.boundUserId &&
+    !currentUiState.vaultLifecycle.signedOutLocked
+  ) {
+    cloudBackupAutoLoadAttempted = true;
+    cloudBackupAutoLoadInFlight = true;
+    void vaultApi
+      .listCloudBackups()
+      .then((res) => {
+        if (res.ok && res.data) {
+          cloudBackupListState = res.data;
+          cloudBackupScheduleState = res.data.schedule;
+        }
+        callbacks.renderState(res.state);
+      })
+      .catch(() => {
+        // Non-fatal on initial background load; user can retry via Refresh.
+      })
+      .finally(() => {
+        cloudBackupAutoLoadInFlight = false;
+      });
+  }
+
   const refreshRow = document.createElement("div");
   refreshRow.className = "row";
   refreshRow.style.marginBottom = "10px";
@@ -167,6 +206,7 @@ export function renderOpenExportAndCloudBackupCards(
       .then((res) => {
         if (res.ok && res.data) {
           cloudBackupListState = res.data;
+          cloudBackupScheduleState = res.data.schedule;
           callbacks.setFeedback(null);
         } else {
           callbacks.setFeedback({
@@ -182,23 +222,46 @@ export function renderOpenExportAndCloudBackupCards(
   const schedBtn = document.createElement("button");
   schedBtn.type = "button";
   schedBtn.className = "btn";
-  const schedEnabled = cloudBackupListState?.schedule.enabled ?? false;
+  const schedEnabled = effectiveSchedule?.enabled ?? false;
+  const hasStoredPassword = effectiveSchedule?.hasStoredPassword ?? false;
   schedBtn.textContent = schedEnabled ? "Pause Daily Auto-Backup" : "Enable Daily Auto-Backup";
   schedBtn.dataset["focusKey"] = "vault:cloud-backup-schedule";
   schedBtn.addEventListener("click", () => {
     if (!vaultApi) return;
+    const enabling = !schedEnabled;
+    if (enabling && !hasStoredPassword && cloudBackupPasswordDraft.length === 0) {
+      callbacks.setFeedback({
+        tone: "error",
+        message:
+          "Enter your cloud backup encryption password below first so daily auto-backup can save it securely in your OS keychain.",
+      });
+      const st = callbacks.getCurrentState();
+      if (st) callbacks.renderState(st);
+      return;
+    }
     void vaultApi
-      .configureCloudBackupSchedule({ enabled: !schedEnabled })
+      .configureCloudBackupSchedule({
+        enabled: enabling,
+        ...(enabling && cloudBackupPasswordDraft.length > 0
+          ? { password: cloudBackupPasswordDraft }
+          : {}),
+      })
       .then((res) => {
-        if (res.ok && res.data && cloudBackupListState) {
-          cloudBackupListState = { ...cloudBackupListState, schedule: res.data };
+        if (res.ok && res.data) {
+          cloudBackupScheduleState = res.data;
+          if (cloudBackupListState) {
+            cloudBackupListState = { ...cloudBackupListState, schedule: res.data };
+          }
+          if (enabling && cloudBackupPasswordDraft.length > 0) {
+            cloudBackupPasswordDraft = "";
+          }
           callbacks.setFeedback({
             tone: "ok",
             message: res.data.enabled
-              ? "Daily managed cloud backup schedule enabled."
+              ? `Daily managed cloud backup schedule enabled${res.data.nextScheduledRunAt ? ` (next run ${res.data.nextScheduledRunAt})` : ""}.`
               : "Daily managed cloud backup schedule paused.",
           });
-        } else if (!res.ok) {
+        } else {
           callbacks.setFeedback({
             tone: "error",
             message: res.errorMessage ?? "Failed to update backup schedule.",
@@ -210,7 +273,74 @@ export function renderOpenExportAndCloudBackupCards(
   });
 
   refreshRow.append(refreshBtn, schedBtn);
+
+  if (hasStoredPassword) {
+    const forgetPwBtn = document.createElement("button");
+    forgetPwBtn.type = "button";
+    forgetPwBtn.className = "btn";
+    forgetPwBtn.textContent = "Forget Saved Password";
+    forgetPwBtn.dataset["focusKey"] = "vault:cloud-backup-forget-password";
+    forgetPwBtn.addEventListener("click", () => {
+      if (!vaultApi) return;
+      void vaultApi
+        .configureCloudBackupSchedule({ enabled: false, clearStoredPassword: true })
+        .then((res) => {
+          if (res.ok && res.data) {
+            cloudBackupScheduleState = res.data;
+            if (cloudBackupListState) {
+              cloudBackupListState = { ...cloudBackupListState, schedule: res.data };
+            }
+            callbacks.setFeedback({
+              tone: "ok",
+              message: "Saved backup password removed from local keychain and daily auto-backup paused.",
+            });
+          } else {
+            callbacks.setFeedback({
+              tone: "error",
+              message: res.errorMessage ?? "Failed to clear saved backup password.",
+            });
+          }
+          callbacks.renderState(res.state);
+        })
+        .catch(callbacks.reportAsyncError);
+    });
+    refreshRow.append(forgetPwBtn);
+  }
+
   cloudCard.appendChild(refreshRow);
+
+  if (effectiveSchedule) {
+    const schedBanner = document.createElement("div");
+    schedBanner.className = effectiveSchedule.lastError
+      ? "banner warn"
+      : effectiveSchedule.enabled
+        ? "banner ok"
+        : "banner";
+    const sTitle = document.createElement("div");
+    sTitle.className = "banner-title";
+    sTitle.textContent = effectiveSchedule.enabled
+      ? "Daily Auto-Backup: ENABLED"
+      : "Daily Auto-Backup: PAUSED";
+    const sBody = document.createElement("div");
+    sBody.className = "banner-body";
+    const parts: string[] = [
+      effectiveSchedule.hasStoredPassword
+        ? "Backup password saved in local OS keychain"
+        : "No backup password saved locally",
+    ];
+    if (effectiveSchedule.lastScheduledRunAt) {
+      parts.push(`Last auto-backup ${effectiveSchedule.lastScheduledRunAt}`);
+    }
+    if (effectiveSchedule.enabled && effectiveSchedule.nextScheduledRunAt) {
+      parts.push(`Next scheduled ${effectiveSchedule.nextScheduledRunAt}`);
+    }
+    if (effectiveSchedule.lastError) {
+      parts.push(`Last error: ${effectiveSchedule.lastError}`);
+    }
+    sBody.textContent = parts.join(" · ");
+    schedBanner.append(sTitle, sBody);
+    cloudCard.appendChild(schedBanner);
+  }
 
   if (cloudBackupListState) {
     const h = cloudBackupListState.health;
@@ -257,6 +387,7 @@ export function renderOpenExportAndCloudBackupCards(
           return vaultApi.listCloudBackups().then((listRes) => {
             if (listRes.ok && listRes.data) {
               cloudBackupListState = listRes.data;
+              cloudBackupScheduleState = listRes.data.schedule;
             }
             callbacks.renderState(listRes.state);
           });
@@ -317,6 +448,7 @@ export function renderOpenExportAndCloudBackupCards(
           return vaultApi.listCloudBackups().then((listRes) => {
             if (listRes.ok && listRes.data) {
               cloudBackupListState = listRes.data;
+              cloudBackupScheduleState = listRes.data.schedule;
             }
             callbacks.renderState(listRes.state);
           });

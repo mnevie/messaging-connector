@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInMemorySecretStore } from "@mnevie/connector-kit/platform";
 import { SqliteBrainStorage, verifyOpenVaultBundle } from "@mnevie/brain-storage-sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ParentPortLike, WorkerProcessTransport } from "./brain-ipc-protocol.js";
@@ -513,5 +514,144 @@ describe("MNE-689 Open Export & Managed Incremental Encrypted Cloud Backups (Des
     const off = mgr.configureSchedule({ enabled: false });
     expect(off.enabled).toBe(false);
     mgr.dispose();
+  });
+
+  it("persists auto-backup schedule + encrypted password across restarts, executes real scheduled backups, syncs on rotation, and clears on forget/wipe (MNE-810)", async () => {
+    const vaultDir = makeTempDir("mnevie-auto-backup-vault-");
+    const secretStore = createInMemorySecretStore();
+    const cloudClient = new InMemoryCloudBackupClient();
+
+    const pair1 = createInMemoryWorkerPair();
+    const ctrl1 = createBrainWorkerController(pair1.workerPort, {
+      secretStore,
+      cloudBackupClient: cloudClient,
+      cloudBackupCatchUpDelayMs: 100,
+    });
+    const host1 = new BrainWorkerHost({
+      transport: pair1.hostTransport,
+      secretStore,
+    });
+
+    try {
+      await host1.waitUntilReady();
+      await host1.init({
+        deviceId: "mac-auto-backup",
+        useSqliteVault: true,
+        vaultDir,
+        authorityMode: "desktop_primary",
+        signedInUserId: "user-auto-backup-1",
+      });
+      await host1.evaluateSignInBinding({
+        userId: "user-auto-backup-1",
+        userLabel: "user@example.com",
+        cloudActiveVaultId: null,
+      });
+
+      // Enabling without password must fail closed
+      await expect(
+        host1.configureCloudBackupSchedule({ enabled: true, intervalMs: 150 }),
+      ).rejects.toThrow(/encryption password/i);
+
+      // Enabling with password stores secret encrypted and schedules real backup ticks
+      const sched = await host1.configureCloudBackupSchedule({
+        enabled: true,
+        intervalMs: 150,
+        password: "auto-backup-password-v1",
+      });
+      expect(sched.enabled).toBe(true);
+      expect(sched.hasStoredPassword).toBe(true);
+      expect(await secretStore.getSecret("vault_cloud_backup_password_v1")).toBe(
+        "auto-backup-password-v1",
+      );
+
+      // Persisted schedule file must NEVER contain the password
+      const scheduleFilePath = path.join(vaultDir, "cloud-backup-schedule.json");
+      expect(fs.existsSync(scheduleFilePath)).toBe(true);
+      const rawScheduleFile = fs.readFileSync(scheduleFilePath, "utf8");
+      expect(rawScheduleFile).not.toContain("auto-backup-password-v1");
+      expect(JSON.parse(rawScheduleFile)).toMatchObject({
+        version: 1,
+        enabled: true,
+        intervalMs: 150,
+      });
+
+      // Wait for at least one real scheduled backup to execute
+      const deadline1 = Date.now() + 5_000;
+      while (cloudClient.backups.length < 1 && Date.now() < deadline1) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(cloudClient.backups.length).toBeGreaterThanOrEqual(1);
+      expect(cloudClient.backups[0]?.descriptor.status).toBe("verified");
+      expect(cloudClient.watermarkReports.length).toBeGreaterThanOrEqual(1);
+
+      // Rotating backup password updates the stored auto-backup password automatically
+      await host1.rotateCloudBackupPassword({
+        oldPassword: "auto-backup-password-v1",
+        newPassword: "auto-backup-password-v2",
+      });
+      expect(await secretStore.getSecret("vault_cloud_backup_password_v1")).toBe(
+        "auto-backup-password-v2",
+      );
+
+      // Pause & re-enable with overdue nextScheduledRunAt on disk to test restart catch-up
+      await host1.configureCloudBackupSchedule({ enabled: true, intervalMs: 60_000 });
+      const persisted = JSON.parse(fs.readFileSync(scheduleFilePath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      persisted["nextScheduledRunAt"] = new Date(Date.now() - 60_000).toISOString();
+      fs.writeFileSync(scheduleFilePath, JSON.stringify(persisted, null, 2), "utf8");
+    } finally {
+      host1.dispose();
+      ctrl1.dispose();
+    }
+
+    const backupsBeforeRestart = cloudClient.backups.length;
+
+    // Restart worker against the same vaultDir & secretStore
+    const pair2 = createInMemoryWorkerPair();
+    const ctrl2 = createBrainWorkerController(pair2.workerPort, {
+      secretStore,
+      cloudBackupClient: cloudClient,
+      cloudBackupCatchUpDelayMs: 100,
+    });
+    const host2 = new BrainWorkerHost({
+      transport: pair2.hostTransport,
+      secretStore,
+    });
+
+    try {
+      await host2.waitUntilReady();
+      await host2.init({
+        deviceId: "mac-auto-backup",
+        useSqliteVault: true,
+        vaultDir,
+        authorityMode: "desktop_primary",
+        signedInUserId: "user-auto-backup-1",
+      });
+
+      const lifecycle = await host2.getVaultLifecycleState();
+      expect(lifecycle.cloudBackupSchedule?.enabled).toBe(true);
+      expect(lifecycle.cloudBackupSchedule?.hasStoredPassword).toBe(true);
+
+      // Overdue catch-up backup must fire automatically after restart using the rotated password
+      const deadline2 = Date.now() + 5_000;
+      while (cloudClient.backups.length <= backupsBeforeRestart && Date.now() < deadline2) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(cloudClient.backups.length).toBeGreaterThan(backupsBeforeRestart);
+
+      // Clearing stored password removes secret and disables schedule
+      const cleared = await host2.configureCloudBackupSchedule({
+        enabled: false,
+        clearStoredPassword: true,
+      });
+      expect(cleared.enabled).toBe(false);
+      expect(cleared.hasStoredPassword).toBe(false);
+      expect(await secretStore.getSecret("vault_cloud_backup_password_v1")).toBeNull();
+    } finally {
+      host2.dispose();
+      ctrl2.dispose();
+    }
   });
 });

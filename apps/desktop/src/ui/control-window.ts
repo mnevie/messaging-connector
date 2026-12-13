@@ -592,9 +592,19 @@ export function registerControlWindowIpcHandlers(
     if (intervalMs !== undefined && (typeof intervalMs !== "number" || !Number.isFinite(intervalMs))) {
       throw new Error("intervalMs must be a finite number.");
     }
+    const password = valid["password"];
+    if (password !== undefined && typeof password !== "string") {
+      throw new Error("password must be a string.");
+    }
+    const clearStoredPassword = valid["clearStoredPassword"];
+    if (clearStoredPassword !== undefined && typeof clearStoredPassword !== "boolean") {
+      throw new Error("clearStoredPassword must be a boolean.");
+    }
     return service.vaultLifecycle.configureCloudBackupSchedule({
       enabled: assertBoolean(valid["enabled"], "enabled"),
       ...(intervalMs !== undefined ? { intervalMs } : {}),
+      ...(password !== undefined && password.length > 0 ? { password } : {}),
+      ...(clearStoredPassword !== undefined ? { clearStoredPassword } : {}),
     });
   });
 

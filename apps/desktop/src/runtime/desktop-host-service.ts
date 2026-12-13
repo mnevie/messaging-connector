@@ -336,7 +336,10 @@ export interface DesktopHostServiceHandle {
   brain: {
     getStatus(): BrainRuntimeUiStatus;
     setPauseMode(mode: BrainPauseMode): Promise<AppUiState>;
-    applyStatus(status: BrainRuntimeUiStatus): Promise<AppUiState>;
+    applyStatus(
+      status: BrainRuntimeUiStatus,
+      lifecycle?: VaultLifecycleUiState,
+    ): Promise<AppUiState>;
   };
   checkForUpdates(): Promise<AppUiState>;
   downloadAndInstallUpdate(): Promise<AppUiState>;
@@ -3355,9 +3358,15 @@ export async function startDesktopHostService(
         await options.onPauseModeRequested?.(mode);
         return getUiState();
       },
-      applyStatus: async (nextStatus: BrainRuntimeUiStatus): Promise<AppUiState> => {
+      applyStatus: async (
+        nextStatus: BrainRuntimeUiStatus,
+        nextLifecycle?: VaultLifecycleUiState,
+      ): Promise<AppUiState> => {
         if (stopped) {
           return getUiState();
+        }
+        if (nextLifecycle) {
+          cachedVaultLifecycle = nextLifecycle;
         }
         savePersistedPauseState(pauseStateFilePath, nextStatus.pauseMode, autoPausedIncomingIds);
         const resolvedAuthority: BrainAuthorityMode =
@@ -3887,6 +3896,13 @@ export async function startDesktopHostService(
               throw new Error("Managed cloud backup scheduler bridge is unavailable.");
             }
             const data = await options.vaultLifecycleBridge.configureCloudBackupSchedule(input);
+            if (cachedVaultLifecycle) {
+              cachedVaultLifecycle = {
+                ...cachedVaultLifecycle,
+                cloudBackupSchedule: data,
+              };
+              emitState();
+            }
             return { ok: true, state: getUiState(), data };
           } catch (err) {
             const code = sanitizeErrorCode(err);

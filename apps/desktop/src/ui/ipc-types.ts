@@ -858,6 +858,7 @@ export interface VaultLifecycleUiState {
   deviceSwitch: DeviceSwitchUiInfo;
   lastBackupAtIso: string | null;
   lastBackupPath: string | null;
+  cloudBackupSchedule?: CloudBackupScheduleView;
 }
 
 export interface VaultSignInEvaluateInput {
@@ -983,6 +984,7 @@ export interface CloudBackupScheduleView {
   lastScheduledRunAt: string | null;
   nextScheduledRunAt: string | null;
   lastError: string | null;
+  hasStoredPassword?: boolean;
 }
 
 export interface CloudBackupListResultView {
@@ -1014,6 +1016,10 @@ export interface CloudBackupDownloadInput {
 export interface CloudBackupScheduleInput {
   enabled: boolean;
   intervalMs?: number;
+  /** Optional backup password to store encrypted in OS secret store when enabling scheduled backups. */
+  password?: string;
+  /** When true, deletes any locally stored auto-backup password from OS secret store. */
+  clearStoredPassword?: boolean;
 }
 
 export interface VaultLifecycleActionResult<T = unknown> {

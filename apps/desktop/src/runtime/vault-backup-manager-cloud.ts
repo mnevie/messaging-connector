@@ -267,25 +267,112 @@ export interface CloudBackupScheduleState {
   lastScheduledRunAt: string | null;
   nextScheduledRunAt: string | null;
   lastError: string | null;
+  hasStoredPassword?: boolean;
+}
+
+interface PersistedCloudBackupScheduleFile {
+  version: 1;
+  enabled: boolean;
+  intervalMs: number;
+  lastScheduledRunAt: string | null;
+  nextScheduledRunAt: string | null;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+const DEFAULT_CLOUD_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_CLOUD_BACKUP_RETRY_DELAY_MS = 15 * 60 * 1000;
+const DEFAULT_STARTUP_CATCH_UP_DELAY_MS = 15_000;
+const MIN_SCHEDULE_INTERVAL_MS = 100;
+
+function readPersistedScheduleFile(
+  filePath: string | undefined,
+): PersistedCloudBackupScheduleFile | null {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(
+      fs.readFileSync(filePath, "utf8"),
+    ) as Partial<PersistedCloudBackupScheduleFile>;
+    if (typeof parsed.enabled !== "boolean") {
+      return null;
+    }
+    const intervalMs =
+      typeof parsed.intervalMs === "number" &&
+      Number.isFinite(parsed.intervalMs) &&
+      parsed.intervalMs >= MIN_SCHEDULE_INTERVAL_MS
+        ? Math.floor(parsed.intervalMs)
+        : DEFAULT_CLOUD_BACKUP_INTERVAL_MS;
+    return {
+      version: 1,
+      enabled: parsed.enabled,
+      intervalMs,
+      lastScheduledRunAt:
+        typeof parsed.lastScheduledRunAt === "string" ? parsed.lastScheduledRunAt : null,
+      nextScheduledRunAt:
+        typeof parsed.nextScheduledRunAt === "string" ? parsed.nextScheduledRunAt : null,
+      lastError: typeof parsed.lastError === "string" ? parsed.lastError : null,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(0).toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedScheduleFile(
+  filePath: string | undefined,
+  state: CloudBackupScheduleState,
+  nowMs: number,
+): void {
+  if (!filePath) return;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const payload: PersistedCloudBackupScheduleFile = {
+    version: 1,
+    enabled: state.enabled,
+    intervalMs: state.intervalMs,
+    lastScheduledRunAt: state.lastScheduledRunAt,
+    nextScheduledRunAt: state.nextScheduledRunAt,
+    lastError: state.lastError,
+    updatedAt: new Date(nowMs).toISOString(),
+  };
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
 }
 
 export class VaultCloudBackupManager {
   private readonly sqliteLoader?: () => Promise<BrainStorageSqliteModule>;
   private readonly nowFn: () => number;
+  private readonly onScheduleStateChanged?: () => void;
   private readonly memoryManifestCache = new Map<string, EncryptedManifestCacheEntry>();
-  private scheduleTimer: ReturnType<typeof setInterval> | null = null;
+  private scheduleTimer: ReturnType<typeof setTimeout> | null = null;
   private scheduleEnabled = false;
-  private scheduleIntervalMs = 24 * 60 * 60 * 1000;
+  private scheduleIntervalMs = DEFAULT_CLOUD_BACKUP_INTERVAL_MS;
   private lastScheduledRunAt: string | null = null;
   private nextScheduledRunAt: string | null = null;
   private lastScheduleError: string | null = null;
+  private scheduleStatePath: string | undefined;
+  private scheduledTickFn: (() => Promise<void>) | undefined;
+  private inFlightTick: Promise<void> | null = null;
+  private disposed = false;
 
   constructor(deps: {
     sqliteLoader?: () => Promise<BrainStorageSqliteModule>;
     now?: () => number;
+    onScheduleStateChanged?: () => void;
   } = {}) {
     this.sqliteLoader = deps.sqliteLoader;
     this.nowFn = deps.now ?? (() => Date.now());
+    this.onScheduleStateChanged = deps.onScheduleStateChanged;
   }
 
   private async loadSqlite(): Promise<BrainStorageSqliteModule> {
@@ -317,6 +404,78 @@ export class VaultCloudBackupManager {
     writeEncryptedManifestCache(manifestCachePath, entry);
   }
 
+  private clearScheduleTimer(): void {
+    if (this.scheduleTimer) {
+      clearTimeout(this.scheduleTimer);
+      this.scheduleTimer = null;
+    }
+  }
+
+  private persistScheduleBestEffort(): void {
+    try {
+      writePersistedScheduleFile(this.scheduleStatePath, this.getScheduleState(), this.nowFn());
+    } catch {
+      // Non-fatal; schedule stays active in memory.
+    }
+  }
+
+  private armNextTimer(delayMs: number): void {
+    this.clearScheduleTimer();
+    if (this.disposed || !this.scheduleEnabled || !this.scheduledTickFn) {
+      return;
+    }
+    const clampedDelayMs = Math.max(MIN_SCHEDULE_INTERVAL_MS, Math.floor(delayMs));
+    this.scheduleTimer = setTimeout(() => {
+      this.scheduleTimer = null;
+      void this.runScheduledTickInternal();
+    }, clampedDelayMs);
+    if (typeof this.scheduleTimer.unref === "function") {
+      this.scheduleTimer.unref();
+    }
+  }
+
+  private async runScheduledTickInternal(): Promise<void> {
+    if (this.disposed || !this.scheduleEnabled || !this.scheduledTickFn) {
+      return;
+    }
+    if (this.inFlightTick) {
+      await this.inFlightTick;
+      return;
+    }
+
+    const tickFn = this.scheduledTickFn;
+    const runPromise = (async () => {
+      try {
+        await tickFn();
+        const completedAtMs = this.nowFn();
+        this.lastScheduledRunAt = new Date(completedAtMs).toISOString();
+        this.lastScheduleError = null;
+        if (this.scheduleEnabled && !this.disposed) {
+          this.nextScheduledRunAt = new Date(completedAtMs + this.scheduleIntervalMs).toISOString();
+          this.persistScheduleBestEffort();
+          this.armNextTimer(this.scheduleIntervalMs);
+        }
+      } catch (err) {
+        const failedAtMs = this.nowFn();
+        this.lastScheduleError = err instanceof Error ? err.message : String(err);
+        if (this.scheduleEnabled && !this.disposed) {
+          const retryDelayMs = Math.min(this.scheduleIntervalMs, DEFAULT_CLOUD_BACKUP_RETRY_DELAY_MS);
+          this.nextScheduledRunAt = new Date(failedAtMs + retryDelayMs).toISOString();
+          this.persistScheduleBestEffort();
+          this.armNextTimer(retryDelayMs);
+        }
+      } finally {
+        this.inFlightTick = null;
+        if (!this.disposed) {
+          this.onScheduleStateChanged?.();
+        }
+      }
+    })();
+
+    this.inFlightTick = runPromise;
+    await runPromise;
+  }
+
   getScheduleState(): CloudBackupScheduleState {
     return {
       enabled: this.scheduleEnabled,
@@ -327,53 +486,142 @@ export class VaultCloudBackupManager {
     };
   }
 
-  configureSchedule(options: {
-    enabled: boolean;
-    intervalMs?: number;
+  loadPersistedSchedule(options: {
+    scheduleStatePath?: string;
     onScheduledTick?: () => Promise<void>;
+    startupCatchUpDelayMs?: number;
   }): CloudBackupScheduleState {
-    if (this.scheduleTimer) {
-      clearInterval(this.scheduleTimer);
-      this.scheduleTimer = null;
+    this.disposed = false;
+    this.clearScheduleTimer();
+    this.scheduleStatePath = options.scheduleStatePath;
+    if (options.onScheduledTick) {
+      this.scheduledTickFn = options.onScheduledTick;
     }
-    this.scheduleEnabled = options.enabled;
-    if (typeof options.intervalMs === "number" && options.intervalMs > 0) {
-      this.scheduleIntervalMs = Math.max(100, Math.floor(options.intervalMs));
+
+    const persisted = readPersistedScheduleFile(options.scheduleStatePath);
+    if (!persisted) {
+      this.scheduleEnabled = false;
+      this.scheduleIntervalMs = DEFAULT_CLOUD_BACKUP_INTERVAL_MS;
+      this.lastScheduledRunAt = null;
+      this.nextScheduledRunAt = null;
+      this.lastScheduleError = null;
+      return this.getScheduleState();
     }
+
+    this.scheduleEnabled = persisted.enabled;
+    this.scheduleIntervalMs = persisted.intervalMs;
+    this.lastScheduledRunAt = persisted.lastScheduledRunAt;
+    this.nextScheduledRunAt = persisted.nextScheduledRunAt;
+    this.lastScheduleError = persisted.lastError;
 
     if (!this.scheduleEnabled) {
       this.nextScheduledRunAt = null;
       return this.getScheduleState();
     }
 
-    this.nextScheduledRunAt = new Date(this.nowFn() + this.scheduleIntervalMs).toISOString();
-    if (options.onScheduledTick) {
-      const tickFn = options.onScheduledTick;
-      this.scheduleTimer = setInterval(() => {
-        void tickFn()
-          .then(() => {
-            this.lastScheduledRunAt = new Date(this.nowFn()).toISOString();
-            this.nextScheduledRunAt = new Date(this.nowFn() + this.scheduleIntervalMs).toISOString();
-            this.lastScheduleError = null;
-          })
-          .catch((err) => {
-            this.lastScheduleError = err instanceof Error ? err.message : String(err);
-            this.nextScheduledRunAt = new Date(this.nowFn() + this.scheduleIntervalMs).toISOString();
-          });
-      }, this.scheduleIntervalMs);
-      if (typeof this.scheduleTimer.unref === "function") {
-        this.scheduleTimer.unref();
-      }
+    const nowMs = this.nowFn();
+    const parsedDueMs = this.nextScheduledRunAt ? Date.parse(this.nextScheduledRunAt) : Number.NaN;
+    const catchUpDelayMs = Math.min(
+      this.scheduleIntervalMs,
+      Math.max(
+        MIN_SCHEDULE_INTERVAL_MS,
+        Math.floor(options.startupCatchUpDelayMs ?? DEFAULT_STARTUP_CATCH_UP_DELAY_MS),
+      ),
+    );
+
+    if (!Number.isFinite(parsedDueMs) || parsedDueMs <= nowMs) {
+      this.nextScheduledRunAt = new Date(nowMs + catchUpDelayMs).toISOString();
+      this.persistScheduleBestEffort();
+      this.armNextTimer(catchUpDelayMs);
+    } else {
+      this.armNextTimer(parsedDueMs - nowMs);
     }
 
     return this.getScheduleState();
   }
 
-  dispose(): void {
-    if (this.scheduleTimer) {
-      clearInterval(this.scheduleTimer);
-      this.scheduleTimer = null;
+  configureSchedule(options: {
+    enabled: boolean;
+    intervalMs?: number;
+    onScheduledTick?: () => Promise<void>;
+    scheduleStatePath?: string;
+    runImmediately?: boolean;
+  }): CloudBackupScheduleState {
+    this.disposed = false;
+    this.clearScheduleTimer();
+    if (options.scheduleStatePath !== undefined) {
+      this.scheduleStatePath = options.scheduleStatePath;
     }
+    if (options.onScheduledTick !== undefined) {
+      this.scheduledTickFn = options.onScheduledTick;
+    }
+
+    this.scheduleEnabled = options.enabled;
+    if (typeof options.intervalMs === "number" && options.intervalMs > 0) {
+      this.scheduleIntervalMs = Math.max(MIN_SCHEDULE_INTERVAL_MS, Math.floor(options.intervalMs));
+    }
+
+    if (!this.scheduleEnabled) {
+      this.nextScheduledRunAt = null;
+      this.persistScheduleBestEffort();
+      return this.getScheduleState();
+    }
+
+    const nowMs = this.nowFn();
+    const delayMs = options.runImmediately ? MIN_SCHEDULE_INTERVAL_MS : this.scheduleIntervalMs;
+    this.lastScheduleError = null;
+    this.nextScheduledRunAt = new Date(nowMs + delayMs).toISOString();
+    this.persistScheduleBestEffort();
+    this.armNextTimer(delayMs);
+
+    return this.getScheduleState();
+  }
+
+  async triggerIfDue(): Promise<boolean> {
+    if (this.disposed || !this.scheduleEnabled || !this.scheduledTickFn || this.inFlightTick) {
+      return false;
+    }
+    const nowMs = this.nowFn();
+    const dueMs = this.nextScheduledRunAt ? Date.parse(this.nextScheduledRunAt) : Number.NaN;
+    const isOverdue = !Number.isFinite(dueMs) || dueMs <= nowMs;
+    const hadTransientError = this.lastScheduleError !== null;
+    if (!isOverdue && !hadTransientError) {
+      return false;
+    }
+    this.clearScheduleTimer();
+    await this.runScheduledTickInternal();
+    return true;
+  }
+
+  recordManualBackupSuccess(completedAtIso?: string): void {
+    const nowMs = completedAtIso ? Date.parse(completedAtIso) : this.nowFn();
+    const resolvedNowMs = Number.isFinite(nowMs) ? nowMs : this.nowFn();
+    if (!this.scheduleEnabled) {
+      return;
+    }
+    this.lastScheduledRunAt = new Date(resolvedNowMs).toISOString();
+    this.lastScheduleError = null;
+    this.nextScheduledRunAt = new Date(resolvedNowMs + this.scheduleIntervalMs).toISOString();
+    this.persistScheduleBestEffort();
+    this.armNextTimer(this.scheduleIntervalMs);
+  }
+
+  resetScheduleState(scheduleStatePath?: string): void {
+    this.clearScheduleTimer();
+    const targetPath = scheduleStatePath ?? this.scheduleStatePath;
+    this.scheduleEnabled = false;
+    this.scheduleIntervalMs = DEFAULT_CLOUD_BACKUP_INTERVAL_MS;
+    this.lastScheduledRunAt = null;
+    this.nextScheduledRunAt = null;
+    this.lastScheduleError = null;
+    if (targetPath && fs.existsSync(targetPath)) {
+      fs.rmSync(targetPath, { force: true });
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.clearScheduleTimer();
   }
 
   async runCloudBackup(params: {
