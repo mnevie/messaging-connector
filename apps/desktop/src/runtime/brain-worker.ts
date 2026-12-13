@@ -1997,12 +1997,28 @@ export function createBrainWorkerController(
       deps.trustedPromptBundlePublicKeys,
     );
     const hasConfiguredTrustedCloudKeys = Object.keys(trustedPublicKeysById).length > 0;
+    const inFlightPromptFetches = new Map<
+      string,
+      ReturnType<typeof httpInferenceAdapter.fetchPromptBundle>
+    >();
     const promptBundleProvider: PromptBundleProvider =
       deps.promptBundleProvider ??
       new PortablePromptBundleProvider({
         trustedPublicKeysById,
         fetchCloudBundle: httpInferenceAdapter.isConfigured()
-          ? (agentId, signal) => httpInferenceAdapter.fetchPromptBundle({ agentId, signal })
+          ? (agentId, signal) => {
+              const existing = inFlightPromptFetches.get(agentId);
+              if (existing) {
+                return existing;
+              }
+              const pending = httpInferenceAdapter
+                .fetchPromptBundle({ agentId, signal })
+                .finally(() => {
+                  inFlightPromptFetches.delete(agentId);
+                });
+              inFlightPromptFetches.set(agentId, pending);
+              return pending;
+            }
           : undefined,
         preferCloud: Boolean(hasConfiguredTrustedCloudKeys && httpInferenceAdapter.isConfigured()),
         now: nowFn,
@@ -2221,6 +2237,7 @@ export function createBrainWorkerController(
     pipeline: ShadowPipelineContext,
     job: LeasedJob,
   ): Promise<void> {
+    const jobStartedMs = nowFn();
     let workCompleted = false;
     try {
       if (job.jobType === "assess_open_buffer_settled") {
@@ -2270,6 +2287,7 @@ export function createBrainWorkerController(
         leaseStateMachine.recordProcessedAt(lastShadowRunAtIso);
         appendBrainWorkerDiag("job_completed", {
           jobType: job.jobType,
+          durationMs: Math.max(0, nowFn() - jobStartedMs),
           actionStatus: actionResult.status,
           upserted: actionResult.upsertedProposals.length,
           withdrawn: actionResult.withdrawnProposals.length,
@@ -2334,6 +2352,7 @@ export function createBrainWorkerController(
         leaseStateMachine.recordProcessedAt(lastShadowRunAtIso);
         appendBrainWorkerDiag("job_completed", {
           jobType: job.jobType,
+          durationMs: Math.max(0, nowFn() - jobStartedMs),
           actionStatus: actionResult.status,
           upserted: actionResult.upsertedProposals.length,
           withdrawn: actionResult.withdrawnProposals.length,
@@ -2378,6 +2397,7 @@ export function createBrainWorkerController(
       if (workCompleted) {
         appendBrainWorkerDiag("job_complete_failed", {
           jobType: job.jobType,
+          durationMs: Math.max(0, nowFn() - jobStartedMs),
           errorName: code,
           errorMessage,
         });
@@ -2386,6 +2406,7 @@ export function createBrainWorkerController(
       }
       appendBrainWorkerDiag("job_failed", {
         jobType: job.jobType,
+        durationMs: Math.max(0, nowFn() - jobStartedMs),
         errorName: code,
         errorMessage,
       });
@@ -2405,7 +2426,9 @@ export function createBrainWorkerController(
       if (!(await canDequeueFromQueue(pipeline))) {
         break;
       }
-      const job = await pipeline.jobQueue.leaseNext(["live"], workerId, LIVE_JOB_LEASE_TTL_MS);
+      const job = await pipeline.jobQueue.leaseNext(["live"], workerId, LIVE_JOB_LEASE_TTL_MS, {
+        excludeJobTypes: ["extract_closed_window", "compact_historical_windows"],
+      });
       if (!job) {
         break;
       }
@@ -2433,10 +2456,15 @@ export function createBrainWorkerController(
       if (pipeline.scheduler.getEffectiveMaxCompactionConcurrency() > 0) {
         bgLanes.push("compaction");
       }
-      if (bgLanes.length === 0) {
-        break;
+      let job = await pipeline.jobQueue.leaseNext(
+        ["live"],
+        workerId,
+        BACKGROUND_JOB_LEASE_TTL_MS,
+        { jobTypes: ["extract_closed_window"] },
+      );
+      if (!job && bgLanes.length > 0) {
+        job = await pipeline.jobQueue.leaseNext(bgLanes, workerId, BACKGROUND_JOB_LEASE_TTL_MS);
       }
-      const job = await pipeline.jobQueue.leaseNext(bgLanes, workerId, BACKGROUND_JOB_LEASE_TTL_MS);
       if (!job) {
         break;
       }

@@ -121,11 +121,16 @@ describe("brain-worker live vs background lane isolation & lease TTL (MNE-761)",
       now: () => clockMs,
     });
 
-    const leaseCalls: Array<{ lanes: readonly string[]; workerId: string; ttlMs: number }> = [];
+    const leaseCalls: Array<{
+      lanes: readonly string[];
+      workerId: string;
+      ttlMs: number;
+      options?: { jobTypes?: readonly string[]; excludeJobTypes?: readonly string[] };
+    }> = [];
     const origLeaseNext = bundle.jobQueue.leaseNext.bind(bundle.jobQueue);
-    bundle.jobQueue.leaseNext = async (lanes, workerId, ttlMs) => {
-      leaseCalls.push({ lanes: [...lanes], workerId, ttlMs });
-      return origLeaseNext(lanes, workerId, ttlMs);
+    bundle.jobQueue.leaseNext = async (lanes, workerId, ttlMs, options) => {
+      leaseCalls.push({ lanes: [...lanes], workerId, ttlMs, ...(options ? { options } : {}) });
+      return origLeaseNext(lanes, workerId, ttlMs, options);
     };
 
     const backfillEntered = makeDeferred<void>();
@@ -343,7 +348,9 @@ describe("brain-worker live vs background lane isolation & lease TTL (MNE-761)",
     expect(completedEvents.some((e) => e.startsWith("memory:"))).toBe(true);
 
     // 4. Verify lane separation & extended lease TTLs
-    const liveLeases = leaseCalls.filter((c) => c.lanes.includes("live"));
+    const liveLeases = leaseCalls.filter(
+      (c) => c.lanes.includes("live") && !c.options?.jobTypes?.includes("extract_closed_window"),
+    );
     const bgLeases = leaseCalls.filter((c) => c.lanes.includes("backfill"));
     expect(liveLeases.length).toBeGreaterThanOrEqual(1);
     expect(bgLeases.length).toBeGreaterThanOrEqual(1);
@@ -353,6 +360,231 @@ describe("brain-worker live vs background lane isolation & lease TTL (MNE-761)",
     }
     for (const c of bgLeases) {
       expect(c.lanes).not.toContain("live");
+      expect(c.ttlMs).toBeGreaterThanOrEqual(30 * 60_000);
+    }
+
+    controller.dispose();
+    await host.dispose();
+  });
+
+  it("processes live assess_open_buffer_settled immediately while a LIVE extract_closed_window is blocked, and leases live extract_closed_window with BACKGROUND_JOB_LEASE_TTL_MS (MNE-764)", async () => {
+    let clockMs = Date.UTC(2026, 11, 12, 22, 0, 0);
+    const bundle: InMemoryBrainPortsBundle = createInMemoryBrainPortsBundle({
+      now: () => clockMs,
+    });
+
+    const leaseCalls: Array<{
+      lanes: readonly string[];
+      workerId: string;
+      ttlMs: number;
+      options?: { jobTypes?: readonly string[]; excludeJobTypes?: readonly string[] };
+    }> = [];
+    const origLeaseNext = bundle.jobQueue.leaseNext.bind(bundle.jobQueue);
+    bundle.jobQueue.leaseNext = async (lanes, workerId, ttlMs, options) => {
+      leaseCalls.push({ lanes: [...lanes], workerId, ttlMs, ...(options ? { options } : {}) });
+      return origLeaseNext(lanes, workerId, ttlMs, options);
+    };
+
+    const windowEntered = makeDeferred<void>();
+    const releaseWindow = makeDeferred<void>();
+    const completedEvents: string[] = [];
+    let blockedWindow = false;
+
+    const inference: InferencePort = {
+      model: "gemini-2.5-flash",
+      provider: "vertex",
+      async ping() {
+        return true;
+      },
+      async generateStructured<T>(request: GenerateStructuredRequest<T>): Promise<InferenceResponse<T>> {
+        if (!blockedWindow) {
+          blockedWindow = true;
+          windowEntered.resolve();
+          await releaseWindow.promise;
+        }
+        const candidate = {
+          episode: {
+            title: "Live chat",
+            summary: "Summary.",
+          },
+          people: [],
+          facts: [],
+          preferences: [],
+          routines: [],
+          relationships: [],
+        };
+        const parsed = request.schema.safeParse(candidate);
+        return {
+          data: (parsed.success ? parsed.data : candidate) as T,
+          usage: makeUsage(),
+        };
+      },
+      async runAgentTurn(): Promise<InferenceAgentTurnResponse> {
+        return {
+          text: JSON.stringify({
+            resource: "reminder",
+            operation: "create",
+            title: "Buy milk",
+            triggerAt: "2026-12-13T16:00:00.000Z",
+            timeZone: "America/Los_Angeles",
+          }),
+          toolCalls: [],
+          finishReason: "stop",
+          usage: makeUsage(),
+        };
+      },
+      async evaluateEntailment(): Promise<InferenceEntailmentResult> {
+        return {
+          verdict: "entailed",
+          confidence: 0.99,
+          reason: "Supported",
+          usage: makeUsage(),
+        };
+      },
+      async transcribeAudio(): Promise<TranscribeAudioResponse> {
+        return { text: "", usage: makeUsage() };
+      },
+    };
+
+    const embedding: EmbeddingPort = {
+      model: "gemini-embedding-001",
+      dimensions: 4,
+      async embedQuery() {
+        return new Float32Array([0.1, 0.2, 0.3, 0.4]);
+      },
+      async embedBatch(texts) {
+        return texts.map(() => new Float32Array([0.1, 0.2, 0.3, 0.4]));
+      },
+    };
+
+    const pair = createInMemoryWorkerPair();
+    const controller = createBrainWorkerController(pair.workerPort, {
+      now: () => clockMs,
+      bundleFactory: () => bundle,
+      organizer: bundle.organizer,
+      inference,
+      embedding,
+      secretStore: createInMemorySecretStore(),
+      resourceProbe: () => ({
+        onBattery: false,
+        cpuLoadRatio: 0.1,
+        memoryPressure: "nominal",
+        freeDiskBytes: 20_000_000_000,
+        sampledAtIso: new Date(clockMs).toISOString(),
+      }),
+      onShadowActionResult: (res) => {
+        completedEvents.push(`action:${res.bufferId}`);
+      },
+      onShadowMemoryResult: (res) => {
+        completedEvents.push(`memory:${res.windowId}`);
+      },
+    });
+
+    const host = new BrainWorkerHost({
+      transport: pair.hostTransport,
+    });
+    await host.waitUntilReady();
+
+    const vaultDir = makeTempDir();
+    await host.init({
+      vaultDir,
+      brainVersion: "0.2.13",
+      shadowParityEnabled: true,
+      useSqliteVault: false,
+    });
+    await host.setAuthorityMode("cloud_legacy", { shadowMode: true });
+
+    // 1. Enqueue and start a slow LIVE (non-backfill) extract_closed_window job
+    await controller.captureWithAttachments({
+      requestId: "req-live-win-1",
+      connectorId: "local-brain",
+      sourceAccountId: "acct-1",
+      channelId: "whatsapp",
+      cursorCheckpoint: "c1",
+      events: [
+        {
+          sourceEventId: "msg-live-win-1",
+          kind: "message.created",
+          occurredAt: new Date(clockMs).toISOString(),
+          mode: "live",
+          conversation: { externalId: "chat-other", type: "direct" },
+          direction: "inbound",
+          sender: {
+            externalId: "peer-1",
+            displayName: "Peer",
+            isSelf: false,
+            identifiers: [{ type: "phone_e164", value: "+15550001234" }],
+          },
+          message: { transport: "whatsapp", contentType: "text", text: "live closed window message" },
+        },
+      ],
+    });
+
+    const flushWindowPromise = controller.flushShadowPipeline({
+      sweepNowMs: clockMs,
+      flushOpenBuffers: true,
+      awaitBackground: false,
+    });
+    await Promise.race([
+      windowEntered.promise,
+      new Promise<void>((_, reject) =>
+        setTimeout(() => reject(new Error("Timed out waiting for live extract_closed_window")), 10_000),
+      ),
+    ]);
+
+    // 2. While live extract_closed_window is STILL blocked, commit a live self-chat message
+    clockMs += 1_000;
+    await controller.captureWithAttachments({
+      requestId: "req-live-action-1",
+      connectorId: "local-brain",
+      sourceAccountId: "acct-1",
+      channelId: "whatsapp",
+      cursorCheckpoint: "c2",
+      events: [
+        {
+          sourceEventId: "msg-live-action-1",
+          kind: "message.created",
+          occurredAt: new Date(clockMs).toISOString(),
+          mode: "live",
+          conversation: { externalId: "chat-self", type: "direct" },
+          direction: "outbound",
+          sender: {
+            externalId: "self",
+            displayName: "Me",
+            isSelf: true,
+            identifiers: [{ type: "phone_e164", value: "+15550009999" }],
+          },
+          message: {
+            transport: "whatsapp",
+            contentType: "text",
+            text: "Remind me to buy milk tomorrow at 8am",
+          },
+        },
+      ],
+    });
+
+    clockMs += 20_000;
+    await controller.flushShadowPipeline({
+      sweepNowMs: clockMs,
+      awaitBackground: false,
+    });
+
+    // Interactive live action assessment must have completed BEFORE live extract_closed_window finished!
+    expect(completedEvents.some((e) => e.startsWith("action:"))).toBe(true);
+    expect(completedEvents.some((e) => e.startsWith("memory:"))).toBe(false);
+
+    releaseWindow.resolve();
+    await flushWindowPromise;
+    await controller.flushShadowPipeline({
+      sweepNowMs: clockMs,
+      awaitBackground: true,
+    });
+
+    expect(completedEvents.some((e) => e.startsWith("memory:"))).toBe(true);
+
+    const windowLeases = leaseCalls.filter((c) => c.options?.jobTypes?.includes("extract_closed_window"));
+    expect(windowLeases.length).toBeGreaterThanOrEqual(1);
+    for (const c of windowLeases) {
       expect(c.ttlMs).toBeGreaterThanOrEqual(30 * 60_000);
     }
 

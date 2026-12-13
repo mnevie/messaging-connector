@@ -744,7 +744,17 @@ export class BrainInferenceHttpAdapter implements InferencePort, EmbeddingPort {
     if (texts.length === 0) {
       return [];
     }
-    return this.embedInternal([...texts], "RETRIEVAL_DOCUMENT", signal);
+    const MAX_EMBEDDING_BATCH_SIZE = 64;
+    if (texts.length <= MAX_EMBEDDING_BATCH_SIZE) {
+      return this.embedInternal([...texts], "RETRIEVAL_DOCUMENT", signal);
+    }
+    const out: Float32Array[] = [];
+    for (let i = 0; i < texts.length; i += MAX_EMBEDDING_BATCH_SIZE) {
+      const chunk = texts.slice(i, i + MAX_EMBEDDING_BATCH_SIZE);
+      const vectors = await this.embedInternal(chunk, "RETRIEVAL_DOCUMENT", signal);
+      out.push(...vectors);
+    }
+    return out;
   }
 
   private async embedInternal(
