@@ -1,6 +1,6 @@
 {
   "name": "@mnevie/messaging-connector",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "private": true,
   "description": "Mnevie Brain desktop application (Apache-2.0).",
   "license": "Apache-2.0",
@@ -20,13 +20,13 @@
     "smoke:electron": "node scripts/electron-smoke.mjs"
   },
   "dependencies": {
-    "@mnevie/brain-actions": "0.1.4",
-    "@mnevie/brain-agent-core": "0.1.4",
-    "@mnevie/brain-context": "0.1.4",
-    "@mnevie/brain-intake": "0.1.4",
-    "@mnevie/brain-memory": "0.1.4",
-    "@mnevie/brain-ports": "0.1.4",
-    "@mnevie/brain-storage-sqlite": "0.1.4",
+    "@mnevie/brain-actions": "0.1.5",
+    "@mnevie/brain-agent-core": "0.1.5",
+    "@mnevie/brain-context": "0.1.5",
+    "@mnevie/brain-intake": "0.1.5",
+    "@mnevie/brain-memory": "0.1.5",
+    "@mnevie/brain-ports": "0.1.5",
+    "@mnevie/brain-storage-sqlite": "0.1.5",
     "@mnevie/connector-core": "workspace:*",
     "@mnevie/connector-kit": "0.1.0",
     "@mnevie/incoming-apple-messages": "workspace:*",
