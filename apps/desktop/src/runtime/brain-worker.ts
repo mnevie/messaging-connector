@@ -2404,14 +2404,17 @@ export function createBrainWorkerController(
         console.warn(`[brain-worker] shadow job complete failed: ${code}: ${errorMessage}`);
         return;
       }
+      const retryDelayMs = Math.min(5_000 * 2 ** Math.max(0, job.attempt - 1), 300_000);
       appendBrainWorkerDiag("job_failed", {
         jobType: job.jobType,
+        attempt: job.attempt,
+        retryDelayMs,
         durationMs: Math.max(0, nowFn() - jobStartedMs),
         errorName: code,
         errorMessage,
       });
       console.warn(`[brain-worker] shadow job failed: ${code}: ${errorMessage}`);
-      await pipeline.scheduler.failJob(job.jobId, job.leaseToken, nowFn() + 5_000, code);
+      await pipeline.scheduler.failJob(job.jobId, job.leaseToken, nowFn() + retryDelayMs, code);
     }
   }
 
@@ -3355,13 +3358,26 @@ export function createBrainWorkerController(
             }
             leaseStateMachine.onSignedIn({ userId: msg.signedInUserId });
           }
+          const prevInferenceConfigured = httpInferenceAdapter.isConfigured();
+          const prevOrganizerConfigured = httpOrganizerAdapter.isConfigured();
+          const prevDashboardBaseUrl = runtimeDashboardBaseUrl;
           if (msg.dashboardBaseUrl !== undefined) {
             runtimeDashboardBaseUrl = msg.dashboardBaseUrl?.trim() || undefined;
           }
           if (msg.authToken !== undefined) {
             runtimeAuthToken = msg.authToken ?? undefined;
           }
-          rebindShadowPipeline();
+          // Avoid tearing down OpenBufferActionProcessor on routine authToken refreshes:
+          // httpInferenceAdapter and httpOrganizerAdapter read runtimeAuthToken dynamically.
+          // Only rebind when the pipeline is not yet created or adapter configuration/URL changed.
+          if (
+            !shadowPipeline ||
+            prevInferenceConfigured !== httpInferenceAdapter.isConfigured() ||
+            prevOrganizerConfigured !== httpOrganizerAdapter.isConfigured() ||
+            prevDashboardBaseUrl !== runtimeDashboardBaseUrl
+          ) {
+            rebindShadowPipeline();
+          }
           organizerProfileSync?.updateConfig({
             apiBaseUrl: runtimeDashboardBaseUrl ?? null,
             authToken: runtimeAuthToken ?? null,
