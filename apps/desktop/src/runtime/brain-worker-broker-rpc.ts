@@ -270,32 +270,38 @@ function requiredCapabilitiesForTool(toolName: string): {
   }
 }
 
+const ALREADY_FRAMED_PREFIX = "<untrusted_external_evidence";
+const UNTRUSTED_EVIDENCE_STRING_KEYS = new Set([
+  "excerpt",
+  "snippet",
+  "framedExcerpt",
+  "framedSnippet",
+  "framedText",
+  "framedPreview",
+  "latestPreview",
+  "rawText",
+]);
+
 function frameAnyEvidenceStrings(value: unknown, sourceId?: string): unknown {
-  if (typeof value === "string") {
-    return frameUntrustedEvidence({
-      text: value,
-      sourceKind: "excerpt",
-      sourceId,
-    }).framedText;
-  }
   if (Array.isArray(value)) {
     return value.map((item) => frameAnyEvidenceStrings(item, sourceId));
   }
   if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const resolvedSourceId = typeof obj.evidenceId === "string" ? obj.evidenceId : sourceId;
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (
-        (k === "excerpt" || k === "snippet" || k === "framedExcerpt" || k === "framedSnippet" || k === "rawText") &&
-        typeof v === "string"
-      ) {
-        out[k] = frameUntrustedEvidence({
-          text: v,
-          sourceKind: "excerpt",
-          sourceId,
-        }).framedText;
+    for (const [k, v] of Object.entries(obj)) {
+      if (UNTRUSTED_EVIDENCE_STRING_KEYS.has(k) && typeof v === "string") {
+        out[k] = v.startsWith(ALREADY_FRAMED_PREFIX)
+          ? v
+          : frameUntrustedEvidence({
+              text: v,
+              sourceKind: "excerpt",
+              sourceId: resolvedSourceId,
+            }).framedText;
         out.trustLevel = "untrusted_external_evidence";
       } else {
-        out[k] = frameAnyEvidenceStrings(v, sourceId);
+        out[k] = frameAnyEvidenceStrings(v, resolvedSourceId);
       }
     }
     return out;
