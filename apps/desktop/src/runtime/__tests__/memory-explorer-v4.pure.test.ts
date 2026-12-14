@@ -532,8 +532,8 @@ describe("MNE-692 Full Memory Explorer, Links, Conversational Edits, Undo & P3 C
     expect((await storage.knowledgeEntries!.get("dec_v4"))?.title).toBe("Upgrade to Vault v4");
   });
 
-  it("aligns Broker RPC with expanded ontology & links while preserving 18 LOCAL_MCP_TOOL_NAMES, and executes P3 compaction safely", async () => {
-    expect(LOCAL_MCP_TOOL_NAMES).toHaveLength(18);
+  it("aligns Broker RPC with expanded ontology & links while preserving 21 LOCAL_MCP_TOOL_NAMES, and executes P3 compaction safely", async () => {
+    expect(LOCAL_MCP_TOOL_NAMES).toHaveLength(21);
 
     const bundle = createInMemoryBrainPortsBundle({ deviceId: "dev-broker-v4" });
     const { storage, knowledgeMap, linkMap, checkpointMap } = createV4InMemoryStorageWrapper(
