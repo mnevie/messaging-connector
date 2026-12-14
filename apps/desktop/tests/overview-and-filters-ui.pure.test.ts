@@ -349,6 +349,19 @@ async function mountRenderer(
   brainBanners.id = "brain-global-banners";
   const viewHost = new MockElement("DIV", docState);
   viewHost.id = "view-host";
+  const tabOrganizer = new MockElement("BUTTON", docState);
+  tabOrganizer.id = "tab-organizer";
+  const tabBrain = new MockElement("BUTTON", docState);
+  tabBrain.id = "tab-brain";
+  const brainShell = new MockElement("DIV", docState);
+  brainShell.id = "brain-app-shell";
+  const restartUpdateBtn = new MockElement("BUTTON", docState);
+  restartUpdateBtn.id = "btn-restart-to-update";
+  restartUpdateBtn.className = "workspace-update-btn hidden";
+  const restartUpdateLabel = new MockElement("SPAN", docState);
+  restartUpdateLabel.id = "btn-restart-to-update-label";
+  restartUpdateLabel.textContent = "Restart to update";
+  restartUpdateBtn.appendChild(restartUpdateLabel);
 
   const byId = new Map<string, MockElement>([
     ["brand-title", brandTitle],
@@ -357,6 +370,11 @@ async function mountRenderer(
     ["global-error-banner", globalErr],
     ["brain-global-banners", brainBanners],
     ["view-host", viewHost],
+    ["tab-organizer", tabOrganizer],
+    ["tab-brain", tabBrain],
+    ["brain-app-shell", brainShell],
+    ["btn-restart-to-update", restartUpdateBtn],
+    ["btn-restart-to-update-label", restartUpdateLabel],
   ]);
 
   const mockDocument = {
@@ -456,6 +474,8 @@ async function mountRenderer(
     viewHost,
     navList,
     globalErr,
+    restartUpdateBtn,
+    restartUpdateLabel,
     emitState: (next: AppUiState) => {
       state = next;
       stateListener?.(next);
@@ -858,15 +878,18 @@ describe("R2 & R4 Overview, Email Forwarding row, Configure buttons, and Filters
       );
       await new Promise((r) => setTimeout(r, 15));
 
-      expect(getDeepText(ctx.viewHost)).toContain("Installing update and restarting… (v0.2.6)");
+      expect(getDeepText(ctx.viewHost)).toContain(
+        "Update ready to install — restart to apply (v0.2.6)",
+      );
       const quitBtn = collectAll(ctx.viewHost).find(
         (el) => el.dataset["focusKey"] === "diag-quit-install",
       )!;
       expect(quitBtn.disabled).toBe(false);
 
-      // Click Quit & Restart -> disables immediately while in-flight
+      // Click Restart to Update -> disables immediately while in-flight
       quitBtn.dispatchEvent("click");
       await new Promise((r) => setTimeout(r, 10));
+      expect(getDeepText(ctx.viewHost)).toContain("Installing update and restarting… (v0.2.6)");
       const quitBtnInFlight = collectAll(ctx.viewHost).find(
         (el) => el.dataset["focusKey"] === "diag-quit-install",
       )!;
@@ -926,6 +949,63 @@ describe("R2 & R4 Overview, Email Forwarding row, Configure buttons, and Filters
         (b) => b.dataset["status"] === "ok" && getDeepText(b) === "Active",
       );
       expect(activeRouteBadge).toBeUndefined();
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it("shows topbar Restart to update button only when an update is downloaded and restarts on click (MNE-817)", async () => {
+    let rejectQuit!: (err: Error) => void;
+    const quitSpy = vi.fn(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectQuit = reject;
+        }),
+    );
+
+    const ctx = await mountRenderer(
+      makeBaseState({
+        updaterStatus: { state: "downloading", version: "0.2.16" },
+      }),
+      {
+        quitAndInstallUpdate: quitSpy,
+      },
+    );
+
+    try {
+      await new Promise((r) => setTimeout(r, 15));
+      // Hidden while downloading
+      expect(ctx.restartUpdateBtn.classList.contains("hidden")).toBe(true);
+
+      // Visible once downloaded & staged
+      ctx.emitState(
+        makeBaseState({
+          updaterStatus: { state: "downloaded", version: "0.2.16" },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(ctx.restartUpdateBtn.classList.contains("hidden")).toBe(false);
+      expect(ctx.restartUpdateBtn.disabled).toBe(false);
+      expect(ctx.restartUpdateLabel.textContent).toBe("Restart to update");
+      expect(ctx.restartUpdateBtn.attributes.get("aria-label")).toBe(
+        "Restart to update to version 0.2.16",
+      );
+
+      // Clicking triggers quitAndInstallUpdate and prevents double clicks
+      ctx.restartUpdateBtn.dispatchEvent("click");
+      ctx.restartUpdateBtn.dispatchEvent("click");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(quitSpy).toHaveBeenCalledTimes(1);
+      expect(ctx.restartUpdateBtn.disabled).toBe(true);
+      expect(ctx.restartUpdateLabel.textContent).toBe("Restarting…");
+
+      // Rejection re-enables button cleanly
+      rejectQuit(new Error("Restart failed"));
+      await new Promise((r) => setTimeout(r, 15));
+      expect(ctx.restartUpdateBtn.disabled).toBe(false);
+      expect(ctx.restartUpdateLabel.textContent).toBe("Restart to update");
+      expect(ctx.globalErr.textContent).toContain("Restart failed");
     } finally {
       ctx.cleanup();
     }

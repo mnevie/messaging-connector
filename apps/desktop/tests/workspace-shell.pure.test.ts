@@ -66,5 +66,15 @@ describe("Desktop Organizer WebContentsView & Workspace Shell", () => {
     expect(html).toContain("<span>Brain</span>");
     expect(html).toContain("← Back to Organizer");
     expect(html).not.toContain("<span>Org</span>");
+
+    // Restart to update button sits in the topbar immediately next to Organizer & Brain tabs, initially hidden.
+    expect(html).toContain('id="btn-restart-to-update"');
+    expect(html).toContain("Restart to update");
+    const tabsEndIdx = html.indexOf("</div>", html.indexOf('id="tab-brain"'));
+    const restartBtnIdx = html.indexOf('id="btn-restart-to-update"');
+    const actionsIdx = html.indexOf('class="workspace-actions"');
+    expect(tabsEndIdx).toBeGreaterThan(0);
+    expect(restartBtnIdx).toBeGreaterThan(tabsEndIdx);
+    expect(restartBtnIdx).toBeLessThan(actionsIdx);
   });
 });

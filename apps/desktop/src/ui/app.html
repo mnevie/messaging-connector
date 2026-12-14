@@ -160,6 +160,38 @@
       .workspace-action-btn.hidden {
         display: none;
       }
+      .workspace-update-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        min-height: 28px;
+        padding: 4px 10px;
+        border: 1px solid #15803d;
+        border-radius: 6px;
+        background: #15803d;
+        color: #ffffff;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.2;
+        white-space: nowrap;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .workspace-update-btn:hover:not(:disabled) {
+        background: #166534;
+        border-color: #166534;
+      }
+      .workspace-update-btn:focus-visible {
+        outline: 2px solid #166534;
+        outline-offset: 2px;
+      }
+      .workspace-update-btn:disabled {
+        opacity: 0.72;
+        cursor: default;
+      }
+      .workspace-update-btn.hidden {
+        display: none;
+      }
       .organizer-fallback {
         min-height: calc(100vh - 44px);
         display: flex;
@@ -829,6 +861,18 @@
             <span id="tab-brain-dot" class="dot"></span>
           </button>
         </div>
+        <button
+          type="button"
+          id="btn-restart-to-update"
+          class="workspace-update-btn hidden"
+          title="Restart Mnevie Brain to apply the downloaded update"
+        >
+          <svg class="workspace-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <path d="M21 3v6h-6"/>
+          </svg>
+          <span id="btn-restart-to-update-label">Restart to update</span>
+        </button>
       </div>
 
       <div class="workspace-actions">

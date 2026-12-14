@@ -151,6 +151,9 @@ export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as cons
 export { DESKTOP_CONNECTOR_VERSION };
 export const DEFAULT_DESKTOP_UPDATE_FEED_URL =
   "https://github.com/mnevie/messaging-connector/releases/latest/download" as const;
+export const DEFAULT_AUTO_UPDATE_INITIAL_DELAY_MS = 15_000;
+export const DEFAULT_AUTO_UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1_000;
+export const DEFAULT_MAC_UPDATE_STAGING_TIMEOUT_MS = 120_000;
 export const DESTINATION_CONFIG_SECRET_PREFIX = "config:" as const;
 
 export function getDestinationConfigSecretKey(fieldName: string): string {
@@ -253,6 +256,11 @@ export interface DesktopHostServiceOptions {
   updateFeedUrl?: string;
   expectedUpdatePublishers?: readonly string[];
   expectedUpdateTeamIds?: readonly string[];
+  autoUpdate?: {
+    enabled?: boolean;
+    initialDelayMs?: number;
+    intervalMs?: number;
+  };
   adapters?: PlatformAdapters;
   connectorsConfig?: ConnectorAppConfig;
   connectorsConfigPath?: string;
@@ -622,6 +630,14 @@ export interface WrappedElectronUpdater extends ElectronUpdaterLike {
   getInFlightQuitAndInstall(): Promise<void> | null;
 }
 
+export interface DesktopAutoUpdaterAdapter extends ElectronAutoUpdaterAdapter {
+  downloadUpdate(): Promise<void>;
+}
+
+type StageCapableUpdaterAdapter = UpdaterAdapter & {
+  downloadUpdate?: () => Promise<void>;
+};
+
 function isMacUpdaterLike(updater: ElectronUpdaterLike): updater is MacUpdaterLike {
   const candidate = updater as unknown as Record<string, unknown>;
   return (
@@ -705,7 +721,10 @@ export function wrapUpdaterWithBeforeQuitHook<T extends ElectronUpdaterLike>(
   updater: T,
   onBeforeQuitForUpdate?: () => Promise<void> | void,
   onInstallError?: (err: unknown) => void,
-  options?: { macDownloadTimeoutMs?: number },
+  options?: {
+    macDownloadTimeoutMs?: number;
+    shouldSuppressQuitAndInstall?: () => boolean;
+  },
 ): T & WrappedElectronUpdater {
   const origQuitAndInstall = updater.quitAndInstall.bind(updater);
   let inFlightPromise: Promise<void> | null = null;
@@ -716,6 +735,9 @@ export function wrapUpdaterWithBeforeQuitHook<T extends ElectronUpdaterLike>(
     isSilent?: boolean,
     isForceRunAfter?: boolean,
   ): Promise<void> => {
+    if (options?.shouldSuppressQuitAndInstall?.()) {
+      return Promise.resolve();
+    }
     if (inFlightPromise) {
       return inFlightPromise;
     }
@@ -782,10 +804,23 @@ export function createDesktopAutoUpdaterAdapter(options: {
   onBeforeQuitForUpdate?: () => Promise<void> | void;
   onInstallError?: (err: unknown) => void;
   macDownloadTimeoutMs?: number;
-}): ElectronAutoUpdaterAdapter {
+}): DesktopAutoUpdaterAdapter {
   const feedUrl = resolveUpdateFeedUrl(options.feedUrl);
   const baseLoader = options.updaterLoader ?? loadElectronAutoUpdater;
+  let rawUpdaterRef: ElectronUpdaterLike | null = null;
   let wrappedUpdater: (ElectronUpdaterLike & WrappedElectronUpdater) | null = null;
+  let stagingDownloadInProgress = false;
+  let inFlightStagePromise: Promise<void> | null = null;
+  let updateStaged = false;
+  let latestAvailableVersion: string | undefined;
+  let stagedVersion: string | undefined;
+  const downstreamListeners = new Set<(event: UpdaterStatusEvent) => void>();
+
+  const emitDownstream = (event: UpdaterStatusEvent): void => {
+    for (const listener of downstreamListeners) {
+      listener(event);
+    }
+  };
 
   const adapter = new ElectronAutoUpdaterAdapter({
     currentVersion: options.currentVersion,
@@ -794,18 +829,112 @@ export function createDesktopAutoUpdaterAdapter(options: {
     expectedTeamIds: options.expectedTeamIds,
     updaterLoader: async () => {
       const rawUpdater = await baseLoader();
+      rawUpdaterRef = rawUpdater;
       wrappedUpdater = wrapUpdaterWithBeforeQuitHook(
         rawUpdater,
         options.onBeforeQuitForUpdate,
         options.onInstallError,
-        { macDownloadTimeoutMs: options.macDownloadTimeoutMs },
+        {
+          macDownloadTimeoutMs: options.macDownloadTimeoutMs,
+          shouldSuppressQuitAndInstall: () => stagingDownloadInProgress,
+        },
       );
       return wrappedUpdater;
     },
+  }) as DesktopAutoUpdaterAdapter;
+
+  const origOnStatus = adapter.onStatus.bind(adapter);
+  origOnStatus((evt) => {
+    if (evt.state === "available" && evt.version) {
+      latestAvailableVersion = evt.version;
+    } else if (
+      (evt.state === "not_available" || evt.state === "rejected") &&
+      !updateStaged
+    ) {
+      latestAvailableVersion = undefined;
+    }
+
+    if (stagingDownloadInProgress && evt.state === "downloaded") {
+      // Defer emitting "downloaded" until macOS Squirrel.Mac staging completes too.
+      return;
+    }
+
+    const enrichedVersion =
+      evt.version ??
+      (evt.state === "downloading" || evt.state === "downloaded"
+        ? (stagedVersion ?? latestAvailableVersion)
+        : undefined);
+    emitDownstream(
+      enrichedVersion && !evt.version ? { ...evt, version: enrichedVersion } : evt,
+    );
   });
 
+  adapter.onStatus = (listener: (event: UpdaterStatusEvent) => void): (() => void) => {
+    downstreamListeners.add(listener);
+    return () => {
+      downstreamListeners.delete(listener);
+    };
+  };
+
+  const origCheckForUpdates = adapter.checkForUpdates.bind(adapter);
+  adapter.checkForUpdates = async () => {
+    if (updateStaged) {
+      return { trusted: true, reason: "verified" };
+    }
+    return await origCheckForUpdates();
+  };
+
   const origDownloadAndInstall = adapter.downloadAndInstall.bind(adapter);
+  const origQuitAndInstall = adapter.quitAndInstall.bind(adapter);
+
+  const downloadUpdate = (): Promise<void> => {
+    if (updateStaged) {
+      return Promise.resolve();
+    }
+    if (inFlightStagePromise) {
+      return inFlightStagePromise;
+    }
+    const run = (async () => {
+      stagingDownloadInProgress = true;
+      try {
+        await origDownloadAndInstall();
+        if (
+          rawUpdaterRef &&
+          isMacUpdaterLike(rawUpdaterRef) &&
+          rawUpdaterRef.squirrelDownloadedUpdate !== true
+        ) {
+          await waitForMacSquirrelUpdateDownloaded(
+            rawUpdaterRef,
+            options.macDownloadTimeoutMs ?? DEFAULT_MAC_UPDATE_STAGING_TIMEOUT_MS,
+          );
+        }
+        updateStaged = true;
+        stagedVersion = latestAvailableVersion;
+        emitDownstream({
+          state: "downloaded",
+          ...(stagedVersion ? { version: stagedVersion } : {}),
+        });
+      } finally {
+        stagingDownloadInProgress = false;
+        inFlightStagePromise = null;
+      }
+    })();
+    inFlightStagePromise = run;
+    return run;
+  };
+
+  adapter.downloadUpdate = downloadUpdate;
+
   adapter.downloadAndInstall = async () => {
+    if (updateStaged) {
+      await adapter.quitAndInstall();
+      return;
+    }
+    if (inFlightStagePromise) {
+      await inFlightStagePromise;
+      await adapter.quitAndInstall();
+      return;
+    }
     await origDownloadAndInstall();
     const pending = wrappedUpdater?.getInFlightQuitAndInstall();
     if (pending) {
@@ -813,7 +942,6 @@ export function createDesktopAutoUpdaterAdapter(options: {
     }
   };
 
-  const origQuitAndInstall = adapter.quitAndInstall.bind(adapter);
   adapter.quitAndInstall = (() => {
     origQuitAndInstall();
     return wrappedUpdater?.getInFlightQuitAndInstall() ?? Promise.resolve();
@@ -1954,10 +2082,137 @@ export async function startDesktopHostService(
     };
   }
 
+  const autoUpdateEnabled =
+    options.autoUpdate?.enabled ??
+    (inElectron && !options.adapters && process.env.MNEVIE_DISABLE_AUTO_UPDATE !== "1");
+  const autoUpdateInitialDelayMs = Math.max(
+    0,
+    options.autoUpdate?.initialDelayMs ?? DEFAULT_AUTO_UPDATE_INITIAL_DELAY_MS,
+  );
+  const autoUpdateIntervalMs = Math.max(
+    1_000,
+    options.autoUpdate?.intervalMs ?? DEFAULT_AUTO_UPDATE_INTERVAL_MS,
+  );
+  let lastKnownUpdateVersion: string | undefined;
+  let autoUpdateDownloadInFlight: Promise<void> | null = null;
+  let autoUpdateCycleInFlight: Promise<void> | null = null;
+  let autoUpdateInitialTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoUpdateIntervalTimer: ReturnType<typeof setInterval> | null = null;
+
+  const triggerBackgroundStageDownload = (): Promise<void> => {
+    if (stopped || updaterStatus.state === "downloaded") {
+      return Promise.resolve();
+    }
+    const stageable = adapters.updater as StageCapableUpdaterAdapter;
+    if (typeof stageable.downloadUpdate !== "function") {
+      return Promise.resolve();
+    }
+    if (autoUpdateDownloadInFlight) {
+      return autoUpdateDownloadInFlight;
+    }
+    const run = (async () => {
+      try {
+        await stageable.downloadUpdate?.();
+      } catch (err) {
+        if (!stopped && updaterStatus.state !== "downloaded") {
+          updaterStatus = { state: "idle" };
+          emitState();
+        }
+        options.onTelemetryError?.({
+          connectorId: "updater",
+          action: "auto_update_download",
+          errorCode: normalizeDesktopErrorCode(err),
+        });
+      } finally {
+        autoUpdateDownloadInFlight = null;
+      }
+    })();
+    autoUpdateDownloadInFlight = run;
+    return run;
+  };
+
+  const runBackgroundAutoUpdateCycle = (): Promise<void> => {
+    if (stopped || updaterStatus.state === "downloaded" || updaterStatus.state === "downloading") {
+      return Promise.resolve();
+    }
+    if (autoUpdateCycleInFlight) {
+      return autoUpdateCycleInFlight;
+    }
+    const run = (async () => {
+      try {
+        const verification = await adapters.updater.checkForUpdates();
+        if (stopped || updaterStatus.state === "downloaded") {
+          return;
+        }
+        if (verification?.trusted) {
+          await triggerBackgroundStageDownload();
+        }
+      } catch (err) {
+        if (!stopped && updaterStatus.state !== "downloaded") {
+          updaterStatus = { state: "idle" };
+          emitState();
+        }
+        options.onTelemetryError?.({
+          connectorId: "updater",
+          action: "auto_update_check",
+          errorCode: normalizeDesktopErrorCode(err),
+        });
+      } finally {
+        autoUpdateCycleInFlight = null;
+      }
+    })();
+    autoUpdateCycleInFlight = run;
+    return run;
+  };
+
   const unsubUpdater = adapters.updater.onStatus((evt) => {
-    updaterStatus = evt;
+    if (evt.version) {
+      lastKnownUpdateVersion = evt.version;
+    } else if (
+      (evt.state === "not_available" || evt.state === "idle") &&
+      updaterStatus.state !== "downloaded"
+    ) {
+      lastKnownUpdateVersion = undefined;
+    }
+    const enrichedEvent =
+      (evt.state === "downloading" || evt.state === "downloaded") &&
+      !evt.version &&
+      lastKnownUpdateVersion
+        ? { ...evt, version: lastKnownUpdateVersion }
+        : evt;
+    updaterStatus = enrichedEvent;
     emitState();
+
+    if (
+      autoUpdateEnabled &&
+      !stopped &&
+      enrichedEvent.state === "available" &&
+      !autoUpdateDownloadInFlight
+    ) {
+      void triggerBackgroundStageDownload();
+    }
   });
+
+  if (autoUpdateEnabled) {
+    autoUpdateInitialTimer = setTimeout(() => {
+      autoUpdateInitialTimer = null;
+      if (!stopped) {
+        void runBackgroundAutoUpdateCycle();
+      }
+    }, autoUpdateInitialDelayMs);
+    if (typeof (autoUpdateInitialTimer as { unref?: () => void }).unref === "function") {
+      (autoUpdateInitialTimer as { unref: () => void }).unref();
+    }
+
+    autoUpdateIntervalTimer = setInterval(() => {
+      if (!stopped) {
+        void runBackgroundAutoUpdateCycle();
+      }
+    }, autoUpdateIntervalMs);
+    if (typeof (autoUpdateIntervalTimer as { unref?: () => void }).unref === "function") {
+      (autoUpdateIntervalTimer as { unref: () => void }).unref();
+    }
+  }
 
   const pluginSecretStores = new Map<string, SecretStore>();
 
@@ -3420,7 +3675,7 @@ export async function startDesktopHostService(
       },
     },
     checkForUpdates: async () => {
-      if (stopped) {
+      if (stopped || updaterStatus.state === "downloaded") {
         return getUiState();
       }
       try {
@@ -4201,6 +4456,14 @@ export async function startDesktopHostService(
         return;
       }
       stopped = true;
+      if (autoUpdateInitialTimer) {
+        clearTimeout(autoUpdateInitialTimer);
+        autoUpdateInitialTimer = null;
+      }
+      if (autoUpdateIntervalTimer) {
+        clearInterval(autoUpdateIntervalTimer);
+        autoUpdateIntervalTimer = null;
+      }
       unsubUpdater();
       unsubRouter();
       for (const unsub of pluginUnsubscribers.splice(0)) {

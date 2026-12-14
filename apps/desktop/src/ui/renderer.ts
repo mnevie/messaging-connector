@@ -2514,7 +2514,9 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
   if (state.updaterStatus.state === "downloading") {
     uStatus.textContent = `Status: Downloading update…${verSuffix}${msgSuffix}`;
   } else if (state.updaterStatus.state === "downloaded") {
-    uStatus.textContent = `Status: Installing update and restarting…${verSuffix}${msgSuffix}`;
+    uStatus.textContent = updaterActionInFlight
+      ? `Status: Installing update and restarting…${verSuffix}${msgSuffix}`
+      : `Status: Update ready to install — restart to apply${verSuffix}${msgSuffix}`;
   } else {
     uStatus.textContent = `Status: ${state.updaterStatus.state}${verSuffix}${msgSuffix}`;
   }
@@ -2573,8 +2575,8 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
     quitBtn.type = "button";
     quitBtn.className = "btn primary";
     quitBtn.textContent = updaterActionInFlight
-      ? "Installing update and restarting…"
-      : "Quit & Restart to Install";
+      ? "Restarting to update…"
+      : "Restart to Update";
     quitBtn.disabled = updaterActionInFlight;
     quitBtn.dataset["focusKey"] = "diag-quit-install";
     quitBtn.addEventListener("click", () => {
@@ -2582,11 +2584,16 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
         return;
       }
       updaterActionInFlight = true;
+      renderTopbarUpdateButton();
       if (currentState) {
         render(currentState);
       }
       void bridge.quitAndInstallUpdate().catch((err) => {
         updaterActionInFlight = false;
+        renderTopbarUpdateButton();
+        if (currentState) {
+          render(currentState);
+        }
         reportAsyncUiError(err);
       });
     });
@@ -5328,6 +5335,7 @@ function render(state: AppUiState): void {
   ) {
     updaterActionInFlight = false;
   }
+  renderTopbarUpdateButton();
   maybeHydrateEmailForwarding(state);
 
   const globalErr = document.getElementById("global-error-banner");
@@ -5413,7 +5421,40 @@ function render(state: AppUiState): void {
   }
 }
 
+function renderTopbarUpdateButton(): void {
+  const btn = document.getElementById("btn-restart-to-update") as HTMLButtonElement | null;
+  if (!btn) {
+    return;
+  }
+  const status = currentState?.updaterStatus;
+  const isReadyToRestart = status?.state === "downloaded";
+  btn.classList.toggle("hidden", !isReadyToRestart);
+  if (!isReadyToRestart) {
+    btn.disabled = false;
+    return;
+  }
+  const version = status?.version?.trim();
+  const visibleLabel = updaterActionInFlight ? "Restarting…" : "Restart to update";
+  const labelEl = document.getElementById("btn-restart-to-update-label");
+  if (labelEl) {
+    labelEl.textContent = visibleLabel;
+  } else {
+    btn.textContent = visibleLabel;
+  }
+  const accessibleName = updaterActionInFlight
+    ? "Restarting to apply update"
+    : version
+      ? `Restart to update to version ${version}`
+      : "Restart to update";
+  btn.setAttribute("aria-label", accessibleName);
+  btn.title = version
+    ? `Restart Mnevie Brain to apply update v${version}`
+    : "Restart Mnevie Brain to apply the downloaded update";
+  btn.disabled = updaterActionInFlight;
+}
+
 function renderWorkspaceChrome(): void {
+  renderTopbarUpdateButton();
   const tabOrganizer = document.getElementById("tab-organizer");
   const tabBrain = document.getElementById("tab-brain");
   const organizerBadge = document.getElementById("tab-organizer-badge");
@@ -5504,6 +5545,26 @@ function initWorkspaceChromeEvents(): void {
   const btnExternal = document.getElementById("btn-organizer-external");
   const btnRetry = document.getElementById("btn-fallback-retry");
   const btnFallbackBrain = document.getElementById("btn-fallback-brain");
+  const btnRestartToUpdate = document.getElementById("btn-restart-to-update");
+
+  btnRestartToUpdate?.addEventListener("click", () => {
+    if (updaterActionInFlight || currentState?.updaterStatus.state !== "downloaded") {
+      return;
+    }
+    updaterActionInFlight = true;
+    renderTopbarUpdateButton();
+    if (currentState) {
+      render(currentState);
+    }
+    void bridge.quitAndInstallUpdate().catch((err) => {
+      updaterActionInFlight = false;
+      renderTopbarUpdateButton();
+      if (currentState) {
+        render(currentState);
+      }
+      reportAsyncUiError(err);
+    });
+  });
 
   tabOrganizer?.addEventListener("click", () => {
     void bridge.workspace?.setActiveTab("organizer").then((ws) => {

@@ -395,4 +395,252 @@ describe("Desktop auto-updater (MNE-704)", () => {
       await handle.stop();
     }
   });
+
+  it("downloadUpdate stages macOS update without restarting and emits downloaded only after Squirrel finishes (MNE-817)", async () => {
+    const nativeUpdater = new EventEmitter() as EventEmitter & { checkForUpdates: () => void };
+    nativeUpdater.checkForUpdates = () => {};
+    const onBeforeQuit = vi.fn(async () => {});
+    const origQuitAndInstall = vi.fn();
+
+    const macUpdater = {
+      autoDownload: false,
+      allowDowngrade: false,
+      autoInstallOnAppQuit: true,
+      squirrelDownloadedUpdate: false,
+      nativeUpdater,
+      checkForUpdates: async () => ({
+        isUpdateAvailable: true,
+        updateInfo: {
+          version: "0.2.16",
+          sha512: "b".repeat(64),
+          signatureStatus: "valid" as const,
+        },
+      }),
+      downloadUpdate: async () => ["/tmp/update.zip"],
+      quitAndInstall: origQuitAndInstall,
+    };
+
+    const adapter = createDesktopAutoUpdaterAdapter({
+      currentVersion: "0.2.15",
+      feedUrl: "https://updates.example.test/download",
+      updaterLoader: async () => macUpdater,
+      onBeforeQuitForUpdate: onBeforeQuit,
+      macDownloadTimeoutMs: 500,
+    });
+
+    const events: UpdaterStatusEvent[] = [];
+    adapter.onStatus((evt) => {
+      events.push(evt);
+    });
+
+    const checkResult = await adapter.checkForUpdates();
+    expect(checkResult).toEqual({ trusted: true, reason: "verified" });
+
+    const stagePromise = adapter.downloadUpdate();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Must still be downloading until Squirrel finishes extracting & verifying, and must not restart.
+    expect(events.map((e) => e.state)).toEqual(["checking", "available", "downloading"]);
+    expect(events[events.length - 1]?.version).toBe("0.2.16");
+    expect(onBeforeQuit).not.toHaveBeenCalled();
+    expect(origQuitAndInstall).not.toHaveBeenCalled();
+
+    macUpdater.squirrelDownloadedUpdate = true;
+    nativeUpdater.emit("update-downloaded");
+    await stagePromise;
+
+    expect(events[events.length - 1]).toEqual({ state: "downloaded", version: "0.2.16" });
+    expect(onBeforeQuit).not.toHaveBeenCalled();
+    expect(origQuitAndInstall).not.toHaveBeenCalled();
+
+    // User explicitly clicks Restart to update -> runs cleanup and restarts.
+    await adapter.quitAndInstall();
+    expect(onBeforeQuit).toHaveBeenCalledTimes(1);
+    expect(origQuitAndInstall).toHaveBeenCalledTimes(1);
+  });
+
+  it("automatically checks and downloads updates in background without restarting, then applies on quitAndInstallUpdate (MNE-817)", async () => {
+    const dir = makeTempDir();
+    const onBeforeQuit = vi.fn(async () => {});
+    const origQuitAndInstall = vi.fn();
+    let checkCount = 0;
+    let downloadCount = 0;
+
+    const rawUpdater: ElectronUpdaterLike = {
+      autoDownload: false,
+      allowDowngrade: false,
+      checkForUpdates: async () => {
+        checkCount += 1;
+        return {
+          isUpdateAvailable: true,
+          updateInfo: {
+            version: "0.2.16",
+            sha512: "c".repeat(64),
+            signatureStatus: "valid" as const,
+          },
+        };
+      },
+      downloadUpdate: async () => {
+        downloadCount += 1;
+        return ["/tmp/Mnevie-Brain-Setup-0.2.16.exe"];
+      },
+      quitAndInstall: origQuitAndInstall,
+    };
+
+    const adapter = createDesktopAutoUpdaterAdapter({
+      currentVersion: "0.2.15",
+      feedUrl: "https://updates.example.test/download",
+      updaterLoader: async () => rawUpdater,
+      onBeforeQuitForUpdate: onBeforeQuit,
+    });
+
+    const baseAdapters: PlatformAdapters = {
+      info: getPlatformInfo(),
+      paths: createDirectoryAppPaths(dir),
+      secretStore: createInMemorySecretStore(),
+      tray: {
+        setTooltip: () => {},
+        setTitle: () => {},
+        setContextMenu: () => {},
+        onActivate: () => {},
+        getBounds: () => null,
+        destroy: () => {},
+      },
+      loginItem: {
+        isLoginItemEnabled: async () => false,
+        setLoginItemEnabled: async () => {},
+      },
+      notifications: {
+        isSupported: () => false,
+        show: () => {},
+      },
+      permissions: {
+        getSettingsUrl: () => null,
+        openSettings: async () => false,
+      },
+      updater: adapter,
+      openExternalUrl: async () => {},
+      acquireSingleInstanceLock: () => ({ acquired: true, release: () => {} }),
+    };
+
+    const handle = await startDesktopHostService({
+      userDataDir: dir,
+      adapters: baseAdapters,
+      autoUpdate: {
+        enabled: true,
+        initialDelayMs: 10,
+        intervalMs: 1_000,
+      },
+      connectorsConfig: { incoming: [], outgoing: [], routes: [] },
+    });
+
+    try {
+      await vi.waitFor(() => {
+        expect(handle.getUiState().updaterStatus).toEqual({
+          state: "downloaded",
+          version: "0.2.16",
+        });
+      });
+
+      expect(checkCount).toBe(1);
+      expect(downloadCount).toBe(1);
+      expect(onBeforeQuit).not.toHaveBeenCalled();
+      expect(origQuitAndInstall).not.toHaveBeenCalled();
+      expect(handle.getUiState().lastError).toBeNull();
+
+      // Subsequent manual check must not clobber the already-staged update.
+      const afterManualCheck = await handle.checkForUpdates();
+      expect(afterManualCheck.updaterStatus).toEqual({
+        state: "downloaded",
+        version: "0.2.16",
+      });
+      expect(checkCount).toBe(1);
+      expect(downloadCount).toBe(1);
+
+      // User clicks topbar Restart to update button.
+      await handle.quitAndInstallUpdate();
+      expect(onBeforeQuit).toHaveBeenCalledTimes(1);
+      expect(origQuitAndInstall).toHaveBeenCalledTimes(1);
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it("keeps transient background auto-update check failures quiet without setting lastError (MNE-817)", async () => {
+    const dir = makeTempDir();
+    let checkCalls = 0;
+
+    const rawUpdater: ElectronUpdaterLike = {
+      autoDownload: false,
+      allowDowngrade: false,
+      checkForUpdates: async () => {
+        checkCalls += 1;
+        throw new Error("ENOTFOUND github.com");
+      },
+      downloadUpdate: async () => [],
+      quitAndInstall: vi.fn(),
+    };
+
+    const adapter = createDesktopAutoUpdaterAdapter({
+      currentVersion: "0.2.15",
+      feedUrl: "https://updates.example.test/download",
+      updaterLoader: async () => rawUpdater,
+    });
+
+    const telemetryErrors: Array<{ connectorId: string; action: string; errorCode: string }> = [];
+    const baseAdapters: PlatformAdapters = {
+      info: getPlatformInfo(),
+      paths: createDirectoryAppPaths(dir),
+      secretStore: createInMemorySecretStore(),
+      tray: {
+        setTooltip: () => {},
+        setTitle: () => {},
+        setContextMenu: () => {},
+        onActivate: () => {},
+        getBounds: () => null,
+        destroy: () => {},
+      },
+      loginItem: {
+        isLoginItemEnabled: async () => false,
+        setLoginItemEnabled: async () => {},
+      },
+      notifications: {
+        isSupported: () => false,
+        show: () => {},
+      },
+      permissions: {
+        getSettingsUrl: () => null,
+        openSettings: async () => false,
+      },
+      updater: adapter,
+      openExternalUrl: async () => {},
+      acquireSingleInstanceLock: () => ({ acquired: true, release: () => {} }),
+    };
+
+    const handle = await startDesktopHostService({
+      userDataDir: dir,
+      adapters: baseAdapters,
+      autoUpdate: {
+        enabled: true,
+        initialDelayMs: 10,
+        intervalMs: 60_000,
+      },
+      onTelemetryError: (evt) => {
+        telemetryErrors.push(evt);
+      },
+      connectorsConfig: { incoming: [], outgoing: [], routes: [] },
+    });
+
+    try {
+      await vi.waitFor(() => {
+        expect(checkCalls).toBe(1);
+        expect(telemetryErrors.length).toBe(1);
+      });
+      expect(handle.getUiState().lastError).toBeNull();
+      expect(handle.getUiState().updaterStatus.state).toBe("idle");
+      expect(telemetryErrors[0]?.action).toBe("auto_update_check");
+    } finally {
+      await handle.stop();
+    }
+  });
 });
