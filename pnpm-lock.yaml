@@ -559,7 +559,7 @@ packages:
     version: 0.1.8
 
   '@mnevie/brain-agent-core@file:vendor/mnevie-brain-agent-core-0.1.8.tgz':
-    resolution: {integrity: sha512-cL8IG8AAv2EfQ/HERJfFgLJ0dXGGbJNPPw3NofCi14wQv3t7b/EgiWyI7x11IlmwvqiiADZnaMy0UvKF7/Tt/A==, tarball: file:vendor/mnevie-brain-agent-core-0.1.8.tgz}
+    resolution: {integrity: sha512-I30h/wH1eYZiBUpBH+cHs1IC0NsKjcjbQULyRVcicW7UwKik3gNMhyXNiv6vnMVOk56a1ZmDVyqG+goWIZ32Cw==, tarball: file:vendor/mnevie-brain-agent-core-0.1.8.tgz}
     version: 0.1.8
 
   '@mnevie/brain-context@file:vendor/mnevie-brain-context-0.1.8.tgz':
