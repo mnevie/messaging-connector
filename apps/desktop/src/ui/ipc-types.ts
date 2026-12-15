@@ -1079,6 +1079,21 @@ export interface EmailForwardingSummary {
   lastEmailReceivedAt: string | null;
 }
 
+export type MnevieAccountStatus = "authenticated" | "signed_out" | "requires_reconnect";
+
+export interface MnevieAccountUiState {
+  status: MnevieAccountStatus;
+  authBaseUrl: string;
+  lastError: string | null;
+}
+
+export interface MnevieAccountActionResult {
+  ok: boolean;
+  data: MnevieAccountUiState;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
 export interface AppUiState {
   appName: string;
   appVersion: string;
@@ -1088,6 +1103,7 @@ export interface AppUiState {
   outgoing: readonly ConnectorSlotState[];
   routes: readonly RouteStatusView[];
   lastError: string | null;
+  mnevieAccount?: MnevieAccountUiState;
   brainStatus?: BrainRuntimeUiStatus;
   vaultLifecycle?: VaultLifecycleUiState;
   emailForwardingSummary?: EmailForwardingSummary | null;
@@ -1172,6 +1188,12 @@ export interface MessagingConnectorBridge {
     pickCloudBackupDownloadPath(defaultFilename?: string): Promise<string | null>;
     pickBackupSavePath(): Promise<string | null>;
     pickBackupOpenPath(): Promise<string | null>;
+  };
+
+  mnevieAccount?: {
+    getState(): Promise<MnevieAccountActionResult>;
+    signIn(): Promise<MnevieAccountActionResult>;
+    signOut(): Promise<MnevieAccountActionResult>;
   };
 
   emailForwarding?: {

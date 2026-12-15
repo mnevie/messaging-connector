@@ -54,6 +54,10 @@ import {
   type UpdaterStatusEvent,
 } from "@mnevie/connector-kit/platform";
 import { createPlatformSecretStore } from "./windows-dpapi-store.js";
+import {
+  MnevieAccountAuthService,
+  type MnevieAccountAuthServiceOptions,
+} from "./mnevie-account-auth.js";
 import { ExternalAssistantManager } from "./external-assistant-manager.js";
 import {
   createConnectorShell,
@@ -103,6 +107,8 @@ import type {
   MemoryExplorerProvenanceInput,
   MemoryExplorerProvenanceResult,
   MemoryExplorerSearchInput,
+  MnevieAccountActionResult,
+  MnevieAccountUiState,
   MemoryExplorerSearchResult,
   MemoryExplorerWriteAuthority,
   ShadowParityDiagnosticsView,
@@ -278,6 +284,7 @@ export interface DesktopHostServiceOptions {
   deleteCloudAccount?: (params: { confirmationPhrase: string }) => Promise<void>;
   fetchImpl?: typeof fetch;
   cloudAuthResolver?: () => Promise<{ authBaseUrl: string; accessToken: string } | null>;
+  mnevieAccountTokenProviderFactory?: MnevieAccountAuthServiceOptions["tokenProviderFactory"];
   aiPermissionsStore?: AiPermissionsStore;
   localMcpDelegate?: LocalMcpToolDelegate;
   localMcpPort?: number | null;
@@ -382,6 +389,11 @@ export interface DesktopHostServiceHandle {
     enable(input: EmailForwardingEnableInput): Promise<EmailForwardingActionResult>;
     rotate(): Promise<EmailForwardingActionResult>;
     update(input: EmailForwardingUpdateInput): Promise<EmailForwardingActionResult>;
+  };
+  mnevieAccount: {
+    getState(): Promise<MnevieAccountActionResult>;
+    signIn(): Promise<MnevieAccountActionResult>;
+    signOut(): Promise<MnevieAccountActionResult>;
   };
   aiPermissions: {
     getState(): Promise<AiPermissionsActionResult>;
@@ -1017,6 +1029,24 @@ async function withBoundedTimeout(
   }
 }
 
+function isRetiredMnevieOutgoingEntry(entry: { id?: unknown; package?: unknown }): boolean {
+  return entry.id === "mnevie" || entry.package === "@mnevie/outgoing-mnevie";
+}
+
+function stripRetiredMnevieFromConfig(config: ConnectorAppConfig): ConnectorAppConfig {
+  const retiredIds = new Set<string>(["mnevie"]);
+  for (const out of config.outgoing) {
+    if (isRetiredMnevieOutgoingEntry(out)) {
+      retiredIds.add(out.id);
+    }
+  }
+  return {
+    ...config,
+    outgoing: config.outgoing.filter((out) => !isRetiredMnevieOutgoingEntry(out)),
+    routes: config.routes.filter((r) => !retiredIds.has(r.outgoingId)),
+  };
+}
+
 function loadMergedConnectorConfig(
   baseDir: string,
   options: DesktopHostServiceOptions,
@@ -1032,11 +1062,39 @@ function loadMergedConnectorConfig(
 
   const userConfigPath = path.join(baseDir, "connectors.user.json");
   if (!fs.existsSync(userConfigPath)) {
-    return baseConfig;
+    return stripRetiredMnevieFromConfig(baseConfig);
   }
 
-  const userOverrides = JSON.parse(fs.readFileSync(userConfigPath, "utf8")) as unknown;
-  return mergeConnectorConfigs(baseConfig, userOverrides);
+  const userOverrides = JSON.parse(fs.readFileSync(userConfigPath, "utf8")) as Record<string, unknown>;
+  let userModified = false;
+  if (Array.isArray(userOverrides["outgoing"])) {
+    const filteredOut = userOverrides["outgoing"].filter(
+      (item) =>
+        typeof item === "object" &&
+        item !== null &&
+        !isRetiredMnevieOutgoingEntry(item as { id?: unknown; package?: unknown }),
+    );
+    if (filteredOut.length !== userOverrides["outgoing"].length) {
+      userOverrides["outgoing"] = filteredOut;
+      userModified = true;
+    }
+  }
+  if (Array.isArray(userOverrides["routes"])) {
+    const filteredRoutes = userOverrides["routes"].filter(
+      (item) =>
+        typeof item === "object" &&
+        item !== null &&
+        (item as { outgoingId?: unknown }).outgoingId !== "mnevie",
+    );
+    if (filteredRoutes.length !== userOverrides["routes"].length) {
+      userOverrides["routes"] = filteredRoutes;
+      userModified = true;
+    }
+  }
+  if (userModified) {
+    writeFileAtomic(userConfigPath, `${JSON.stringify(userOverrides, null, 2)}\n`);
+  }
+  return stripRetiredMnevieFromConfig(mergeConnectorConfigs(baseConfig, userOverrides));
 }
 
 function loadPersistedRoutes(
@@ -1056,11 +1114,20 @@ function loadPersistedRoutes(
       throw new Error("Invalid routes.json: expected version 1 and routes array");
     }
     const deduped = new Map<string, RouteConfigEntry>();
+    let removedRetired = false;
     for (const item of record["routes"]) {
       const parsed = RouteConfigEntrySchema.parse(item);
+      if (parsed.outgoingId === "mnevie") {
+        removedRetired = true;
+        continue;
+      }
       deduped.set(`${parsed.incomingId}=>${parsed.outgoingId}`, parsed);
     }
-    return Array.from(deduped.values());
+    const routes = Array.from(deduped.values());
+    if (removedRetired) {
+      savePersistedRoutes(routesFilePath, routes);
+    }
+    return routes;
   } catch (err) {
     console.warn(`[routes] routes_override_load_failed: ${sanitizeErrorCode(err)}`);
     onError?.(err);
@@ -1314,27 +1381,11 @@ export async function startDesktopHostService(
   };
   let cachedVaultLifecycle: VaultLifecycleUiState = buildFallbackVaultLifecycle();
   let cachedEmailForwardingSummary: EmailForwardingSummary | null = null;
-  let lastMnevieStatus: ConnectorStatus | null = null;
   let refreshEmailForwardingSummary: (() => Promise<void>) | null = null;
   const clearEmailForwardingSummary = (): void => {
     cachedEmailForwardingSummary = null;
     if (brainStatus.emailQuota !== null) {
       brainStatus = { ...brainStatus, emailQuota: null };
-    }
-  };
-  const handleOutgoingStatusChange = (
-    connectorId: string,
-    snapshotStatus: ConnectorStatus,
-  ): void => {
-    if (connectorId !== "mnevie") {
-      return;
-    }
-    const prev = lastMnevieStatus;
-    lastMnevieStatus = snapshotStatus;
-    if (prev !== null && prev !== "connected" && snapshotStatus === "connected") {
-      void refreshEmailForwardingSummary?.().catch(() => {});
-    } else if (prev === "connected" && snapshotStatus !== "connected") {
-      clearEmailForwardingSummary();
     }
   };
   if (options.vaultLifecycleBridge) {
@@ -1424,6 +1475,7 @@ export async function startDesktopHostService(
     outgoing: buildOutgoingSlots(),
     routes: router.getRoutes(),
     lastError,
+    mnevieAccount: mnevieAccountAuth.getState(),
     brainStatus: {
       ...brainStatus,
       forcedUpdate: brainStatus.forcedUpdate ? { ...brainStatus.forcedUpdate } : null,
@@ -1948,6 +2000,38 @@ export async function startDesktopHostService(
           errorMessage: `${appName} instance lock not acquired.`,
         }),
       },
+      mnevieAccount: {
+        getState: async () => ({
+          ok: false,
+          data: {
+            status: "signed_out",
+            authBaseUrl: "https://mnevie.com",
+            lastError: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: `${appName} instance lock not acquired.`,
+        }),
+        signIn: async () => ({
+          ok: false,
+          data: {
+            status: "signed_out",
+            authBaseUrl: "https://mnevie.com",
+            lastError: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: `${appName} instance lock not acquired.`,
+        }),
+        signOut: async () => ({
+          ok: false,
+          data: {
+            status: "signed_out",
+            authBaseUrl: "https://mnevie.com",
+            lastError: null,
+          },
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: `${appName} instance lock not acquired.`,
+        }),
+      },
       memoryExplorer: {
         getAuthority: async () => ({
           ok: false,
@@ -2230,6 +2314,38 @@ export async function startDesktopHostService(
       ? mergeConnectorConfigs(baseConfig, { routes: persistedRoutes })
       : baseConfig;
 
+  const mnevieAccountBaseDir = path.join(hostPaths.baseDir, "outgoing", "mnevie");
+  const mnevieAccountPaths = ensureAppDirectories(createDirectoryAppPaths(mnevieAccountBaseDir));
+  const mnevieAccountSecretStore = getOrCreatePluginSecretStore(
+    "outgoing",
+    "mnevie",
+    mnevieAccountPaths,
+  );
+  const mnevieAccountAuth = new MnevieAccountAuthService({
+    secretStore: mnevieAccountSecretStore,
+    clientVersion: appVersion,
+    deviceName: adapters.info.deviceName,
+    openBrowser: (url) => adapters.openExternalUrl(url),
+    ...(options.mnevieAccountTokenProviderFactory
+      ? { tokenProviderFactory: options.mnevieAccountTokenProviderFactory }
+      : {}),
+    onError: options.onError,
+  });
+  let lastMnevieAccountStatus: MnevieAccountUiState["status"] | null = null;
+  const unsubMnevieAccount = mnevieAccountAuth.onStateChanged((nextAccountState) => {
+    const prev = lastMnevieAccountStatus;
+    lastMnevieAccountStatus = nextAccountState.status;
+    if (prev !== null && prev !== "authenticated" && nextAccountState.status === "authenticated") {
+      void refreshEmailForwardingSummary?.().catch(() => {});
+    } else if (prev === "authenticated" && nextAccountState.status !== "authenticated") {
+      clearEmailForwardingSummary();
+    }
+    emitState();
+  });
+  pluginUnsubscribers.push(unsubMnevieAccount);
+  await mnevieAccountAuth.start();
+  lastMnevieAccountStatus = mnevieAccountAuth.getState().status;
+
   // 2. Run idempotent crash-safe legacy channel storage migration
   migrateLegacyChannelStorage(hostPaths.baseDir);
 
@@ -2253,18 +2369,10 @@ export async function startDesktopHostService(
       continue;
     }
     try {
-      const effectiveOutgoingConfig =
-        desc.manifest.id === "mnevie" &&
-        (currentAuthorityMode === "desktop_primary" ||
-          brainStatus.authorityMode === "desktop_primary" ||
-          brainStatus.shadowParity?.authorityMode === "desktop_primary" ||
-          brainStatus.shadowParity?.suppressesLiveCloudWriter === true)
-          ? { ...desc.resolvedConfig, desktopPrimaryLocked: true }
-          : desc.resolvedConfig;
       const ctx = await createPluginContext(
         "outgoing",
         desc.manifest.id,
-        effectiveOutgoingConfig,
+        desc.resolvedConfig,
         desc.manifest.configSchema,
       );
       const instance = await desc.plugin.create(ctx);
@@ -2277,7 +2385,6 @@ export async function startDesktopHostService(
           lastError = null;
           lastErrorSource = null;
         }
-        handleOutgoingStatusChange(desc.manifest.id, snapshot.status);
         emitState();
       });
       outgoingUnsubscribers.set(desc.manifest.id, unsub);
@@ -2380,53 +2487,6 @@ export async function startDesktopHostService(
     }
   });
 
-  const isDesktopPrimaryStatus = (status: BrainRuntimeUiStatus): boolean =>
-    currentAuthorityMode === "desktop_primary" ||
-    status.authorityMode === "desktop_primary" ||
-    status.shadowParity?.authorityMode === "desktop_primary" ||
-    status.shadowParity?.suppressesLiveCloudWriter === true;
-
-  const enforceDesktopPrimaryOnMnevieAndRoutes = async (): Promise<void> => {
-    if (currentAuthorityMode !== "desktop_primary") {
-      currentAuthorityMode = "desktop_primary";
-      savePersistedHostAuthorityMode(authorityStateFilePath, "desktop_primary");
-    }
-
-    // Disable legacy Cloud ingestion routes in ConnectorRouter & pause outgoing-mnevie spool uploads
-    // cleanly to prevent 409 storms against /v1/ingest/events while keeping OAuth/DirectOrganize/pending_inbox active.
-    let routesChanged = false;
-    for (const route of router.getRoutes()) {
-      if (route.outgoingId === "mnevie" && route.enabled) {
-        router.setRouteEnabled(route.incomingId, "mnevie", false);
-        routesChanged = true;
-      }
-    }
-    if (routesChanged) {
-      savePersistedRoutes(
-        routesFilePath,
-        router.getRoutes().map((r) => ({
-          incomingId: r.incomingId,
-          outgoingId: r.outgoingId,
-          enabled: r.enabled,
-        })),
-      );
-    }
-
-    const mnevieOut = outgoingInstances.get("mnevie");
-    if (mnevieOut) {
-      await mnevieOut
-        .invokeAction("pause", { reason: "desktop_primary" })
-        .catch(() => {});
-    }
-  };
-
-  // Pre-start guard: if Desktop Primary authority is already active at startup,
-  // disable legacy mnevie routes and pause/lock outgoing-mnevie BEFORE starting plugins
-  // so spooled events cannot trigger 409 uploads against /v1/ingest/events during boot.
-  if (isDesktopPrimaryStatus(brainStatus)) {
-    await enforceDesktopPrimaryOnMnevieAndRoutes();
-  }
-
   // 8. Start outgoing plugins before incoming plugins so no startup events are missed
   for (const [outgoingId, outgoingInstance] of Array.from(outgoingInstances.entries())) {
     try {
@@ -2487,7 +2547,6 @@ export async function startDesktopHostService(
       nextStatus.lowDiskSpace;
 
     const effectiveAuthorityMode: BrainAuthorityMode = "desktop_primary";
-    await enforceDesktopPrimaryOnMnevieAndRoutes();
 
     const localBrain = outgoingInstances.get("local-brain");
     if (localBrain) {
@@ -2822,12 +2881,10 @@ export async function startDesktopHostService(
           };
         }
 
-        createdUnsub = createdInstance.onStateChanged((snapshot) => {
-          handleOutgoingStatusChange(desc.manifest.id, snapshot.status);
+        createdUnsub = createdInstance.onStateChanged(() => {
           emitState();
         });
         outgoingInstances.set(desc.manifest.id, createdInstance);
-        handleOutgoingStatusChange(desc.manifest.id, createdInstance.getSnapshot().status);
         outgoingUnsubscribers.set(desc.manifest.id, createdUnsub);
         pluginUnsubscribers.push(createdUnsub);
         pluginFailures.delete(`outgoing:${desc.manifest.id}`);
@@ -2835,19 +2892,11 @@ export async function startDesktopHostService(
 
         // 6. Wire into ConnectorRouter and ensure enabled routes for active incoming sources
         router.registerOutgoing(desc.manifest.id, createdInstance);
-        const autoEnableRoute = !(
-          desc.manifest.id === "mnevie" && currentAuthorityMode === "desktop_primary"
-        );
         router.ensureRouteMatrix(
           Array.from(incomingInstances.keys()),
           [desc.manifest.id],
-          autoEnableRoute,
+          true,
         );
-        if (desc.manifest.id === "mnevie" && currentAuthorityMode === "desktop_primary") {
-          await createdInstance
-            .invokeAction("pause", { reason: "desktop_primary" })
-            .catch(() => {});
-        }
         if (incomingInstances.size > 0) {
           savePersistedRoutes(
             routesFilePath,
@@ -2943,11 +2992,7 @@ export async function startDesktopHostService(
     if (options.cloudAuthResolver) {
       return await options.cloudAuthResolver();
     }
-    const mnevieOut = outgoingInstances.get("mnevie");
-    if (mnevieOut && typeof mnevieOut.getCloudAuthContext === "function") {
-      return await mnevieOut.getCloudAuthContext(authOptions);
-    }
-    return null;
+    return await mnevieAccountAuth.getCloudAuthContext(authOptions);
   };
 
   const buildEmptyEmailForwardingState = (opts: {
@@ -3204,8 +3249,6 @@ export async function startDesktopHostService(
     }
     await requestEmailForwardingApi("/api/connectors/email", { method: "GET" });
   };
-  const initialMnevieOut = outgoingInstances.get("mnevie");
-  lastMnevieStatus = initialMnevieOut ? initialMnevieOut.getSnapshot().status : "disconnected";
 
   const mapLocalGrants = (
     grants: readonly AppGrantRecord[],
@@ -3392,9 +3435,7 @@ export async function startDesktopHostService(
         if (stopped) {
           return getUiState();
         }
-        const effectiveEnabled =
-          outgoingId === "mnevie" && currentAuthorityMode === "desktop_primary" ? false : enabled;
-        router.setRouteEnabled(incomingId, outgoingId, effectiveEnabled);
+        router.setRouteEnabled(incomingId, outgoingId, enabled);
         savePersistedRoutes(
           routesFilePath,
           router.getRoutes().map((r) => ({
@@ -3677,10 +3718,7 @@ export async function startDesktopHostService(
     },
     vaultLifecycle: (() => {
       const clearMnevieCloudSession = async (): Promise<void> => {
-        const mnevieOut = outgoingInstances.get("mnevie");
-        if (mnevieOut) {
-          await mnevieOut.invokeAction("sign_out").catch(() => {});
-        }
+        await mnevieAccountAuth.signOut().catch(() => {});
       };
 
       const fallbackSignOutController = new SignOutLifecycleController({
@@ -4266,6 +4304,11 @@ export async function startDesktopHostService(
           },
         }
       : {}),
+    mnevieAccount: {
+      getState: async () => ({ ok: true, data: mnevieAccountAuth.getState() }),
+      signIn: () => mnevieAccountAuth.signIn(),
+      signOut: () => mnevieAccountAuth.signOut(),
+    },
     getCloudAuthContext: resolveCloudAuth,
     stop: async () => {
       if (stopped) {
@@ -4329,6 +4372,8 @@ export async function startDesktopHostService(
           ),
         ),
       );
+
+      await mnevieAccountAuth.stop().catch(() => {});
 
       // 4. Dispose shell (tray + single-instance lock release)
       shell?.dispose();

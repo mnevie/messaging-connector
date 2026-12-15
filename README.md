@@ -6,7 +6,7 @@ Unified open-source Electron desktop application for [mnevie.com](https://mnevie
 - **`packages/incoming-apple-messages` (`@mnevie/incoming-apple-messages`)**: macOS-only read-only Apple Messages (`~/Library/Messages/chat.db`) incoming plugin with optional macOS Contacts enrichment and local chat filters.
 - **`packages/incoming-whatsapp` (`@mnevie/incoming-whatsapp`)**: Cross-platform (macOS + Windows) isolated WhatsApp linked-device incoming plugin (`@whiskeysockets/baileys`) with encrypted Signal key storage and local chat filters.
 - **`packages/incoming-google-messages` (`@mnevie/incoming-google-messages`)**: Cross-platform (macOS + Windows) clean-room Google Messages for Web incoming plugin (`sms`, `mms`, `rcs`) running in an isolated Electron `utilityProcess` with encrypted session storage, lazy attachment handles, and local chat filters.
-- **`packages/outgoing-mnevie` (`@mnevie/outgoing-mnevie`)**: Mnevie cloud sink plugin managing a single shared Mnevie OAuth session, per-source installation bindings and encrypted spools (`registerSource()`), policy sync, and GCS V4 attachment uploads.
+- **`packages/outgoing-local-brain` (`@mnevie/outgoing-local-brain`)**: Local Personal Brain outgoing plugin forwarding normalized events to the isolated Brain worker over `MessagePort` IPC.
 - **`apps/desktop` (`@mnevie/messaging-connector`)**: Generalized Electron shell (`DesktopHostService`), tray, auto-updater, startup legacy storage migration (`channels/*` → `incoming/*`), `connectors.config.json` plugin registry, generic `MessagingConnectorBridge` IPC, and schema-driven UI renderer.
 
 ## Architecture & Isolation

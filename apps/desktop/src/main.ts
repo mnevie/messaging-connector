@@ -296,7 +296,7 @@ async function runDesktopElectronSmoke(
       assert.equal(appleSlot?.available, getPlatformKind() === "macos");
       assert.equal(gmsgSlot?.available, true);
       assert.equal(gmsgSlot?.manifest.capabilities.chatFilters, true);
-      assert.equal(mnevieSlot?.available, true);
+      assert.equal(mnevieSlot, undefined);
       assert.equal(localBrainSlot?.available, true);
     } finally {
       await hostService.stop();
@@ -334,7 +334,7 @@ async function runDesktopElectronSmoke(
       const splitLocalBrainBefore = splitUiBefore.outgoing.find(
         (s) => s.manifest.id === "local-brain",
       );
-      assert.equal(splitMnevieBefore?.available, true);
+      assert.equal(splitMnevieBefore, undefined);
       assert.equal(splitLocalBrainBefore?.available, true);
 
       const smokeNowIso = "2026-12-08T12:00:00.000Z";
@@ -394,13 +394,12 @@ async function runDesktopElectronSmoke(
 
       assert.equal(brainStatsAfter.committedEvidenceCount, 1);
       assert.equal(
-        splitUiAfter.outgoing.find((s) => s.manifest.id === "mnevie")?.snapshot?.queuedEvents ?? 0,
-        0,
+        splitUiAfter.outgoing.find((s) => s.manifest.id === "mnevie"),
+        undefined,
       );
       assert.equal(
-        splitUiAfter.routes.find((r) => r.incomingId === "whatsapp" && r.outgoingId === "mnevie")
-          ?.deliveredEvents ?? 0,
-        0,
+        splitUiAfter.routes.find((r) => r.incomingId === "whatsapp" && r.outgoingId === "mnevie"),
+        undefined,
       );
       assert.equal(
         splitUiAfter.routes.find(

@@ -21,14 +21,14 @@ describe("ConnectorAppConfig parsing and merging", () => {
       ],
       outgoing: [
         {
-          id: "mnevie",
-          package: "@mnevie/outgoing-mnevie",
+          id: "local-brain",
+          package: "@mnevie/outgoing-local-brain",
         },
       ],
       routes: [
         {
           incomingId: "apple-messages",
-          outgoingId: "mnevie",
+          outgoingId: "local-brain",
         },
       ],
     });
@@ -52,8 +52,8 @@ describe("ConnectorAppConfig parsing and merging", () => {
     expect(() =>
       parseConnectorAppConfig({
         outgoing: [
-          { id: "mnevie", package: "@mnevie/outgoing-mnevie" },
-          { id: "mnevie", package: "@mnevie/outgoing-mnevie" },
+          { id: "local-brain", package: "@mnevie/outgoing-local-brain" },
+          { id: "local-brain", package: "@mnevie/outgoing-local-brain" },
         ],
       }),
     ).toThrow(/Duplicate outgoing connector id/);
@@ -61,8 +61,8 @@ describe("ConnectorAppConfig parsing and merging", () => {
     expect(() =>
       parseConnectorAppConfig({
         routes: [
-          { incomingId: "whatsapp", outgoingId: "mnevie", enabled: true },
-          { incomingId: "whatsapp", outgoingId: "mnevie", enabled: false },
+          { incomingId: "whatsapp", outgoingId: "local-brain", enabled: true },
+          { incomingId: "whatsapp", outgoingId: "local-brain", enabled: false },
         ],
       }),
     ).toThrow(/Duplicate route/);
@@ -89,8 +89,8 @@ describe("ConnectorAppConfig parsing and merging", () => {
       ],
       outgoing: [
         {
-          id: "mnevie",
-          package: "@mnevie/outgoing-mnevie",
+          id: "local-brain",
+          package: "@mnevie/outgoing-local-brain",
           enabled: true,
           config: {
             ingestBaseUrl: "https://ingest.mnevie.com",

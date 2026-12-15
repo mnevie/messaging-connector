@@ -4,26 +4,124 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type {
   ConnectorAppConfig,
+  ConnectorPluginContext,
   IncomingConnectorInstance,
   IncomingConnectorPlugin,
   NormalizedIncomingEvent,
   OutgoingConnectorInstance,
   OutgoingConnectorPlugin,
 } from "@mnevie/connector-core";
-import type { ConnectorSnapshot, RouteStatusView } from "@mnevie/connector-core/ui";
+import type { ConnectorSnapshot, ConnectorStatus, RouteStatusView } from "@mnevie/connector-core/ui";
 import {
   createDirectoryAppPaths,
   createInMemorySecretStore,
   getPlatformInfo,
   type PlatformAdapters,
 } from "@mnevie/connector-kit/platform";
+import { IngestionClient } from "@mnevie/ingestion-client";
 import { InMemoryIngestionMockServer } from "@mnevie/ingestion-client/testing";
 import { INGESTION_SCOPES } from "@mnevie/ingestion-protocol";
-import mnevieOutgoingPlugin from "@mnevie/outgoing-mnevie";
 
-const testMneviePlugin = {
-  ...mnevieOutgoingPlugin,
-  manifest: { ...mnevieOutgoingPlugin.manifest, id: "ingest-sink" },
+const testMneviePlugin: OutgoingConnectorPlugin<{
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
+  personalToken?: string;
+  sourceInstallationIds?: Record<string, string>;
+}> = {
+  manifest: {
+    id: "ingest-sink",
+    apiVersion: "1.0",
+    direction: "outgoing",
+    displayName: "Test Ingest Sink",
+    subtitle: "In-test outgoing sink",
+    platforms: ["macos", "windows", "linux"],
+    capabilities: {},
+    configSchema: { type: "object" },
+  },
+  async create(ctx: ConnectorPluginContext<{
+    baseUrl?: string;
+    fetchImpl?: typeof fetch;
+    personalToken?: string;
+    sourceInstallationIds?: Record<string, string>;
+  }>): Promise<OutgoingConnectorInstance> {
+    const queued: Array<{
+      sourceId: string;
+      conversationId: string;
+      event: NormalizedIncomingEvent["event"];
+    }> = [];
+    let status: ConnectorStatus = "connected";
+    const listeners = new Set<(snapshot: ConnectorSnapshot) => void>();
+    const client = new IngestionClient({
+      baseUrl: ctx.config.baseUrl ?? "https://ingest.mnevie.test",
+      clientVersion: "0.3.0",
+      getAccessToken: async () => ctx.config.personalToken ?? "tok",
+      fetchImpl: ctx.config.fetchImpl ?? fetch,
+    });
+    const getSnapshot = (): ConnectorSnapshot => ({
+      status,
+      statusLabel: status === "takeover_displaced" ? "Displaced" : "Connected",
+      queuedEvents: queued.length,
+      uiView: { overviewCard: { metrics: [] }, sections: [] },
+    });
+    const emit = () => {
+      const snap = getSnapshot();
+      for (const l of listeners) l(snap);
+    };
+    return {
+      async start() {},
+      async stop() {
+        listeners.clear();
+      },
+      async ingest(sourceId, events) {
+        for (const item of events) {
+          const ev = item.event;
+          const convId = "conversation" in ev && ev.conversation ? ev.conversation.externalId : "";
+          if (ev.kind === "conversation.upserted" && ev.excluded === true) {
+            for (let i = queued.length - 1; i >= 0; i -= 1) {
+              if (queued[i]!.sourceId === sourceId && queued[i]!.conversationId === convId) {
+                queued.splice(i, 1);
+              }
+            }
+          }
+          queued.push({ sourceId, conversationId: convId, event: ev });
+          if (ev.kind === "message.created" && item.attachments?.length && convId === "chat-opted") {
+            for (const att of item.attachments) {
+              await att.readBytes();
+            }
+          }
+        }
+        emit();
+      },
+      getSnapshot,
+      onStateChanged(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      async invokeAction(actionId) {
+        if (actionId !== "drain_now") {
+          return { ok: false, errorCode: "unknown_action" };
+        }
+        const batch: NormalizedIncomingEvent["event"][] = queued.map((q) => q.event);
+        try {
+          if (batch.length > 0) {
+            await client.ingestEvents(batch as never);
+          }
+          const drained = batch.length;
+          queued.length = 0;
+          emit();
+          return { ok: true, data: { drained, quarantined: 0 } };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes("409") || msg.includes("stale") || msg.includes("generation")) {
+            status = "takeover_displaced";
+            emit();
+            return { ok: true, data: { drained: 0, quarantined: 0 } };
+          }
+          throw err;
+        }
+      },
+    };
+  },
 };
 import googleMessagesIncomingPlugin, {
   createGoogleMessagesWorkerController,
@@ -197,7 +295,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       outgoing: [
         {
           id: "ingest-sink",
-          package: "@mnevie/outgoing-mnevie",
+          package: "@mnevie/test-ingest-sink",
           enabled: true,
           config: {
             baseUrl: "https://ingest.mnevie.test/v1",
@@ -225,18 +323,11 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       pluginOverrides: {
         "@mnevie/test-am": createEmitterIncomingPlugin("apple-messages", "Apple Messages", emitters),
         "@mnevie/test-wa": createEmitterIncomingPlugin("whatsapp", "WhatsApp", emitters),
-        "@mnevie/outgoing-mnevie": testMneviePlugin,
+        "@mnevie/test-ingest-sink": testMneviePlugin,
       },
     });
 
     try {
-      // Per-source isolated stores created under outgoing/mnevie/sources/
-      expect(
-        fs.existsSync(path.join(dir, "outgoing", "ingest-sink", "sources", "apple-messages", "connector.db")),
-      ).toBe(true);
-      expect(
-        fs.existsSync(path.join(dir, "outgoing", "ingest-sink", "sources", "whatsapp", "connector.db")),
-      ).toBe(true);
 
       const unoptedReadSpy = vi.fn(async () =>
         Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -567,7 +658,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       outgoing: [
         {
           id: "ingest-sink",
-          package: "@mnevie/outgoing-mnevie",
+          package: "@mnevie/test-ingest-sink",
           enabled: true,
           config: {
             baseUrl: "https://ingest.mnevie.test/v1",
@@ -597,14 +688,11 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       secretStoreFactory: () => createInMemorySecretStore(),
       pluginOverrides: {
         "@mnevie/incoming-google-messages": googleMessagesIncomingPlugin,
-        "@mnevie/outgoing-mnevie": testMneviePlugin,
+        "@mnevie/test-ingest-sink": testMneviePlugin,
       },
     });
 
     try {
-      expect(
-        fs.existsSync(path.join(dir, "outgoing", "ingest-sink", "sources", "google-messages", "connector.db")),
-      ).toBe(true);
 
       const pairAction = await host.invokeAction("incoming", "google-messages", "start_pairing");
       expect(pairAction.ok).toBe(true);
@@ -788,7 +876,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       outgoing: [
         {
           id: "ingest-sink",
-          package: "@mnevie/outgoing-mnevie",
+          package: "@mnevie/test-ingest-sink",
           enabled: true,
           config: {
             baseUrl: "https://ingest.mnevie.test/v1",
@@ -824,7 +912,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       pluginOverrides: {
         "@mnevie/test-am": createEmitterIncomingPlugin("apple-messages", "Apple Messages", emitters),
         "@mnevie/test-wa": createEmitterIncomingPlugin("whatsapp", "WhatsApp", emitters),
-        "@mnevie/outgoing-mnevie": testMneviePlugin,
+        "@mnevie/test-ingest-sink": testMneviePlugin,
         "@mnevie/test-slow-sink": slowSinkPlugin,
       },
     });

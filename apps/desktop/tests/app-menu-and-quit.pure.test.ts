@@ -2,11 +2,6 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type {
-  OutgoingConnectorInstance,
-  OutgoingConnectorPlugin,
-} from "@mnevie/connector-core";
-import type { ConnectorSnapshot } from "@mnevie/connector-core/ui";
 import {
   configureElectronUserDataPath,
   createElectronAppPaths,
@@ -146,40 +141,24 @@ describe("R5 application menu, naming, userData continuity & version", () => {
 describe("R2 host emailForwardingSummary synchronization", () => {
   it("populates emailForwardingSummary when mnevie connects and clears it on signOut / deleteAccount", async () => {
     const dir = makeTempDir();
-    let emitMnevieSnapshot: ((s: ConnectorSnapshot) => void) | null = null;
-    let mnevieStatus: ConnectorSnapshot["status"] = "disconnected";
-
-    const fakeMneviePlugin: OutgoingConnectorPlugin = {
-      manifest: {
-        apiVersion: "1.0",
-        id: "mnevie",
-        direction: "outgoing",
-        displayName: "Mnevie Cloud",
-        subtitle: "Cloud sync",
-        platforms: ["macos", "windows", "linux"],
-        capabilities: {},
-        configSchema: { type: "object" },
+    let tokenStatus: "signed_out" | "authenticated" = "signed_out";
+    const fakeTokenProvider = {
+      mode: "oauth_pkce" as const,
+      async getStatus() {
+        return tokenStatus;
       },
-      async create(): Promise<OutgoingConnectorInstance> {
-        return {
-          async start() {},
-          async stop() {},
-          async ingest() {},
-          getSnapshot: () => ({
-            status: mnevieStatus,
-            statusLabel: mnevieStatus === "connected" ? "Connected" : "Disconnected",
-            uiView: { overviewCard: { metrics: [] }, sections: [] },
-          }),
-          onStateChanged: (fn) => {
-            emitMnevieSnapshot = fn;
-            return () => {
-              emitMnevieSnapshot = null;
-            };
-          },
-          async invokeAction() {
-            return { ok: true };
-          },
-        };
+      async getAccessToken() {
+        return "token-123";
+      },
+      async forceRefresh() {
+        return "token-123";
+      },
+      async clearCredentials() {
+        tokenStatus = "signed_out";
+      },
+      async signIn() {
+        tokenStatus = "authenticated";
+        return { accessToken: "token-123" };
       },
     };
 
@@ -219,16 +198,10 @@ describe("R2 host emailForwardingSummary synchronization", () => {
       userDataDir: dir,
       connectorsConfig: {
         incoming: [],
-        outgoing: [{ id: "mnevie", package: "@mnevie/stub-mnevie", enabled: true, config: {} }],
+        outgoing: [],
         routes: [],
       },
-      pluginOverrides: {
-        "@mnevie/stub-mnevie": fakeMneviePlugin,
-      },
-      cloudAuthResolver: async () => ({
-        authBaseUrl: "https://mnevie.test",
-        accessToken: "token-123",
-      }),
+      mnevieAccountTokenProviderFactory: () => fakeTokenProvider,
       fetchImpl: fetchMock,
       deleteCloudAccount: async () => {},
     });
@@ -236,13 +209,9 @@ describe("R2 host emailForwardingSummary synchronization", () => {
     try {
       expect(handle.getUiState().emailForwardingSummary).toBeNull();
 
-      // Transition mnevie -> connected triggers background summary refresh
-      mnevieStatus = "connected";
-      emitMnevieSnapshot!({
-        status: "connected",
-        statusLabel: "Connected",
-        uiView: { overviewCard: { metrics: [] }, sections: [] },
-      });
+      // Transition mnevieAccount -> authenticated triggers background summary refresh
+      const signInRes = await handle.mnevieAccount.signIn();
+      expect(signInRes.ok).toBe(true);
       await new Promise((r) => setTimeout(r, 25));
 
       const connectedState = handle.getUiState();
@@ -271,7 +240,8 @@ describe("R2 host emailForwardingSummary synchronization", () => {
       expect(signOutRes.state.emailForwardingSummary).toBeNull();
       expect(signOutRes.state.brainStatus?.emailQuota).toBeNull();
 
-      // Re-populate via getState and verify deleteAccount also clears summary
+      // Re-sign in, re-populate via getState and verify deleteAccount also clears summary
+      await handle.mnevieAccount.signIn();
       await handle.emailForwarding.getState();
       expect(handle.getUiState().emailForwardingSummary?.forwardingAddress).toBe(
         "inbox@in.mnevie.com",

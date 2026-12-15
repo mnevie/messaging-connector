@@ -793,6 +793,10 @@ export function registerControlWindowIpcHandlers(
     ),
   );
 
+  handle("mc:mnevie-account:get-state", () => service.mnevieAccount.getState());
+  handle("mc:mnevie-account:sign-in", () => service.mnevieAccount.signIn());
+  handle("mc:mnevie-account:sign-out", () => service.mnevieAccount.signOut());
+
   handle("mc:email-forwarding:get-state", () => service.emailForwarding.getState());
   handle("mc:email-forwarding:enable", (rawInput) => {
     const valid = assertPlainRecord(rawInput, "input");
