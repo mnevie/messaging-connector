@@ -300,15 +300,15 @@ describe("Split Brain & Connector process isolation (pure-TS)", () => {
       expect(stats0.hasVaultDek).toBe(true);
       expect("vaultDek" in stats0).toBe(false);
 
-      // 1. Dual-destination dispatch through ConnectorRouter -> mnevie + local-brain -> MessagePort -> Brain
+      // 1. Dispatch through ConnectorRouter -> local-brain -> MessagePort -> Brain (mnevie disabled in desktop_primary)
       await runtime.connector.dispatchTestEvents("synthetic-sms", [
         makePureSyntheticEvent("synthetic-sms", "pure-evt-1"),
       ]);
       await waitFor(async () => {
         const stats = await runtime.brain.getVaultStats();
-        return stats.committedEvidenceCount === 1 && cloudDelivered.length === 1;
+        return stats.committedEvidenceCount === 1;
       });
-      expect(cloudDelivered).toEqual(["pure-evt-1"]);
+      expect(cloudDelivered).toEqual([]);
 
       // 2. Connector crash does NOT crash Brain or corrupt committed Vault state
       const brainBeforeConnCrash = runtime.brain;

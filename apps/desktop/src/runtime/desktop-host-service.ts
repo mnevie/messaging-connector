@@ -72,8 +72,6 @@ import type {
   AiPermissionsToggleLocalInput,
   AiPermissionsUiState,
   AppUiState,
-  BrainLegacyDataPurgeInput,
-  BrainMigrationActionResult,
   BrainPauseMode,
   BrainRuntimeUiStatus,
   CloudAiAppView,
@@ -139,7 +137,6 @@ import {
   type DesktopLocalMcpServerHandle,
   type LocalMcpToolDelegate,
 } from "./local-mcp-server.js";
-import { BrainMigrationController } from "./brain-migration-controller.js";
 import { DeviceSwitchController } from "./device-switch-controller.js";
 import { SignOutLifecycleController } from "./sign-out-lifecycle.js";
 import { migrateLegacyChannelStorage } from "./storage-migration.js";
@@ -222,13 +219,6 @@ export interface VaultLifecycleBridge {
   pickBackupOpenPath?: () => Promise<string | null>;
 }
 
-export interface BrainMigrationHostBridge {
-  importSnapshot(snapshot: LegacyCloudMigrationSnapshot): Promise<RestoreVerificationProof>;
-  setAuthorityMode(mode: BrainAuthorityMode): Promise<void>;
-  getDeviceId?: () => string;
-  getVaultId?: () => Promise<string> | string;
-}
-
 export interface MemoryExplorerHostBridge {
   getAuthority(): Promise<MemoryExplorerWriteAuthority>;
   browse(input: MemoryExplorerBrowseInput): Promise<MemoryExplorerBrowseResult>;
@@ -278,7 +268,6 @@ export interface DesktopHostServiceOptions {
   shutdownTimeoutMs?: number;
   enableTestDispatch?: boolean;
   vaultLifecycleBridge?: VaultLifecycleBridge;
-  brainMigrationBridge?: BrainMigrationHostBridge;
   memoryExplorerBridge?: MemoryExplorerHostBridge;
   evalParticipationBridge?: EvalParticipationHostBridge;
   initialAuthorityMode?: BrainAuthorityMode;
@@ -409,13 +398,6 @@ export interface DesktopHostServiceHandle {
     }): Promise<ExternalAssistantsUiState>;
   };
   getLocalMcpEndpoint(): LocalMcpEndpointUiInfo;
-  brainMigration: {
-    getState(): Promise<BrainMigrationActionResult>;
-    startMigration(input?: { resumeIfPaused?: boolean }): Promise<BrainMigrationActionResult>;
-    abortMigration(input?: { reason?: string }): Promise<BrainMigrationActionResult>;
-    purgeLegacyCloudData(input: BrainLegacyDataPurgeInput): Promise<BrainMigrationActionResult>;
-    refreshAvailability(): Promise<BrainMigrationActionResult>;
-  };
   memoryExplorer: {
     getAuthority(): Promise<MemoryExplorerActionResult<MemoryExplorerWriteAuthority>>;
     browse(
@@ -1170,16 +1152,8 @@ function savePersistedPauseState(
   );
 }
 
-function loadPersistedHostAuthorityMode(filePath: string): BrainAuthorityMode {
-  if (!fs.existsSync(filePath)) {
-    return "cloud_legacy";
-  }
-  try {
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
-    return raw?.["authorityMode"] === "desktop_primary" ? "desktop_primary" : "cloud_legacy";
-  } catch {
-    return "cloud_legacy";
-  }
+function loadPersistedHostAuthorityMode(_filePath: string): BrainAuthorityMode {
+  return "desktop_primary";
 }
 
 function savePersistedHostAuthorityMode(filePath: string, authorityMode: BrainAuthorityMode): void {
@@ -1188,7 +1162,7 @@ function savePersistedHostAuthorityMode(filePath: string, authorityMode: BrainAu
 
 function createDefaultBrainStatus(
   pauseMode: BrainPauseMode,
-  authorityMode: BrainAuthorityMode = "cloud_legacy",
+  authorityMode: BrainAuthorityMode = "desktop_primary",
 ): BrainRuntimeUiStatus {
   return {
     connectionStatus: "disconnected",
@@ -1970,73 +1944,6 @@ export async function startDesktopHostService(
           errorMessage: `${appName} instance lock not acquired.`,
         }),
       },
-      brainMigration: {
-        getState: async () => ({
-          ok: false,
-          data: {
-            signedIn: false,
-            offline: false,
-            inProgress: false,
-            currentStep: "idle",
-            migration: null,
-            availability: null,
-          },
-          errorCode: "instance_lock_not_acquired",
-          errorMessage: `${appName} instance lock not acquired.`,
-        }),
-        startMigration: async () => ({
-          ok: false,
-          data: {
-            signedIn: false,
-            offline: false,
-            inProgress: false,
-            currentStep: "idle",
-            migration: null,
-            availability: null,
-          },
-          errorCode: "instance_lock_not_acquired",
-          errorMessage: `${appName} instance lock not acquired.`,
-        }),
-        abortMigration: async () => ({
-          ok: false,
-          data: {
-            signedIn: false,
-            offline: false,
-            inProgress: false,
-            currentStep: "idle",
-            migration: null,
-            availability: null,
-          },
-          errorCode: "instance_lock_not_acquired",
-          errorMessage: `${appName} instance lock not acquired.`,
-        }),
-        purgeLegacyCloudData: async () => ({
-          ok: false,
-          data: {
-            signedIn: false,
-            offline: false,
-            inProgress: false,
-            currentStep: "idle",
-            migration: null,
-            availability: null,
-          },
-          errorCode: "instance_lock_not_acquired",
-          errorMessage: `${appName} instance lock not acquired.`,
-        }),
-        refreshAvailability: async () => ({
-          ok: false,
-          data: {
-            signedIn: false,
-            offline: false,
-            inProgress: false,
-            currentStep: "idle",
-            migration: null,
-            availability: null,
-          },
-          errorCode: "instance_lock_not_acquired",
-          errorMessage: `${appName} instance lock not acquired.`,
-        }),
-      },
       memoryExplorer: {
         getAuthority: async () => ({
           ok: false,
@@ -2573,13 +2480,8 @@ export async function startDesktopHostService(
       nextStatus.leaseState === "forced_update_required" ||
       nextStatus.lowDiskSpace;
 
-    const effectiveAuthorityMode: BrainAuthorityMode = isDesktopPrimaryStatus(nextStatus)
-      ? "desktop_primary"
-      : "cloud_legacy";
-
-    if (effectiveAuthorityMode === "desktop_primary") {
-      await enforceDesktopPrimaryOnMnevieAndRoutes();
-    }
+    const effectiveAuthorityMode: BrainAuthorityMode = "desktop_primary";
+    await enforceDesktopPrimaryOnMnevieAndRoutes();
 
     const localBrain = outgoingInstances.get("local-brain");
     if (localBrain) {
@@ -3432,91 +3334,6 @@ export async function startDesktopHostService(
     }
   };
 
-  const brainMigrationController = new BrainMigrationController({
-    resolveCloudAuth,
-    fetchImpl,
-    getTargetDeviceId: () =>
-      options.brainMigrationBridge?.getDeviceId?.() ??
-      adapters.info.deviceName ??
-      "desktop-device-1",
-    getTargetVaultId: async () =>
-      (await options.brainMigrationBridge?.getVaultId?.()) ?? cachedVaultLifecycle.vaultId,
-    importSnapshotInBrainWorker: async ({ snapshot }) => {
-      const fn =
-        options.brainMigrationBridge?.importSnapshot ??
-        options.vaultLifecycleBridge?.importLegacyCloudSnapshot;
-      if (!fn) {
-        throw Object.assign(
-          new Error("Brain worker SQLite migration bridge is unavailable."),
-          { code: "brain_worker_unavailable" },
-        );
-      }
-      return await fn(snapshot);
-    },
-    onAuthorityModeActivated: async () => {
-      if (currentAuthorityMode === "desktop_primary") {
-        return;
-      }
-      currentAuthorityMode = "desktop_primary";
-      savePersistedHostAuthorityMode(authorityStateFilePath, "desktop_primary");
-
-      const setAuthFn =
-        options.brainMigrationBridge?.setAuthorityMode ??
-        options.vaultLifecycleBridge?.setAuthorityMode;
-      if (setAuthFn) {
-        await setAuthFn("desktop_primary");
-      }
-
-      brainStatus = {
-        ...brainStatus,
-        authorityMode: "desktop_primary",
-        legacyCloudUploadsPaused: true,
-        ...(brainStatus.shadowParity
-          ? {
-              shadowParity: {
-                ...brainStatus.shadowParity,
-                authorityMode: "desktop_primary",
-                shadowMode: false,
-                suppressesLiveCloudWriter: true,
-              },
-            }
-          : {}),
-      };
-      await enqueueCapturePauseSync(brainStatus);
-      emitState();
-    },
-    onAuthorityModeObserved: async (mode) => {
-      if (mode === "desktop_primary" && currentAuthorityMode !== "desktop_primary") {
-        currentAuthorityMode = "desktop_primary";
-        savePersistedHostAuthorityMode(authorityStateFilePath, "desktop_primary");
-        const setAuthFn =
-          options.brainMigrationBridge?.setAuthorityMode ??
-          options.vaultLifecycleBridge?.setAuthorityMode;
-        if (setAuthFn) {
-          await setAuthFn("desktop_primary").catch(() => {});
-        }
-        brainStatus = {
-          ...brainStatus,
-          authorityMode: "desktop_primary",
-          legacyCloudUploadsPaused: true,
-          ...(brainStatus.shadowParity
-            ? {
-                shadowParity: {
-                  ...brainStatus.shadowParity,
-                  authorityMode: "desktop_primary",
-                  shadowMode: false,
-                  suppressesLiveCloudWriter: true,
-                },
-              }
-            : {}),
-        };
-        await enqueueCapturePauseSync(brainStatus);
-        emitState();
-      }
-    },
-    now: nowFn,
-  });
-
   return {
     acquired: true,
     shell,
@@ -4350,13 +4167,6 @@ export async function startDesktopHostService(
         },
       };
     })(),
-    brainMigration: {
-      getState: () => brainMigrationController.getState(),
-      startMigration: (input) => brainMigrationController.runMigration(input),
-      abortMigration: (input) => brainMigrationController.abortMigration(input),
-      purgeLegacyCloudData: (input) => brainMigrationController.purgeLegacyCloudData(input),
-      refreshAvailability: () => brainMigrationController.refreshAvailability(),
-    },
     memoryExplorer: (() => {
       const runMemoryExplorer = async <T>(
         fn: (bridge: MemoryExplorerHostBridge) => Promise<T>,

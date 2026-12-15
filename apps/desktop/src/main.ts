@@ -847,17 +847,6 @@ async function startInteractiveDesktopConnector(): Promise<void> {
         return res.canceled ? null : (res.filePaths[0] ?? null);
       },
     },
-    brainMigrationBridge: {
-      importSnapshot: async (snapshot) => {
-        const res = await activeBrainHost.importLegacyCloudSnapshot(snapshot);
-        return res.proof;
-      },
-      setAuthorityMode: async (mode) => {
-        await activeBrainHost.setAuthorityMode(mode);
-        triggerBrainCloudSessionSync?.();
-      },
-      getVaultId: async () => (await activeBrainHost.getVaultLifecycleState()).vaultId,
-    },
     memoryExplorerBridge: {
       getAuthority: () => activeBrainHost.memoryExplorerGetAuthority(),
       browse: (input) => activeBrainHost.memoryExplorerBrowse(input),
@@ -928,7 +917,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       .filter((s) => s.snapshot?.status === "connected")
       .map((s) => s.manifest.id)
       .sort();
-    const authorityMode = uiState.brainStatus?.authorityMode ?? "cloud_legacy";
+    const authorityMode = uiState.brainStatus?.authorityMode ?? "desktop_primary";
     const localMcpRunning = lastKnownLocalMcpRunning;
     const localMcpClientCount = lastKnownLocalMcpClientCount;
     const signature = [

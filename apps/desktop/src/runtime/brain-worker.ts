@@ -296,22 +296,6 @@ function resolvePersistStatePath(cfg: BrainInitConfig): string | undefined {
 
 const BRAIN_AUTHORITY_STATE_FILENAME = "brain-authority-state.json";
 
-function loadPersistedAuthorityMode(dir: string | null): BrainAuthorityMode {
-  if (!dir) {
-    return "cloud_legacy";
-  }
-  const filePath = path.join(dir, BRAIN_AUTHORITY_STATE_FILENAME);
-  if (!fs.existsSync(filePath)) {
-    return "cloud_legacy";
-  }
-  try {
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
-    return raw?.["authorityMode"] === "desktop_primary" ? "desktop_primary" : "cloud_legacy";
-  } catch {
-    return "cloud_legacy";
-  }
-}
-
 function savePersistedAuthorityMode(dir: string | null, mode: BrainAuthorityMode): void {
   if (!dir) {
     return;
@@ -525,9 +509,8 @@ export function createBrainWorkerController(
   let lastBrokerConnStatus: string | null = null;
   let runtimeDashboardBaseUrl: string | undefined;
   let runtimeAuthToken: string | undefined;
-  let authorityMode: BrainAuthorityMode = deps.authorityMode ?? "cloud_legacy";
-  let shadowMode: boolean =
-    authorityMode === "desktop_primary" ? false : (deps.shadowMode ?? true);
+  let authorityMode: BrainAuthorityMode = "desktop_primary";
+  let shadowMode = false;
   let shadowParityEnabled: boolean = deps.shadowParityEnabled ?? true;
   let localActionRuns = 0;
   let localMemoryExtractions = 0;
@@ -3257,19 +3240,11 @@ export function createBrainWorkerController(
         useSqliteVault = Boolean(msg.config.useSqliteVault && vaultDir);
         runtimeDashboardBaseUrl = msg.config.dashboardBaseUrl?.trim() || undefined;
         runtimeAuthToken = msg.config.authToken ?? undefined;
-        const persistedMode = loadPersistedAuthorityMode(vaultDir);
-        const requestedMode = msg.config.authorityMode ?? deps.authorityMode ?? "cloud_legacy";
-        authorityMode =
-          persistedMode === "desktop_primary" || requestedMode === "desktop_primary"
-            ? "desktop_primary"
-            : "cloud_legacy";
-        shadowMode =
-          authorityMode === "desktop_primary"
-            ? false
-            : (msg.config.shadowMode ?? deps.shadowMode ?? true);
+        authorityMode = "desktop_primary";
+        shadowMode = false;
         shadowParityEnabled = msg.config.shadowParityEnabled ?? deps.shadowParityEnabled ?? true;
         resolvedSecretStore = deps.secretStore ?? null;
-        if (vaultDir && authorityMode === "desktop_primary") {
+        if (vaultDir) {
           savePersistedAuthorityMode(vaultDir, "desktop_primary");
         }
 

@@ -722,44 +722,6 @@ export function registerControlWindowIpcHandlers(
     });
   });
 
-  handle("mc:brain-migration:get-state", () => service.brainMigration.getState());
-  handle("mc:brain-migration:start", (rawInput) => {
-    const valid = assertOptionalPlainRecord(rawInput, "input");
-    const resumeIfPaused =
-      valid?.["resumeIfPaused"] === undefined
-        ? undefined
-        : assertBoolean(valid["resumeIfPaused"], "resumeIfPaused");
-    return service.brainMigration.startMigration(
-      resumeIfPaused !== undefined ? { resumeIfPaused } : undefined,
-    );
-  });
-  handle("mc:brain-migration:abort", (rawInput) => {
-    const valid = assertOptionalPlainRecord(rawInput, "input");
-    const reason =
-      typeof valid?.["reason"] === "string" && valid["reason"].trim().length > 0
-        ? valid["reason"].trim()
-        : undefined;
-    return service.brainMigration.abortMigration(reason ? { reason } : undefined);
-  });
-  handle("mc:brain-migration:purge-legacy", (rawInput) => {
-    const valid = assertPlainRecord(rawInput, "input");
-    const confirmDeleteLegacyCloudData = assertBoolean(
-      valid["confirmDeleteLegacyCloudData"],
-      "confirmDeleteLegacyCloudData",
-    );
-    const confirmationPhrase = assertNonEmptyString(
-      valid["confirmationPhrase"],
-      "confirmationPhrase",
-    );
-    return service.brainMigration.purgeLegacyCloudData({
-      confirmDeleteLegacyCloudData,
-      confirmationPhrase,
-    });
-  });
-  handle("mc:brain-migration:refresh-availability", () =>
-    service.brainMigration.refreshAvailability(),
-  );
-
   const MEMORY_EXPLORER_SCOPES = new Set<string>([
     "timeline",
     "people",
