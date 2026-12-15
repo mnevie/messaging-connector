@@ -1394,7 +1394,7 @@ export class DaemonWebApiServer {
       return;
     }
 
-    // 1. Strict Host & Origin validation (rejects sibling *.mnevie.direct origins & cross-origin mutations)
+    // 1. Strict Host & Origin validation (rejects sibling *.mnevie.net origins & cross-origin mutations)
     if (this.trustedOriginPolicy) {
       const check = this.trustedOriginPolicy.validateRequest({
         listenerAddress: this.bindHost,

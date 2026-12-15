@@ -137,8 +137,8 @@ describe("Phase 3: Appliance Claim Paths (A1, MNE-868)", () => {
       claimManager.claimInstallation({
         path: "lan_setup_code",
         credential: second.code,
-        origin: "https://other.mnevie.direct",
-        expectedOrigin: "https://box-a.mnevie.direct",
+        origin: "https://other.mnevie.net",
+        expectedOrigin: "https://box-a.mnevie.net",
         adminDisplayName: "Admin",
         boundUserId: "user-1",
       }),
@@ -173,7 +173,7 @@ describe("Phase 3: Appliance Claim Paths (A1, MNE-868)", () => {
 
     // Redaction strips setup code from strings & query params.
     const redacted = redactClaimSecrets(
-      `Failed with code ${third.code} at https://box.mnevie.direct?setup_code=${third.code}`,
+      `Failed with code ${third.code} at https://box.mnevie.net?setup_code=${third.code}`,
       [third.code],
     );
     expect(redacted).not.toContain(third.code);
@@ -250,13 +250,13 @@ describe("Phase 3: RFC 1918 IPv4, Cloud DNS, ACME DNS-01 TLS & --trusted-origin 
     expect(updates).toEqual([lan192Next]);
 
     // DNS rebinding check flags empty/mismatched responses.
-    const okRebind = await checkDnsRebindingRisk("home-box-1.mnevie.direct", lan192Next, async () => [
+    const okRebind = await checkDnsRebindingRisk("home-box-1.mnevie.net", lan192Next, async () => [
       lan192Next,
     ]);
     expect(okRebind.rebindingOrFilteringSuspected).toBe(false);
 
     const blockedRebind = await checkDnsRebindingRisk(
-      "home-box-1.mnevie.direct",
+      "home-box-1.mnevie.net",
       lan192Next,
       async () => [],
     );
@@ -321,7 +321,7 @@ describe("Phase 3: RFC 1918 IPv4, Cloud DNS, ACME DNS-01 TLS & --trusted-origin 
 
     const reg = await client.registerAppliance({ privateIpv4: lanIp });
     expect(verifiedSignature).toBe(true);
-    expect(reg.directHostname).toBe("box-alpha1.mnevie.direct");
+    expect(reg.directHostname).toBe("box-alpha1.mnevie.net");
 
     // Cross-installation mismatch rejected!
     respondWithWrongInstallation = true;
@@ -391,7 +391,7 @@ describe("Phase 3: RFC 1918 IPv4, Cloud DNS, ACME DNS-01 TLS & --trusted-origin 
     // Sync clock -> ACME DNS-01 succeeds, presents & cleans TXT, keeps private key local!
     nowMs = Date.UTC(2026, 6, 1, 12, 0, 0);
     const cert = await certManager.issueOrRenewCertificate();
-    expect(cert.hostname).toBe("family-box-7.mnevie.direct");
+    expect(cert.hostname).toBe("family-box-7.mnevie.net");
     expect(txtOps.map((o) => o.action)).toEqual(["present", "cleanup"]);
     expect(observedPublicKeyPem).toContain("PUBLIC KEY");
     expect(observedPublicKeyPem).not.toContain("PRIVATE");
@@ -412,7 +412,7 @@ describe("Phase 3: RFC 1918 IPv4, Cloud DNS, ACME DNS-01 TLS & --trusted-origin 
 
     // Re-issue and simulate key loss -> fails closed!
     const refreshed = await certManager.issueOrRenewCertificate(true);
-    expect(refreshed.hostname).toBe("family-box-7.mnevie.direct");
+    expect(refreshed.hostname).toBe("family-box-7.mnevie.net");
     expect((await certManager.evaluateLanTlsServeStatus()).canServe).toBe(true);
     await keyStore.deleteLocalTlsPrivateKey();
     const keyLost = await certManager.evaluateLanTlsServeStatus();
@@ -445,13 +445,13 @@ describe("Phase 3: RFC 1918 IPv4, Cloud DNS, ACME DNS-01 TLS & --trusted-origin 
     expect(ok.allowShellLaunchCredential).toBe(false);
     expect(ok.ignoredForwardedHeaders).toEqual(["x-forwarded-host", "x-forwarded-proto"]);
 
-    // Rejects sibling *.mnevie.direct origin!
+    // Rejects sibling *.mnevie.net origin!
     const sibling = policy.validateRequest({
       listenerAddress: LOOPBACK_PROXY_HOST,
       method: "POST",
       headers: {
         host: "mnevie.home.example",
-        origin: "https://other-box.mnevie.direct",
+        origin: "https://other-box.mnevie.net",
       },
     });
     expect(sibling.allowed).toBe(false);

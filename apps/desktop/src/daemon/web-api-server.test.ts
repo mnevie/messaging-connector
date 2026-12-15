@@ -430,7 +430,7 @@ function buildMultipartBody(params: {
 }
 
 describe("ADR 008 Phase 4: Allowlisted Web API Server & Content-Free SSE (MNE-872)", () => {
-  it("enforces security headers on every response, rejects sibling *.mnevie.direct origins & CSRF failures, and enforces zero profile disclosure on unpaired browsers", async () => {
+  it("enforces security headers on every response, rejects sibling *.mnevie.net origins & CSRF failures, and enforces zero profile disclosure on unpaired browsers", async () => {
     const h = await createTestHarness({ mode: "family" });
     const alice = await h.profileStore.createProfile({
       displayName: "Alice Admin",
@@ -489,14 +489,14 @@ describe("ADR 008 Phase 4: Allowlisted Web API Server & Content-Free SSE (MNE-87
     });
     expect(unauthAdmin.status).toBe(401);
 
-    // 4. Sibling *.mnevie.direct Origin rejected on mutation with 403
+    // 4. Sibling *.mnevie.net Origin rejected on mutation with 403
     const siblingRes = await rawHttpRequest({
       port: h.port,
       method: "POST",
       path: "/api/v1/auth/login/start",
       headers: {
         Host: `127.0.0.1:${h.port}`,
-        Origin: "https://sibling-box.mnevie.direct:8443",
+        Origin: "https://sibling-box.mnevie.net:8443",
         "Content-Type": "application/json",
       },
       body: JSON.stringify({}),
