@@ -152,7 +152,7 @@ describe("Split Brain & Connector OS subprocess SIGKILL crash isolation", () => 
       expect(connectorPid1).toBeGreaterThan(0);
       expect(brainPid1).not.toBe(connectorPid1);
 
-      // Dual-destination delivery to both mnevie (spooled) and local-brain (Brain Vault)
+      // Delivery to local-brain (Brain Vault) with mnevie disabled in desktop_primary
       await runtime.connector.dispatchTestEvents("whatsapp", [
         makeSubprocessTestEvent("os-evt-1"),
       ]);
@@ -160,7 +160,7 @@ describe("Split Brain & Connector OS subprocess SIGKILL crash isolation", () => 
         const stats = await runtime.brain.getVaultStats();
         const ui = await runtime.connector.getUiState();
         const mnevieSlot = ui.outgoing.find((s) => s.manifest.id === "mnevie");
-        return stats.committedEvidenceCount === 1 && (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 1;
+        return stats.committedEvidenceCount === 1 && (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 0;
       });
 
       // 1. SIGKILL Connector OS process -> Brain OS process stays alive & uncorrupted

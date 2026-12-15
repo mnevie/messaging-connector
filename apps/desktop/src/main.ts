@@ -380,8 +380,8 @@ async function runDesktopElectronSmoke(
         const mnevieSlotNow = splitUiAfter.outgoing.find((s) => s.manifest.id === "mnevie");
         if (
           brainStatsAfter.committedEvidenceCount === 1 &&
-          mnevieSlotNow?.snapshot?.queuedEvents === 1 &&
-          mnevieRoute?.deliveredEvents === 1 &&
+          (mnevieSlotNow?.snapshot?.queuedEvents ?? 0) === 0 &&
+          (mnevieRoute?.deliveredEvents ?? 0) === 0 &&
           localBrainRoute?.deliveredEvents === 1
         ) {
           break;
@@ -391,13 +391,13 @@ async function runDesktopElectronSmoke(
 
       assert.equal(brainStatsAfter.committedEvidenceCount, 1);
       assert.equal(
-        splitUiAfter.outgoing.find((s) => s.manifest.id === "mnevie")?.snapshot?.queuedEvents,
-        1,
+        splitUiAfter.outgoing.find((s) => s.manifest.id === "mnevie")?.snapshot?.queuedEvents ?? 0,
+        0,
       );
       assert.equal(
         splitUiAfter.routes.find((r) => r.incomingId === "whatsapp" && r.outgoingId === "mnevie")
-          ?.deliveredEvents,
-        1,
+          ?.deliveredEvents ?? 0,
+        0,
       );
       assert.equal(
         splitUiAfter.routes.find(
@@ -847,17 +847,6 @@ async function startInteractiveDesktopConnector(): Promise<void> {
         return res.canceled ? null : (res.filePaths[0] ?? null);
       },
     },
-    brainMigrationBridge: {
-      importSnapshot: async (snapshot) => {
-        const res = await activeBrainHost.importLegacyCloudSnapshot(snapshot);
-        return res.proof;
-      },
-      setAuthorityMode: async (mode) => {
-        await activeBrainHost.setAuthorityMode(mode);
-        triggerBrainCloudSessionSync?.();
-      },
-      getVaultId: async () => (await activeBrainHost.getVaultLifecycleState()).vaultId,
-    },
     memoryExplorerBridge: {
       getAuthority: () => activeBrainHost.memoryExplorerGetAuthority(),
       browse: (input) => activeBrainHost.memoryExplorerBrowse(input),
@@ -928,7 +917,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
       .filter((s) => s.snapshot?.status === "connected")
       .map((s) => s.manifest.id)
       .sort();
-    const authorityMode = uiState.brainStatus?.authorityMode ?? "cloud_legacy";
+    const authorityMode = uiState.brainStatus?.authorityMode ?? "desktop_primary";
     const localMcpRunning = lastKnownLocalMcpRunning;
     const localMcpClientCount = lastKnownLocalMcpClientCount;
     const signature = [

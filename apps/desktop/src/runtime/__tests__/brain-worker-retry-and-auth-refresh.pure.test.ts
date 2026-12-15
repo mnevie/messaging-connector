@@ -208,7 +208,13 @@ describe("BrainWorker auth token refresh preservation, exponential backoff, and 
       dashboardBaseUrl: "https://app.mnevie.com",
       authToken: "token-v1",
     });
-    await host.setAuthorityMode("cloud_legacy", { shadowMode: true });
+    await host.setAuthorityMode("desktop_primary", { shadowMode: false });
+    await host.configureBrokerSession({
+      signedInUserId: "user-mnevie-806",
+      dashboardBaseUrl: "https://app.mnevie.com",
+      authToken: "token-v1",
+    });
+    await host.setLeaseMode("active_self", 10);
 
     await controller.captureWithAttachments({
       requestId: "req-julian-1",
@@ -241,6 +247,7 @@ describe("BrainWorker auth token refresh preservation, exponential backoff, and 
 
     // Step 1: Settle open buffer normally (live lane runs action extraction once).
     clockMs += 5 * 60_000;
+    await host.setLeaseMode("active_self", 10);
     await controller.flushShadowPipeline({
       sweepNowMs: clockMs,
       awaitBackground: true,
@@ -251,6 +258,7 @@ describe("BrainWorker auth token refresh preservation, exponential backoff, and 
     // Step 2: Close the already-settled buffer -> enqueues extract_closed_window.
     // Action pass is skipped (already assessed); memory extraction throws 502 -> schedules 5s retry.
     clockMs += 4 * 60 * 60_000;
+    await host.setLeaseMode("active_self", 10);
     await controller.flushShadowPipeline({
       sweepNowMs: clockMs,
       awaitBackground: true,
@@ -272,6 +280,7 @@ describe("BrainWorker auth token refresh preservation, exponential backoff, and 
     for (let attempt = 2; attempt <= DEFAULT_MAX_JOB_ATTEMPTS; attempt += 1) {
       const expectedDelayMs = Math.min(5_000 * 2 ** (attempt - 2), 300_000);
       clockMs += expectedDelayMs + 1_000;
+      await host.setLeaseMode("active_self", 10);
       await controller.flushShadowPipeline({
         sweepNowMs: clockMs,
         awaitBackground: true,
@@ -300,6 +309,7 @@ describe("BrainWorker auth token refresh preservation, exponential backoff, and 
 
     // After DEFAULT_MAX_JOB_ATTEMPTS failures, the job is dead-lettered and never runs again.
     clockMs += 1_000_000;
+    await host.setLeaseMode("active_self", 10);
     await controller.flushShadowPipeline({
       sweepNowMs: clockMs,
       awaitBackground: true,

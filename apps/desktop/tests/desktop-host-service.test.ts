@@ -378,7 +378,7 @@ describe("DesktopHostService", () => {
         expect.objectContaining({
           incomingId: "google-messages",
           outgoingId: "mnevie",
-          enabled: true,
+          enabled: false,
         }),
       );
       expect(state.routes).toContainEqual(

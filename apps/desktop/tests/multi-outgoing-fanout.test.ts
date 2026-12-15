@@ -24,6 +24,11 @@ import {
 import { InMemoryIngestionMockServer } from "@mnevie/ingestion-client/testing";
 import { INGESTION_SCOPES } from "@mnevie/ingestion-protocol";
 import mnevieOutgoingPlugin from "@mnevie/outgoing-mnevie";
+
+const testMneviePlugin = {
+  ...mnevieOutgoingPlugin,
+  manifest: { ...mnevieOutgoingPlugin.manifest, id: "ingest-sink" },
+};
 import { afterEach, describe, expect, it } from "vitest";
 import {
   getDestinationConfigSecretKey,
@@ -460,7 +465,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
       ],
       outgoing: [
         {
-          id: "mnevie",
+          id: "ingest-sink",
           package: "@mnevie/outgoing-mnevie",
           enabled: true,
           config: {
@@ -485,7 +490,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
         },
       ],
       routes: [
-        { incomingId: "google-messages", outgoingId: "mnevie", enabled: true },
+        { incomingId: "google-messages", outgoingId: "ingest-sink", enabled: true },
         { incomingId: "google-messages", outgoingId: "muse", enabled: true },
       ],
     };
@@ -498,7 +503,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
       secretStoreFactory: () => createInMemorySecretStore(),
       pluginOverrides: {
         "@mnevie/test-gmsg": createEmitterIncomingPlugin("google-messages", "Google Messages", emitters),
-        "@mnevie/outgoing-mnevie": mnevieOutgoingPlugin,
+        "@mnevie/outgoing-mnevie": testMneviePlugin,
         "@mnevie/test-muse": musePlugin,
       },
     });
@@ -514,7 +519,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
 
       // Mnevie MUST receive batch 1 immediately even though Muse is blocked
       await waitForCondition(() => {
-        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "ingest-sink");
         return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 1;
       });
       expect(museObs.delivered).toHaveLength(0);
@@ -534,7 +539,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
       ]);
 
       await waitForCondition(() => {
-        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "ingest-sink");
         return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 2 && museObs.delivered.length === 1;
       });
 
@@ -546,7 +551,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
         },
       ]);
 
-      const drainRes = await host.invokeAction("outgoing", "mnevie", "drain_now");
+      const drainRes = await host.invokeAction("outgoing", "ingest-sink", "drain_now");
       expect(drainRes.ok).toBe(true);
       expect(drainRes.data).toEqual({ drained: 2, quarantined: 0 });
       expect(server.getStoredEvents(installationId).map((e) => e.sourceEventId)).toEqual([
@@ -620,7 +625,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
       ],
       outgoing: [
         {
-          id: "mnevie",
+          id: "ingest-sink",
           package: "@mnevie/outgoing-mnevie",
           enabled: true,
           config: {
@@ -641,13 +646,13 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
         },
       ],
       routes: [
-        { incomingId: "google-messages", outgoingId: "mnevie", enabled: true },
+        { incomingId: "google-messages", outgoingId: "ingest-sink", enabled: true },
       ],
     };
 
     const pluginOverrides = {
       "@mnevie/test-gmsg": createEmitterIncomingPlugin("google-messages", "Google Messages", emitters),
-      "@mnevie/outgoing-mnevie": mnevieOutgoingPlugin,
+      "@mnevie/outgoing-mnevie": testMneviePlugin,
       "@mnevie/test-muse": createMuseReadySinkPlugin({ observation: museObs }),
     };
 
@@ -743,7 +748,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
       ]);
 
       await waitForCondition(() => {
-        const mnevieSlot = host1.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        const mnevieSlot = host1.getUiState().outgoing.find((s) => s.manifest.id === "ingest-sink");
         return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 1 && museObs.delivered.length === 1;
       });
 
@@ -755,7 +760,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
         },
       ]);
 
-      const drainRes = await host1.invokeAction("outgoing", "mnevie", "drain_now");
+      const drainRes = await host1.invokeAction("outgoing", "ingest-sink", "drain_now");
       expect(drainRes.ok).toBe(true);
       expect(server.getStoredEvents(installationId).map((e) => e.sourceEventId)).toEqual([
         "hotadd-evt-1",
@@ -840,7 +845,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
         ],
         outgoing: [
           {
-            id: "mnevie",
+            id: "ingest-sink",
             package: "@mnevie/outgoing-mnevie",
             enabled: true,
             config: {
@@ -864,14 +869,14 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
           },
         ],
         routes: [
-          { incomingId: "google-messages", outgoingId: "mnevie", enabled: true },
+          { incomingId: "google-messages", outgoingId: "ingest-sink", enabled: true },
           { incomingId: "google-messages", outgoingId: "muse", enabled: true },
         ],
       },
       secretStoreFactory: () => createInMemorySecretStore(),
       pluginOverrides: {
         "@mnevie/test-gmsg": createEmitterIncomingPlugin("google-messages", "Google Messages", emitters),
-        "@mnevie/outgoing-mnevie": mnevieOutgoingPlugin,
+        "@mnevie/outgoing-mnevie": testMneviePlugin,
         "@mnevie/test-muse": createMuseReadySinkPlugin({
           beforeIngest: async () => {
             await blockedMuseGate;
@@ -886,7 +891,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
     ]);
 
     await waitForCondition(() => {
-      const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+      const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "ingest-sink");
       return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 1;
     });
 

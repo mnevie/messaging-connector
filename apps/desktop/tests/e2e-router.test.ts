@@ -20,6 +20,11 @@ import {
 import { InMemoryIngestionMockServer } from "@mnevie/ingestion-client/testing";
 import { INGESTION_SCOPES } from "@mnevie/ingestion-protocol";
 import mnevieOutgoingPlugin from "@mnevie/outgoing-mnevie";
+
+const testMneviePlugin = {
+  ...mnevieOutgoingPlugin,
+  manifest: { ...mnevieOutgoingPlugin.manifest, id: "ingest-sink" },
+};
 import googleMessagesIncomingPlugin, {
   createGoogleMessagesWorkerController,
   createStubGoogleMessagesTransport,
@@ -191,7 +196,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       ],
       outgoing: [
         {
-          id: "mnevie",
+          id: "ingest-sink",
           package: "@mnevie/outgoing-mnevie",
           enabled: true,
           config: {
@@ -206,8 +211,8 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
         },
       ],
       routes: [
-        { incomingId: "apple-messages", outgoingId: "mnevie", enabled: true },
-        { incomingId: "whatsapp", outgoingId: "mnevie", enabled: true },
+        { incomingId: "apple-messages", outgoingId: "ingest-sink", enabled: true },
+        { incomingId: "whatsapp", outgoingId: "ingest-sink", enabled: true },
       ],
     };
 
@@ -220,17 +225,17 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       pluginOverrides: {
         "@mnevie/test-am": createEmitterIncomingPlugin("apple-messages", "Apple Messages", emitters),
         "@mnevie/test-wa": createEmitterIncomingPlugin("whatsapp", "WhatsApp", emitters),
-        "@mnevie/outgoing-mnevie": mnevieOutgoingPlugin,
+        "@mnevie/outgoing-mnevie": testMneviePlugin,
       },
     });
 
     try {
       // Per-source isolated stores created under outgoing/mnevie/sources/
       expect(
-        fs.existsSync(path.join(dir, "outgoing", "mnevie", "sources", "apple-messages", "connector.db")),
+        fs.existsSync(path.join(dir, "outgoing", "ingest-sink", "sources", "apple-messages", "connector.db")),
       ).toBe(true);
       expect(
-        fs.existsSync(path.join(dir, "outgoing", "mnevie", "sources", "whatsapp", "connector.db")),
+        fs.existsSync(path.join(dir, "outgoing", "ingest-sink", "sources", "whatsapp", "connector.db")),
       ).toBe(true);
 
       const unoptedReadSpy = vi.fn(async () =>
@@ -346,7 +351,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
 
       // Wait for ConnectorRouter to deliver batches into MnevieOutgoingInstance
       await waitForCondition(() => {
-        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "ingest-sink");
         return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 3;
       });
 
@@ -355,7 +360,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       expect(optedReadSpy).toHaveBeenCalledTimes(1);
 
       // Drain to InMemoryIngestionMockServer
-      const drainRes = await host.invokeAction("outgoing", "mnevie", "drain_now");
+      const drainRes = await host.invokeAction("outgoing", "ingest-sink", "drain_now");
       expect(drainRes.ok).toBe(true);
       expect(drainRes.data).toEqual({ drained: 3, quarantined: 0 });
 
@@ -391,7 +396,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
         },
       ]);
       await waitForCondition(() => {
-        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "ingest-sink");
         return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 1;
       });
 
@@ -412,11 +417,11 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       // Wait for Router delivery + T09 purge (message event purged; scrubbed tombstone remains spooled)
       await waitForCondition(() => {
         const routes = host.getUiState().routes;
-        const waRoute = routes.find((r) => r.incomingId === "whatsapp" && r.outgoingId === "mnevie");
+        const waRoute = routes.find((r) => r.incomingId === "whatsapp" && r.outgoingId === "ingest-sink");
         return (waRoute?.deliveredEvents ?? 0) >= 3;
       });
 
-      const purgeDrainRes = await host.invokeAction("outgoing", "mnevie", "drain_now");
+      const purgeDrainRes = await host.invokeAction("outgoing", "ingest-sink", "drain_now");
       expect(purgeDrainRes.ok).toBe(true);
       const storedIdsAfterPurge = server.getStoredEvents(installationId).map((e) => e.sourceEventId);
       expect(storedIdsAfterPurge).not.toContain("wa-msg-to-purge");
@@ -447,16 +452,16 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
         },
       ]);
       await waitForCondition(() => {
-        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "ingest-sink");
         return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 1;
       });
 
       server.advanceGeneration(installationId);
-      const staleDrain = await host.invokeAction("outgoing", "mnevie", "drain_now");
+      const staleDrain = await host.invokeAction("outgoing", "ingest-sink", "drain_now");
       expect(staleDrain.ok).toBe(true);
       expect(staleDrain.data).toEqual({ drained: 0, quarantined: 0 });
 
-      const displacedSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie")!;
+      const displacedSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "ingest-sink")!;
       expect(displacedSlot.snapshot?.status).toBe("takeover_displaced");
     } finally {
       await host.stop();
@@ -561,7 +566,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       ],
       outgoing: [
         {
-          id: "mnevie",
+          id: "ingest-sink",
           package: "@mnevie/outgoing-mnevie",
           enabled: true,
           config: {
@@ -578,7 +583,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       routes: [
         {
           incomingId: "google-messages",
-          outgoingId: "mnevie",
+          outgoingId: "ingest-sink",
           enabled: true,
         },
       ],
@@ -592,13 +597,13 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       secretStoreFactory: () => createInMemorySecretStore(),
       pluginOverrides: {
         "@mnevie/incoming-google-messages": googleMessagesIncomingPlugin,
-        "@mnevie/outgoing-mnevie": mnevieOutgoingPlugin,
+        "@mnevie/outgoing-mnevie": testMneviePlugin,
       },
     });
 
     try {
       expect(
-        fs.existsSync(path.join(dir, "outgoing", "mnevie", "sources", "google-messages", "connector.db")),
+        fs.existsSync(path.join(dir, "outgoing", "ingest-sink", "sources", "google-messages", "connector.db")),
       ).toBe(true);
 
       const pairAction = await host.invokeAction("incoming", "google-messages", "start_pairing");
@@ -665,11 +670,11 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
 
       // Wait for account.profile (2 from stub emitPaired + connected) + 2 conversations + 2 messages = 6 events
       await waitForCondition(() => {
-        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "ingest-sink");
         return (mnevieSlot?.snapshot?.queuedEvents ?? 0) >= 6;
       });
 
-      const drainRes = await host.invokeAction("outgoing", "mnevie", "drain_now");
+      const drainRes = await host.invokeAction("outgoing", "ingest-sink", "drain_now");
       expect(drainRes.ok).toBe(true);
       expect(drainRes.data).toEqual({ drained: 6, quarantined: 0 });
 
@@ -686,7 +691,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
 
       const routeStatus = host
         .getUiState()
-        .routes.find((r) => r.incomingId === "google-messages" && r.outgoingId === "mnevie");
+        .routes.find((r) => r.incomingId === "google-messages" && r.outgoingId === "ingest-sink");
       expect(routeStatus?.enabled).toBe(true);
       expect(routeStatus?.deliveredEvents).toBeGreaterThanOrEqual(3);
     } finally {
@@ -782,7 +787,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       ],
       outgoing: [
         {
-          id: "mnevie",
+          id: "ingest-sink",
           package: "@mnevie/outgoing-mnevie",
           enabled: true,
           config: {
@@ -803,9 +808,9 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
         },
       ],
       routes: [
-        { incomingId: "apple-messages", outgoingId: "mnevie", enabled: true },
+        { incomingId: "apple-messages", outgoingId: "ingest-sink", enabled: true },
         { incomingId: "apple-messages", outgoingId: "slow-sink", enabled: true },
-        { incomingId: "whatsapp", outgoingId: "mnevie", enabled: true },
+        { incomingId: "whatsapp", outgoingId: "ingest-sink", enabled: true },
         { incomingId: "whatsapp", outgoingId: "slow-sink", enabled: true },
       ],
     };
@@ -819,7 +824,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       pluginOverrides: {
         "@mnevie/test-am": createEmitterIncomingPlugin("apple-messages", "Apple Messages", emitters),
         "@mnevie/test-wa": createEmitterIncomingPlugin("whatsapp", "WhatsApp", emitters),
-        "@mnevie/outgoing-mnevie": mnevieOutgoingPlugin,
+        "@mnevie/outgoing-mnevie": testMneviePlugin,
         "@mnevie/test-slow-sink": slowSinkPlugin,
       },
     });
@@ -898,13 +903,13 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
 
       // mnevie receives all 3 events immediately with zero delay while slow-sink is still blocked!
       await waitForCondition(() => {
-        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "ingest-sink");
         return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 3;
       });
 
       const midRoutes = host.getUiState().routes;
       expect(
-        midRoutes.find((r) => r.incomingId === "apple-messages" && r.outgoingId === "mnevie"),
+        midRoutes.find((r) => r.incomingId === "apple-messages" && r.outgoingId === "ingest-sink"),
       ).toMatchObject({
         enabled: true,
         queuedEvents: 0,
@@ -913,7 +918,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
         lastError: null,
       });
       expect(
-        midRoutes.find((r) => r.incomingId === "whatsapp" && r.outgoingId === "mnevie"),
+        midRoutes.find((r) => r.incomingId === "whatsapp" && r.outgoingId === "ingest-sink"),
       ).toMatchObject({
         enabled: true,
         queuedEvents: 0,
@@ -949,7 +954,7 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       ).toBe(true);
 
       // Drain mnevie -> verify all 3 events reached mock server while slow-sink is still blocked
-      const drainRes = await host.invokeAction("outgoing", "mnevie", "drain_now");
+      const drainRes = await host.invokeAction("outgoing", "ingest-sink", "drain_now");
       expect(drainRes.ok).toBe(true);
       expect(drainRes.data).toEqual({ drained: 3, quarantined: 0 });
 

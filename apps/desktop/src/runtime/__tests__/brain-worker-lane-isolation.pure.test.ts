@@ -240,7 +240,13 @@ describe("brain-worker live vs background lane isolation & lease TTL (MNE-761)",
       shadowParityEnabled: true,
       useSqliteVault: false,
     });
-    await host.setAuthorityMode("cloud_legacy", { shadowMode: true });
+    await host.setAuthorityMode("desktop_primary", { shadowMode: false });
+    await host.configureBrokerSession({
+      signedInUserId: "user-lane-isolation-1",
+      dashboardBaseUrl: "https://mnevie.test",
+      authToken: "tok-lane-1",
+    });
+    await host.setLeaseMode("active_self", 1);
 
     // 1. Enqueue and start a slow backfill closed-window extraction job
     const backfillOccurredIso = new Date(clockMs - 3 * 24 * 60 * 60 * 1000).toISOString();
@@ -492,7 +498,13 @@ describe("brain-worker live vs background lane isolation & lease TTL (MNE-761)",
       shadowParityEnabled: true,
       useSqliteVault: false,
     });
-    await host.setAuthorityMode("cloud_legacy", { shadowMode: true });
+    await host.setAuthorityMode("desktop_primary", { shadowMode: false });
+    await host.configureBrokerSession({
+      signedInUserId: "user-lane-isolation-1",
+      dashboardBaseUrl: "https://mnevie.test",
+      authToken: "tok-lane-1",
+    });
+    await host.setLeaseMode("active_self", 1);
 
     // 1. Enqueue and start a slow LIVE (non-backfill) extract_closed_window job
     await controller.captureWithAttachments({
