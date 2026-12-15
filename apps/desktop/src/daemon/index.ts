@@ -10,3 +10,4 @@ export * from "./session-manager.js";
 export * from "./local-os-auth.js";
 export * from "./admin-governance.js";
 export * from "./daemon-local-mcp.js";
+export * from "./web-api-server.js";

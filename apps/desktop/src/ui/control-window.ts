@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ConnectorDirection, ConnectorSnapshot } from "@mnevie/connector-core/ui";
-import { BrowserWindow, WebContentsView, ipcMain, shell } from "electron";
+import { BrowserWindow, WebContentsView, ipcMain, session as electronSession, shell } from "electron";
 import type { DesktopHostServiceHandle } from "../runtime/desktop-host-service.js";
 import {
   DESKTOP_APP_CAPABILITIES,
@@ -46,6 +46,182 @@ export const ORGANIZER_VIEW_WEB_PREFERENCES = {
   allowRunningInsecureContent: false,
   partition: "persist:mnevie-organizer",
 } as const;
+
+export const ORGANIZER_PARTITION_PREFIX = "persist:mnevie-organizer-";
+
+/**
+ * Returns the strictly profile-isolated Electron session partition name:
+ * `persist:mnevie-organizer-<profileId>` (ADR 008 MNE-873).
+ */
+export function getOrganizerPartitionForProfile(profileId: string): string {
+  const safe = profileId.trim();
+  if (!safe || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(safe)) {
+    throw new TypeError(
+      `Invalid profileId for Organizer partition: "${profileId}".`,
+    );
+  }
+  return `${ORGANIZER_PARTITION_PREFIX}${safe}`;
+}
+
+export function buildOrganizerWebPreferencesForProfile(
+  profileId: string,
+  preloadPath?: string,
+): {
+  contextIsolation: true;
+  nodeIntegration: false;
+  sandbox: true;
+  webviewTag: false;
+  allowRunningInsecureContent: false;
+  partition: string;
+  preload?: string;
+} {
+  return {
+    ...ORGANIZER_VIEW_WEB_PREFERENCES,
+    partition: getOrganizerPartitionForProfile(profileId),
+    ...(preloadPath ? { preload: preloadPath } : {}),
+  };
+}
+
+export interface OrganizerSubjectVerificationResult {
+  matches: boolean;
+  observedSubject: string | null;
+  reason?: string;
+}
+
+export interface PerProfileOrganizerPartitionManagerOptions {
+  destroyCurrentView: () => void;
+  clearPartitionStorage?: (partition: string) => Promise<void> | void;
+  verifyCloudSubject?: (params: {
+    profileId: string;
+    partition: string;
+    expectedBoundUserId: string;
+  }) => Promise<OrganizerSubjectVerificationResult> | OrganizerSubjectVerificationResult;
+}
+
+/**
+ * Coordinates per-profile Organizer `WebContentsView` isolation (ADR 008, MNE-873):
+ * - Isolates cookies/storage under `persist:mnevie-organizer-<profileId>`.
+ * - Destroys the active `WebContentsView` immediately on profile lock or switch.
+ * - Verifies signed-in cloud subject before displaying the view again.
+ * - Clears partition storage immediately on unlink, subject mismatch, or deletion.
+ */
+export class PerProfileOrganizerPartitionManager {
+  private readonly destroyCurrentView: () => void;
+  private readonly clearPartitionStorage: (partition: string) => Promise<void> | void;
+  private readonly verifyCloudSubject?: PerProfileOrganizerPartitionManagerOptions["verifyCloudSubject"];
+
+  private activeProfileId: string | null = null;
+  private activeBoundUserId: string | null = null;
+  private subjectVerifiedForProfileId: string | null = null;
+
+  constructor(options: PerProfileOrganizerPartitionManagerOptions) {
+    this.destroyCurrentView = options.destroyCurrentView;
+    this.clearPartitionStorage =
+      options.clearPartitionStorage ??
+      (async (partition: string) => {
+        if (typeof electronSession?.fromPartition === "function") {
+          const ses = electronSession.fromPartition(partition);
+          await ses.clearStorageData();
+          await ses.clearCache();
+        }
+      });
+    this.verifyCloudSubject = options.verifyCloudSubject;
+  }
+
+  getActiveProfileId(): string | null {
+    return this.activeProfileId;
+  }
+
+  getActiveBoundUserId(): string | null {
+    return this.activeBoundUserId;
+  }
+
+  getActivePartition(): string | null {
+    return this.activeProfileId ? getOrganizerPartitionForProfile(this.activeProfileId) : null;
+  }
+
+  isSubjectVerifiedForActiveProfile(): boolean {
+    return (
+      this.activeProfileId !== null && this.subjectVerifiedForProfileId === this.activeProfileId
+    );
+  }
+
+  /**
+   * Immediately destroys any mounted Organizer WebContentsView when a profile
+   * locks or switches so the previous member's DOM/cookies never linger.
+   */
+  onProfileLockedOrSwitched(): void {
+    this.subjectVerifiedForProfileId = null;
+    this.activeProfileId = null;
+    this.activeBoundUserId = null;
+    this.destroyCurrentView();
+  }
+
+  setActiveProfile(profileId: string, boundUserId: string | null): string {
+    const partition = getOrganizerPartitionForProfile(profileId);
+    if (this.activeProfileId && this.activeProfileId !== profileId) {
+      this.destroyCurrentView();
+    }
+    this.activeProfileId = profileId;
+    this.activeBoundUserId = boundUserId?.trim() || null;
+    this.subjectVerifiedForProfileId = null;
+    return partition;
+  }
+
+  /**
+   * Verifies that the Organizer partition's signed-in cloud subject matches the
+   * profile's bound canonical user before allowing the view to become visible.
+   * On mismatch, immediately clears the partition storage and destroys the view!
+   */
+  async verifyBeforeShowing(profileId: string, expectedBoundUserId: string | null): Promise<{
+    allowed: boolean;
+    partition: string;
+    clearedOnMismatch: boolean;
+    reason?: string;
+  }> {
+    const partition = getOrganizerPartitionForProfile(profileId);
+    const normalizedExpected = expectedBoundUserId?.trim() || null;
+    if (!normalizedExpected || !this.verifyCloudSubject) {
+      this.subjectVerifiedForProfileId = profileId;
+      return { allowed: true, partition, clearedOnMismatch: false };
+    }
+
+    const res = await this.verifyCloudSubject({
+      profileId,
+      partition,
+      expectedBoundUserId: normalizedExpected,
+    });
+    if (!res.matches) {
+      this.subjectVerifiedForProfileId = null;
+      this.destroyCurrentView();
+      await this.clearPartitionStorage(partition);
+      return {
+        allowed: false,
+        partition,
+        clearedOnMismatch: true,
+        reason:
+          res.reason ??
+          "Signed-in cloud Organizer account does not match this profile; partition storage cleared.",
+      };
+    }
+
+    this.subjectVerifiedForProfileId = profileId;
+    return { allowed: true, partition, clearedOnMismatch: false };
+  }
+
+  /**
+   * Clears all storage & cache in `persist:mnevie-organizer-<profileId>` on
+   * profile unlink, subject mismatch, or profile deletion.
+   */
+  async clearPartitionForProfile(profileId: string): Promise<string> {
+    const partition = getOrganizerPartitionForProfile(profileId);
+    if (this.activeProfileId === profileId) {
+      this.onProfileLockedOrSwitched();
+    }
+    await this.clearPartitionStorage(partition);
+    return partition;
+  }
+}
 
 const TRUSTED_ORGANIZER_OAUTH_HOSTS = new Set([
   "accounts.google.com",
@@ -150,6 +326,9 @@ export interface IpcMainLike {
 
 export interface ControlWindowController {
   open(view?: DesktopNavView): Promise<void>;
+  lockOrSwitchProfile?(): void;
+  switchActiveProfile?(profileId: string, boundUserId: string | null): Promise<string>;
+  clearProfileOrganizerPartition?(profileId: string): Promise<string>;
   prepareForQuit(): void;
   closeForQuit(): void;
   dispose(): void;
@@ -1329,6 +1508,10 @@ export function createControlWindowController(
   service: DesktopHostServiceHandle,
   options?: {
     organizerBaseUrl?: string | null;
+    profileId?: string;
+    boundUserId?: string | null;
+    verifyOrganizerCloudSubject?: PerProfileOrganizerPartitionManagerOptions["verifyCloudSubject"];
+    clearOrganizerPartitionStorage?: PerProfileOrganizerPartitionManagerOptions["clearPartitionStorage"];
     ipc?: IpcMainLike;
     windowFactory?: (
       webPreferences: Electron.BrowserWindowConstructorOptions["webPreferences"],
@@ -1349,7 +1532,37 @@ export function createControlWindowController(
   let win: BrowserWindowLike | null = null;
   let organizerView: WebContentsView | null = null;
   let quitting = false;
+  let activeProfileId = options?.profileId ?? "default";
+  let activeBoundUserId = options?.boundUserId ?? null;
   const onWindowFocus = createWindowFocusContactsProbe(service, { now: options?.now });
+
+  const destroyOrganizerViewOnly = (): void => {
+    if (!organizerView) {
+      return;
+    }
+    const rawWin = win as unknown as BrowserWindow | null;
+    try {
+      if (rawWin && typeof rawWin.off === "function") {
+        rawWin.off("resize", syncOrganizerViewBounds);
+      }
+      if (rawWin && typeof rawWin.contentView?.removeChildView === "function") {
+        rawWin.contentView.removeChildView(organizerView);
+      }
+      const viewContents = organizerView.webContents as unknown as { close?: () => void };
+      viewContents?.close?.();
+    } catch {
+      // Best-effort cleanup of embedded WebContentsView.
+    }
+    organizerView = null;
+    workspaceState.organizer.status = "idle";
+  };
+
+  const partitionManager = new PerProfileOrganizerPartitionManager({
+    destroyCurrentView: destroyOrganizerViewOnly,
+    clearPartitionStorage: options?.clearOrganizerPartitionStorage,
+    verifyCloudSubject: options?.verifyOrganizerCloudSubject,
+  });
+  partitionManager.setActiveProfile(activeProfileId, activeBoundUserId);
 
   const workspaceState: WorkspaceState = {
     activeTab: "organizer",
@@ -1542,10 +1755,10 @@ export function createControlWindowController(
       const rawWin = win as unknown as BrowserWindow;
       if (typeof rawWin.contentView?.addChildView === "function") {
         organizerView = new WebContentsView({
-          webPreferences: {
-            ...ORGANIZER_VIEW_WEB_PREFERENCES,
-            preload: organizerPreloadPath,
-          },
+          webPreferences: buildOrganizerWebPreferencesForProfile(
+            activeProfileId,
+            organizerPreloadPath,
+          ),
         });
         rawWin.contentView.addChildView(organizerView);
         syncOrganizerViewBounds();
@@ -1576,10 +1789,27 @@ export function createControlWindowController(
         });
 
         organizerView.webContents.on("did-finish-load", () => {
-          workspaceState.organizer.status = "ready";
-          workspaceState.organizer.errorDescription = null;
-          syncOrganizerVisibility();
-          broadcastWorkspaceState();
+          void partitionManager
+            .verifyBeforeShowing(activeProfileId, activeBoundUserId)
+            .then((verification) => {
+              if (!verification.allowed) {
+                workspaceState.organizer.status = "offline";
+                workspaceState.organizer.errorDescription =
+                  verification.reason ?? "Cloud Organizer account mismatch.";
+              } else {
+                workspaceState.organizer.status = "ready";
+                workspaceState.organizer.errorDescription = null;
+              }
+              syncOrganizerVisibility();
+              broadcastWorkspaceState();
+            })
+            .catch(() => {
+              workspaceState.organizer.status = "offline";
+              workspaceState.organizer.errorDescription =
+                "Failed to verify Organizer account binding.";
+              syncOrganizerVisibility();
+              broadcastWorkspaceState();
+            });
         });
 
         organizerView.webContents.on(
@@ -1626,23 +1856,7 @@ export function createControlWindowController(
   };
 
   const cleanupOrganizerView = (): void => {
-    if (!organizerView) {
-      return;
-    }
-    const rawWin = win as unknown as BrowserWindow | null;
-    try {
-      if (rawWin && typeof rawWin.off === "function") {
-        rawWin.off("resize", syncOrganizerViewBounds);
-      }
-      if (rawWin && typeof rawWin.contentView?.removeChildView === "function") {
-        rawWin.contentView.removeChildView(organizerView);
-      }
-      const viewContents = organizerView.webContents as unknown as { close?: () => void };
-      viewContents?.close?.();
-    } catch {
-      // Best-effort cleanup of embedded WebContentsView.
-    }
-    organizerView = null;
+    destroyOrganizerViewOnly();
   };
 
   const closeForQuit = (): void => {
@@ -1655,6 +1869,20 @@ export function createControlWindowController(
 
   return {
     open,
+    lockOrSwitchProfile: () => {
+      partitionManager.onProfileLockedOrSwitched();
+      broadcastWorkspaceState();
+    },
+    switchActiveProfile: async (profileId: string, boundUserId: string | null) => {
+      activeProfileId = profileId;
+      activeBoundUserId = boundUserId;
+      const partition = partitionManager.setActiveProfile(profileId, boundUserId);
+      broadcastWorkspaceState();
+      return partition;
+    },
+    clearProfileOrganizerPartition: async (profileId: string) => {
+      return await partitionManager.clearPartitionForProfile(profileId);
+    },
     prepareForQuit: () => {
       quitting = true;
     },

@@ -18,8 +18,10 @@ import {
 } from "./profile-store.js";
 import {
   DaemonSessionManager,
+  SessionAuthError,
   UiCloudAuthCoordinator,
   computeOperationDigest,
+  type VerifiedUiProofResult,
 } from "./session-manager.js";
 
 export class AdminGovernanceError extends Error {
@@ -435,9 +437,71 @@ export class AdminGovernanceManager {
   // Invitations (Single-Use, Expiring, Atomic 10-Slot Reservation)
   // --------------------------------------------------------------------------
 
+  private async verifyStepUpForOperation(params: {
+    stepUpProofToken?: string;
+    verifiedStepUpProof?: VerifiedUiProofResult;
+    expectedBoundUserId?: string;
+    expectedTargetProfileId?: string;
+    expectedOperationDigest: string;
+  }): Promise<void> {
+    if (params.stepUpProofToken) {
+      await this.cloudAuth.verifyAndConsumeSignedProof({
+        proofToken: params.stepUpProofToken,
+        expectedPurpose: "ui_step_up",
+        expectedBoundUserId: params.expectedBoundUserId,
+        expectedTargetProfileId: params.expectedTargetProfileId,
+        expectedOperationDigest: params.expectedOperationDigest,
+      });
+      return;
+    }
+    const verified = params.verifiedStepUpProof;
+    if (!verified) {
+      throw new SessionAuthError(
+        "step_up_required",
+        "Fresh Mnevie Cloud step-up authentication proof is required for this operation.",
+        401,
+      );
+    }
+    if (verified.purpose !== "ui_step_up") {
+      throw new SessionAuthError(
+        "proof_purpose_mismatch",
+        `Verified proof purpose "${verified.purpose}" cannot be used for "ui_step_up".`,
+        403,
+      );
+    }
+    if (Date.parse(verified.expiresAtIso) <= this.now()) {
+      throw new SessionAuthError("proof_expired", "Step-up proof has expired.", 401);
+    }
+    if (params.expectedBoundUserId && verified.canonicalUserId !== params.expectedBoundUserId) {
+      throw new SessionAuthError(
+        "proof_user_mismatch",
+        "Authenticated Mnevie account does not match actor profile.",
+        403,
+      );
+    }
+    if (
+      params.expectedTargetProfileId &&
+      verified.targetProfileId !== params.expectedTargetProfileId
+    ) {
+      throw new SessionAuthError(
+        "proof_target_profile_mismatch",
+        "Step-up proof is not bound to the exact target profile.",
+        403,
+      );
+    }
+    if (verified.operationDigest !== params.expectedOperationDigest) {
+      throw new SessionAuthError(
+        "proof_operation_mismatch",
+        "Step-up proof operation digest does not match the requested operation.",
+        403,
+      );
+    }
+  }
+
   async createInvitation(params: {
     actorProfileId: string;
-    stepUpProofToken: string;
+    stepUpProofToken?: string;
+    verifiedStepUpProof?: VerifiedUiProofResult;
     role?: ProfileRole;
     ttlMs?: number;
   }): Promise<IssuedInvitation> {
@@ -446,9 +510,9 @@ export class AdminGovernanceManager {
 
     const role: ProfileRole = params.role ?? "member";
     const operationDigest = computeOperationDigest("invite_member", { role });
-    await this.cloudAuth.verifyAndConsumeSignedProof({
-      proofToken: params.stepUpProofToken,
-      expectedPurpose: "ui_step_up",
+    await this.verifyStepUpForOperation({
+      stepUpProofToken: params.stepUpProofToken,
+      verifiedStepUpProof: params.verifiedStepUpProof,
       expectedBoundUserId: actor.boundUserId ?? undefined,
       expectedOperationDigest: operationDigest,
     });
@@ -614,7 +678,8 @@ export class AdminGovernanceManager {
   async initiateAdminRoleTransfer(params: {
     actorProfileId: string;
     targetMemberProfileId: string;
-    stepUpProofToken: string;
+    stepUpProofToken?: string;
+    verifiedStepUpProof?: VerifiedUiProofResult;
     ttlMs?: number;
   }): Promise<{ transferId: string; acceptanceToken: string; expiresAtIso: string }> {
     const actor = this.requireProfile(params.actorProfileId);
@@ -642,9 +707,9 @@ export class AdminGovernanceManager {
     const opDigest = computeOperationDigest("transfer_admin", {
       targetProfileId: target.profileId,
     });
-    await this.cloudAuth.verifyAndConsumeSignedProof({
-      proofToken: params.stepUpProofToken,
-      expectedPurpose: "ui_step_up",
+    await this.verifyStepUpForOperation({
+      stepUpProofToken: params.stepUpProofToken,
+      verifiedStepUpProof: params.verifiedStepUpProof,
       expectedBoundUserId: actor.boundUserId ?? undefined,
       expectedTargetProfileId: target.profileId,
       expectedOperationDigest: opDigest,
@@ -846,7 +911,8 @@ export class AdminGovernanceManager {
   async removeProfileImmediately(params: {
     actorProfileId: string;
     targetProfileId: string;
-    stepUpProofToken: string;
+    stepUpProofToken?: string;
+    verifiedStepUpProof?: VerifiedUiProofResult;
     typedProfileNameConfirmation: string;
     /** Optional crash injection hook for verifying startup crash-recovery resumption. */
     onAfterMarkerCommitted?: () => void;
@@ -883,9 +949,9 @@ export class AdminGovernanceManager {
       targetProfileId: target.profileId,
       displayName: target.displayName,
     });
-    await this.cloudAuth.verifyAndConsumeSignedProof({
-      proofToken: params.stepUpProofToken,
-      expectedPurpose: "ui_step_up",
+    await this.verifyStepUpForOperation({
+      stepUpProofToken: params.stepUpProofToken,
+      verifiedStepUpProof: params.verifiedStepUpProof,
       expectedBoundUserId: actor.boundUserId ?? undefined,
       expectedTargetProfileId: target.profileId,
       expectedOperationDigest: operationDigest,

@@ -31,6 +31,24 @@ import {
 } from "./ipc-types.js";
 import { createMemoryExplorerViewController } from "./memory-explorer-view.js";
 import { renderOpenExportAndCloudBackupCards } from "./vault-backup-view.js";
+import {
+  DaemonWebBridge,
+  type WebDeviceAuthStartResponse,
+  type WebStagedRestoreResponse,
+} from "./web-bridge.js";
+import {
+  buildOverviewHealthSummaryModel,
+  buildRoleScopedDiagnosticsModel,
+  createBrowserHouseholdController,
+  renderAuthLandingOrPickerView,
+  renderBrowserOrganizerHandoffCard,
+  renderHouseholdSourcesCard,
+  renderOnboardingModeSetupCard,
+  renderOverviewHealthSummaryCard,
+  renderProfileSessionHeaderControls,
+  renderStreamingVaultBackupsCard,
+  renderUpdatesAndDiagnosticsPanel,
+} from "./household-views.js";
 
 declare global {
   interface Window {
@@ -1667,6 +1685,27 @@ function renderOverviewView(state: AppUiState): DocumentFragment {
   if (state.brainStatus) {
     frag.appendChild(renderBrainRuntimeCard(state.brainStatus));
   }
+
+  // Concise Overview health summary card with direct link to Updates & Diagnostics (MNE-874)
+  const healthSummaryCard = document.createElement("div");
+  healthSummaryCard.className = "card";
+  healthSummaryCard.dataset["viewSection"] = "overview-health-link";
+  const hh = document.createElement("div");
+  hh.className = "card-header";
+  const hh2 = document.createElement("h2");
+  hh2.textContent = "Updates & Diagnostics";
+  const hBtn = document.createElement("button");
+  hBtn.type = "button";
+  hBtn.className = "btn";
+  hBtn.textContent = "Open Updates & Diagnostics →";
+  hBtn.dataset["focusKey"] = "ov:open-updates-diagnostics";
+  hBtn.addEventListener("click", () => navigateTo({ kind: "diagnostics" }));
+  hh.append(hh2, hBtn);
+  const hSub = document.createElement("div");
+  hSub.className = "sub";
+  hSub.textContent = `App v${state.appVersion} · Updater: ${state.updaterStatus.state}${state.brainStatus?.lowDiskSpace ? " · Low disk space warning" : ""}`;
+  healthSummaryCard.append(hh, hSub);
+  frag.appendChild(healthSummaryCard);
 
   return frag;
 }
@@ -5630,23 +5669,284 @@ function initWorkspaceChromeEvents(): void {
   }
 }
 
-bridge.onStateChanged((nextState) => {
-  render(nextState);
-  renderWorkspaceChrome();
-});
-bridge.onNavigateView((view) => {
-  navigateTo(view);
-});
-bridge.workspace?.onStateChanged((ws) => {
-  currentWorkspaceState = ws;
-  renderWorkspaceChrome();
-});
-initWorkspaceChromeEvents();
-void bridge.workspace?.getState().then((ws) => {
-  currentWorkspaceState = ws;
-  renderWorkspaceChrome();
-}).catch(() => {});
-void bridge.getState().then((s) => {
-  render(s);
-  renderWorkspaceChrome();
-}).catch(() => {});
+function bootBrowserHouseholdMode(): void {
+  const webBridge = new DaemonWebBridge();
+  const viewHost = document.getElementById("view-host");
+  const navList = document.getElementById("nav-list");
+  const sessionControlsHost = document.getElementById("household-session-controls");
+  const brainShell = document.getElementById("brain-app-shell");
+  brainShell?.classList.remove("hidden");
+
+  let selectedMode: "single_user" | "family" = "single_user";
+  let pendingDeviceAuth: WebDeviceAuthStartResponse | null = null;
+  let stagedRestore: WebStagedRestoreResponse | null = null;
+  let activeBrowserSection: "overview" | "sources" | "backups" | "organizer" | "diagnostics" =
+    "overview";
+
+  const clearPrivateDom = (): void => {
+    pendingDeviceAuth = null;
+    stagedRestore = null;
+    if (sessionControlsHost) {
+      sessionControlsHost.replaceChildren();
+      sessionControlsHost.classList.add("hidden");
+    }
+    if (viewHost) {
+      viewHost.replaceChildren();
+    }
+  };
+
+  const renderBrowserUi = async (): Promise<void> => {
+    if (!viewHost) return;
+    const data = await controller.refreshAll();
+    const { authStatus, meState, adminDiagnostics, organizerHandoff } = data;
+
+    if (authStatus.setupState === "unclaimed") {
+      clearPrivateDom();
+      const card = renderOnboardingModeSetupCard({
+        selectedMode,
+        onModeChange: (m) => {
+          selectedMode = m;
+        },
+        onClaimSubmit: (input) => {
+          void webBridge
+            .claimLan(input)
+            .then(() => renderBrowserUi())
+            .catch(reportAsyncUiError);
+        },
+      });
+      viewHost.replaceChildren(card);
+      return;
+    }
+
+    if (!authStatus.session || !meState) {
+      if (sessionControlsHost) {
+        sessionControlsHost.replaceChildren();
+        sessionControlsHost.classList.add("hidden");
+      }
+      const frag = renderAuthLandingOrPickerView({
+        authStatus,
+        pendingDeviceAuth,
+        onStartSignIn: (profileId) => {
+          void webBridge
+            .startLogin({ profileId })
+            .then((started) => {
+              pendingDeviceAuth = started;
+              return renderBrowserUi();
+            })
+            .catch(reportAsyncUiError);
+        },
+        onCompleteSignInPoll: () => {
+          if (!pendingDeviceAuth) return;
+          void webBridge
+            .pollLogin({
+              flowId: pendingDeviceAuth.flowId,
+              browserChallenge: pendingDeviceAuth.browserChallenge,
+              rememberBrowser: true,
+            })
+            .then(() => {
+              pendingDeviceAuth = null;
+              return renderBrowserUi();
+            })
+            .catch(reportAsyncUiError);
+        },
+        onRedeemInvitation: ({ inviteToken, displayName }) => {
+          void webBridge
+            .startInvitationEnroll()
+            .then((started) =>
+              webBridge.redeemInvitation({
+                inviteToken,
+                displayName,
+                enrollFlowId: started.flowId,
+                browserChallenge: started.browserChallenge,
+              }),
+            )
+            .then(() => renderBrowserUi())
+            .catch(reportAsyncUiError);
+        },
+      });
+      viewHost.replaceChildren(frag);
+      return;
+    }
+
+    if (sessionControlsHost) {
+      const controls = renderProfileSessionHeaderControls({
+        displayName: meState.profile.displayName,
+        role: meState.profile.role,
+        onLock: () => {
+          clearPrivateDom();
+          void webBridge
+            .lock()
+            .then(() => renderBrowserUi())
+            .catch(reportAsyncUiError);
+        },
+        onSwitchProfile: () => {
+          clearPrivateDom();
+          void webBridge
+            .switchProfile()
+            .then(() => renderBrowserUi())
+            .catch(reportAsyncUiError);
+        },
+      });
+      sessionControlsHost.replaceChildren(controls);
+      sessionControlsHost.classList.remove("hidden");
+    }
+
+    if (navList) {
+      const navFrag = document.createDocumentFragment();
+      const tabs: Array<{ id: typeof activeBrowserSection; label: string }> = [
+        { id: "overview", label: "Overview" },
+        { id: "sources", label: "Sources" },
+        { id: "backups", label: "Backups" },
+        { id: "organizer", label: "Organizer" },
+        { id: "diagnostics", label: "Updates & Diagnostics" },
+      ];
+      for (const tab of tabs) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = activeBrowserSection === tab.id ? "nav-item active" : "nav-item";
+        b.textContent = tab.label;
+        b.addEventListener("click", () => {
+          activeBrowserSection = tab.id;
+          void renderBrowserUi();
+        });
+        navFrag.appendChild(b);
+      }
+      navList.replaceChildren(navFrag);
+    }
+
+    const frag = document.createDocumentFragment();
+    if (activeBrowserSection === "overview") {
+      const summaryModel = buildOverviewHealthSummaryModel({ health: meState.health });
+      frag.appendChild(
+        renderOverviewHealthSummaryCard({
+          model: summaryModel,
+          onOpenUpdatesDiagnostics: () => {
+            activeBrowserSection = "diagnostics";
+            void renderBrowserUi();
+          },
+        }),
+      );
+    } else if (activeBrowserSection === "sources") {
+      frag.appendChild(
+        renderHouseholdSourcesCard({
+          connectors: meState.connectors,
+          onConnectorAction: (connectorId, action, payload) => {
+            void webBridge
+              .executeConnectorAction(connectorId, action, payload)
+              .then(() => renderBrowserUi())
+              .catch(reportAsyncUiError);
+          },
+        }),
+      );
+    } else if (activeBrowserSection === "backups") {
+      frag.appendChild(
+        renderStreamingVaultBackupsCard({
+          stagedRestore,
+          onExportEncrypted: (password) => {
+            void webBridge
+              .prepareVaultExport({ password })
+              .then((res) => {
+                if (typeof window.open === "function") {
+                  window.open(webBridge.getVaultExportDownloadUrl(res.exportHandle), "_blank", "noopener");
+                }
+              })
+              .catch(reportAsyncUiError);
+          },
+          onStageRestore: (file, filename, password) => {
+            void webBridge
+              .stageVaultRestore(file, filename, password)
+              .then((res) => {
+                stagedRestore = res;
+                return renderBrowserUi();
+              })
+              .catch(reportAsyncUiError);
+          },
+          onCommitRestore: (input) => {
+            void webBridge
+              .commitVaultRestore(input)
+              .then(() => {
+                stagedRestore = null;
+                return renderBrowserUi();
+              })
+              .catch(reportAsyncUiError);
+          },
+        }),
+      );
+    } else if (activeBrowserSection === "organizer" && organizerHandoff) {
+      frag.appendChild(renderBrowserOrganizerHandoffCard(organizerHandoff));
+    } else if (activeBrowserSection === "diagnostics") {
+      const diagModel = buildRoleScopedDiagnosticsModel({
+        role: meState.profile.role,
+        ownHealth: meState.health,
+        ownProfile: meState.profile,
+        adminDiagnostics,
+      });
+      frag.appendChild(
+        renderUpdatesAndDiagnosticsPanel({
+          model: diagModel,
+          exportUrl:
+            meState.profile.role === "admin"
+              ? webBridge.getAdminDiagnosticsExportUrl()
+              : webBridge.getMeDiagnosticsExportUrl(),
+          onStopProfile:
+            meState.profile.role === "admin"
+              ? (pid) => {
+                  void webBridge.adminStopProfile(pid).then(() => renderBrowserUi()).catch(reportAsyncUiError);
+                }
+              : undefined,
+          onRestartProfile:
+            meState.profile.role === "admin"
+              ? (pid) => {
+                  void webBridge.adminRestartProfile(pid).then(() => renderBrowserUi()).catch(reportAsyncUiError);
+                }
+              : undefined,
+        }),
+      );
+    }
+    viewHost.replaceChildren(frag);
+  };
+
+  const controller = createBrowserHouseholdController({
+    bridge: webBridge,
+    callbacks: {
+      onNavigateDiagnostics: () => {
+        activeBrowserSection = "diagnostics";
+        void renderBrowserUi();
+      },
+      onSessionCleared: () => {
+        clearPrivateDom();
+        void renderBrowserUi();
+      },
+      onRefreshRequested: () => {
+        void renderBrowserUi();
+      },
+    },
+  });
+
+  void renderBrowserUi().catch(reportAsyncUiError);
+}
+
+if (bridge) {
+  bridge.onStateChanged((nextState) => {
+    render(nextState);
+    renderWorkspaceChrome();
+  });
+  bridge.onNavigateView((view) => {
+    navigateTo(view);
+  });
+  bridge.workspace?.onStateChanged((ws) => {
+    currentWorkspaceState = ws;
+    renderWorkspaceChrome();
+  });
+  initWorkspaceChromeEvents();
+  void bridge.workspace?.getState().then((ws) => {
+    currentWorkspaceState = ws;
+    renderWorkspaceChrome();
+  }).catch(() => {});
+  void bridge.getState().then((s) => {
+    render(s);
+    renderWorkspaceChrome();
+  }).catch(() => {});
+} else {
+  bootBrowserHouseholdMode();
+}
