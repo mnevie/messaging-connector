@@ -54,6 +54,22 @@ import type { SystemResourceSample } from "./system-resource-monitor.js";
 
 const require = createRequire(import.meta.url);
 
+export {
+  BoundedCaptureRelay,
+  DEFAULT_CAPTURE_RELAY_MAX_OUTSTANDING_BYTES,
+  DEFAULT_CAPTURE_RELAY_MAX_OUTSTANDING_REQUESTS,
+  DEFAULT_CAPTURE_RELAY_REQUEST_TIMEOUT_MS,
+  DEFAULT_WORKER_ENV_ALLOWLIST,
+  buildAllowlistedWorkerEnv,
+  createNodeChildProcessTransport,
+  nextWorkerGeneration,
+  type BoundedCaptureRelayOptions,
+  type BoundedCaptureRelayStats,
+  type BuildAllowlistedWorkerEnvOptions,
+  type NodeChildProcessTransport,
+  type NodeChildProcessTransportOptions,
+} from "./node-child-transport.js";
+
 export interface RawMessagePortLike {
   postMessage(message: unknown): void;
   on(event: "message", listener: (event: unknown) => void): unknown;
@@ -340,6 +356,10 @@ export interface BrainInitConfig {
   shadowMode?: boolean;
   shadowParityEnabled?: boolean;
   authorityMode?: "cloud_legacy" | "desktop_primary";
+  runtimeMode?: "single_user" | "family";
+  hostKind?: "desktop" | "headless";
+  platformKind?: PlatformKind;
+  allowTestSecretStoreFallback?: boolean;
 }
 
 export interface BrainVaultStatsSnapshot {
@@ -374,6 +394,8 @@ export interface BrainVaultStatsSnapshot {
   backfillQueued: number;
   emailQuota: EmailDailyQuotaStatus | null;
   shadowParity?: ShadowParityDiagnosticsView;
+  ocrAvailable?: boolean;
+  ocrUnavailableReason?: string | null;
   lifecycle?: VaultLifecycleUiState;
 }
 
@@ -399,6 +421,10 @@ export function toBrainRuntimeUiStatus(stats: BrainVaultStatsSnapshot): BrainRun
     backfillQueued: stats.backfillQueued,
     emailQuota: stats.emailQuota ? { ...stats.emailQuota } : null,
     ...(stats.shadowParity ? { shadowParity: { ...stats.shadowParity } } : {}),
+    ...(stats.ocrAvailable !== undefined ? { ocrAvailable: stats.ocrAvailable } : {}),
+    ...(stats.ocrUnavailableReason !== undefined
+      ? { ocrUnavailableReason: stats.ocrUnavailableReason }
+      : {}),
   };
 }
 
@@ -588,6 +614,8 @@ export interface ConnectorWorkerInitOptions {
   appVersion?: string;
   userDataDir?: string;
   platformKind?: PlatformKind;
+  runtimeMode?: "single_user" | "family";
+  hostKind?: "desktop" | "headless";
   connectorsConfig?: ConnectorAppConfig;
   connectorsConfigPath?: string;
   pluginConfigOverrides?: Record<string, Record<string, unknown>>;

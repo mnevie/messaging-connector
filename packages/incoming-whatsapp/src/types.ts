@@ -21,6 +21,7 @@ export type WhatsAppPairingState =
   | "requires_reconnect";
 
 export interface WhatsAppIncomingConfig {
+  profileId?: string;
   autoStartWorker?: boolean;
   syncMode?: "live" | "backfill";
   backfillDays?: number;
@@ -28,6 +29,7 @@ export interface WhatsAppIncomingConfig {
   mediaDownloadTimeoutMs?: number;
   maxAttachmentBytes?: number;
   workerShutdownTimeoutMs?: number;
+  pairingCodeTtlMs?: number;
   createWorkerTransport?: () => WorkerTransport;
   onQr?: (qr: string) => void;
   now?: () => number;

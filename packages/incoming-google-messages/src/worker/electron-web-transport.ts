@@ -16,6 +16,15 @@ export const GOOGLE_MESSAGES_CONVERSATIONS_URL =
   "https://messages.google.com/web/conversations" as const;
 export const GOOGLE_MESSAGES_SESSION_PARTITION = "persist:mnevie-google-messages" as const;
 
+export function resolveGoogleMessagesSessionPartition(profileId?: string): string {
+  const trimmed = profileId?.trim();
+  if (!trimmed) {
+    return GOOGLE_MESSAGES_SESSION_PARTITION;
+  }
+  const safeId = trimmed.replace(/[^a-zA-Z0-9._-]/g, "_");
+  return `persist:mnevie-gmessages-${safeId}`;
+}
+
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const AUTH_SETTLE_TIMEOUT_MS = 6_000;
 const MAX_SEEN_MESSAGE_IDS = 10_000;
@@ -310,6 +319,7 @@ const SCRAPE_WEB_SNAPSHOT_SCRIPT = `(() => {
 
 export interface CreateElectronWebSessionTransportOptions {
   partition?: string;
+  profileId?: string;
   webUrl?: string;
   pollIntervalMs?: number;
   authSettleTimeoutMs?: number;
@@ -320,7 +330,8 @@ export interface CreateElectronWebSessionTransportOptions {
 export function createElectronWebSessionTransport(
   options: CreateElectronWebSessionTransportOptions = {},
 ): WorkerTransport {
-  const partition = options.partition ?? GOOGLE_MESSAGES_SESSION_PARTITION;
+  const partition =
+    options.partition ?? resolveGoogleMessagesSessionPartition(options.profileId);
   const pollIntervalMs = Math.max(250, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
   const authSettleTimeoutMs = Math.max(
     1_000,

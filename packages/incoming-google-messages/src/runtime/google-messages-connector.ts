@@ -281,7 +281,9 @@ export class GoogleMessagesIncomingInstance implements IncomingConnectorInstance
       (() =>
         useUtilityProcess
           ? createElectronGoogleMessagesTransport()
-          : createElectronWebSessionTransport());
+          : createElectronWebSessionTransport({
+              profileId: this.ctx.config.profileId,
+            }));
 
     const activeBridge = new GoogleMessagesWorkerBridge({
       transport: transportFactory(),

@@ -447,4 +447,22 @@ export function createBaileysWorkerController(
 
 if (typeof process.parentPort !== "undefined" && process.parentPort !== null) {
   createBaileysWorkerController(process.parentPort as ParentPortLike);
+} else if (process.env.MNEVIE_WORKER_CHILD_IPC === "1" && typeof process.send === "function") {
+  const childPort: ParentPortLike = {
+    postMessage(message: unknown) {
+      process.send?.(message);
+    },
+    on(_event, listener) {
+      const wrapped = (data: unknown) => listener({ data });
+      process.on("message", wrapped);
+      (listener as { __wrapped?: (d: unknown) => void }).__wrapped = wrapped;
+    },
+    off(_event, listener) {
+      const wrapped = (listener as { __wrapped?: (d: unknown) => void }).__wrapped;
+      if (wrapped) {
+        process.off("message", wrapped);
+      }
+    },
+  };
+  createBaileysWorkerController(childPort);
 }

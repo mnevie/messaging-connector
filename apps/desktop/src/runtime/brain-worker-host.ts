@@ -55,10 +55,13 @@ import type {
 } from "./vault-binding-manager.js";
 import {
   createElectronUtilityProcessTransport,
+  createNodeChildProcessTransport,
   isBrainToMainMessage,
   type BrainInitConfig,
   type BrainVaultStatsSnapshot,
   type MainToBrainMessage,
+  type NodeChildProcessTransport,
+  type NodeChildProcessTransportOptions,
   type RawMessagePortLike,
   type VaultCapturePortRequestMessage,
   type VaultCapturePortResponseMessage,
@@ -81,6 +84,20 @@ export function createElectronBrainWorkerTransport(
     serviceName: options.serviceName ?? "mnevie-desktop-brain",
     env: options.env,
   });
+}
+
+export interface CreateNodeBrainWorkerTransportOptions
+  extends NodeChildProcessTransportOptions {
+  workerModulePath?: string;
+}
+
+export function createNodeBrainWorkerTransport(
+  options: CreateNodeBrainWorkerTransportOptions = {},
+): NodeChildProcessTransport {
+  const { workerModulePath, ...transportOptions } = options;
+  const resolvedPath =
+    workerModulePath ?? fileURLToPath(new URL("./brain-worker.js", import.meta.url));
+  return createNodeChildProcessTransport(resolvedPath, transportOptions);
 }
 
 export interface BrainWorkerHostHandlers {

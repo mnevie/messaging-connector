@@ -1,3 +1,4 @@
+import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -96,6 +97,97 @@ export function createElectronUtilityProcessTransport(
     },
     kill(): boolean {
       return child.kill();
+    },
+  };
+}
+
+const BAILEYS_NODE_ENV_ALLOWLIST = [
+  "NODE_ENV",
+  "PATH",
+  "HOME",
+  "USERPROFILE",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "TZ",
+  "LANG",
+  "LC_ALL",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+] as const;
+
+export interface CreateNodeChildWorkerTransportOptions {
+  workerModulePath?: string;
+  cwd?: string;
+  profileId?: string;
+  env?: Record<string, string | undefined>;
+}
+
+export function createNodeChildWorkerTransport(
+  options: CreateNodeChildWorkerTransportOptions = {},
+): WorkerTransport {
+  const workerModulePath =
+    options.workerModulePath ?? fileURLToPath(new URL("./baileys-worker.js", import.meta.url));
+  const env: Record<string, string> = {};
+  for (const key of BAILEYS_NODE_ENV_ALLOWLIST) {
+    const val = process.env[key];
+    if (typeof val === "string") {
+      env[key] = val;
+    }
+  }
+  if (options.env) {
+    for (const [key, val] of Object.entries(options.env)) {
+      if (typeof val === "string") {
+        env[key] = val;
+      }
+    }
+  }
+  env["MNEVIE_WORKER_CHILD_IPC"] = "1";
+  if (options.profileId) {
+    env["MNEVIE_PROFILE_ID"] = options.profileId;
+  }
+
+  const child = fork(workerModulePath, [], {
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+    env,
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+  });
+
+  return {
+    postMessage(message: unknown): void {
+      if (child.connected) {
+        child.send(message as Parameters<ChildProcess["send"]>[0]);
+      }
+    },
+    onMessage(listener: (message: unknown) => void): () => void {
+      child.on("message", listener);
+      return () => {
+        child.off("message", listener);
+      };
+    },
+    onExit(listener: (code: number) => void): () => void {
+      const handler = (code: number | null) => {
+        listener(code ?? 1);
+      };
+      child.on("exit", handler);
+      return () => {
+        child.off("exit", handler);
+      };
+    },
+    kill(): boolean {
+      if (child.exitCode !== null || child.killed) {
+        return false;
+      }
+      return child.kill("SIGKILL");
     },
   };
 }

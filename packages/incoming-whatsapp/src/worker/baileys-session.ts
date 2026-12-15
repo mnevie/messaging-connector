@@ -503,6 +503,13 @@ export class BaileysPassiveSession {
   }
 
   async requestPairingCode(phoneNumber: string): Promise<string> {
+    const sanitizedDigits = phoneNumber.replace(/\D/g, "");
+    if (sanitizedDigits.length < 7 || sanitizedDigits.length > 15) {
+      throw Object.assign(
+        new Error("Phone number must contain 7 to 15 digits (E.164 format)."),
+        { code: "invalid_phone_number" },
+      );
+    }
     if (!this.socket || this.authState?.creds.registered) {
       throw new Error("Pairing unavailable");
     }
@@ -513,7 +520,7 @@ export class BaileysPassiveSession {
     if (!this.socket || this.manuallyDisconnected || this.authState?.creds.registered) {
       throw new Error("Pairing unavailable");
     }
-    return await this.socket.requestPairingCode(phoneNumber);
+    return await this.socket.requestPairingCode(sanitizedDigits);
   }
 
   async resyncAppState(): Promise<void> {
