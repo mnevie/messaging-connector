@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <string>com.mnevie.brain.updater</string>
+    <key>ProgramArguments</key>
+    <array>
+      <string>/usr/local/bin/node</string>
+      <string>/opt/mnevie-brain/updater/dist/updater/entry.js</string>
+      <string>--once</string>
+      <string>--data-dir</string>
+      <string>/Library/Application Support/MnevieBrain</string>
+      <string>--install-dir</string>
+      <string>/opt/mnevie-brain</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>NODE_ENV</key>
+      <string>production</string>
+      <key>MNEVIE_DATA_DIR</key>
+      <string>/Library/Application Support/MnevieBrain</string>
+      <key>MNEVIE_INSTALL_DIR</key>
+      <string>/opt/mnevie-brain</string>
+      <key>MNEVIE_UPDATE_MANIFEST_URL</key>
+      <string>https://github.com/mnevie/messaging-connector/releases/latest/download/headless-manifest.signed.json</string>
+      <key>MNEVIE_UPDATE_TRUSTED_KEYS</key>
+      <string>/Library/Application Support/MnevieBrain/release-public-keys.json</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>3600</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/MnevieBrain/updater.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/MnevieBrain/updater.stderr.log</string>
+  </dict>
+</plist>

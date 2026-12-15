@@ -1,0 +1,12 @@
+[Unit]
+Description=Hourly Forward-Only Update Check for Mnevie Brain Headless Daemon
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=10min
+Persistent=true
+Unit=mnevie-brain-updater.service
+
+[Install]
+WantedBy=timers.target

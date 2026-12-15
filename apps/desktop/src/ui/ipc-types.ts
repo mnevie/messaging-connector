@@ -70,6 +70,8 @@ export interface BrainRuntimeUiStatus {
   backfillQueued: number;
   emailQuota: EmailDailyQuotaStatus | null;
   shadowParity?: ShadowParityDiagnosticsView;
+  ocrAvailable?: boolean;
+  ocrUnavailableReason?: string | null;
 }
 
 export type DesktopNavView =

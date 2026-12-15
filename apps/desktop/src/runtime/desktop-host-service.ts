@@ -16,12 +16,14 @@ import {
   type ConnectorAppConfigOverride,
   type ConnectorPluginContext,
   type ConnectorPluginLogger,
+  type HostRuntimeKind,
   type IncomingConnectorInstance,
   type LoadedIncomingPluginDescriptor,
   type LoadedOutgoingPluginDescriptor,
   type NormalizedIncomingEvent,
   type OutgoingConnectorInstance,
   type RouteConfigEntry,
+  type RuntimeMode,
 } from "@mnevie/connector-core";
 import type {
   ConnectorActionResult,
@@ -242,6 +244,8 @@ export interface DesktopHostServiceOptions {
   appVersion?: string;
   userDataDir?: string;
   platformKind?: PlatformKind;
+  runtimeMode?: RuntimeMode;
+  hostKind?: HostRuntimeKind;
   trayIconPath?: string;
   updateFeedUrl?: string;
   expectedUpdatePublishers?: readonly string[];
@@ -2233,6 +2237,8 @@ export async function startDesktopHostService(
   const loader = new PluginLoader({
     importer: (pkg) => import(pkg),
     overrides: options.pluginOverrides,
+    runtimeMode: options.runtimeMode ?? "single_user",
+    hostKind: options.hostKind ?? "desktop",
   });
   const loadedPlugins = await loader.loadConfiguredPlugins(config, platformKind);
   incomingDescriptors.push(...loadedPlugins.incoming);

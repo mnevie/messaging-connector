@@ -15,6 +15,7 @@ export interface WhatsAppUiStateInput {
   syncSettings: SyncSettingsState;
   qrDataUrl: string | null;
   pairingCode: string | null;
+  pairingCodeExpiresAt?: string | null;
   ownAccountLabel: string | null;
   lastSeenAtIso: string | null;
   offlineDurationSec: number;
@@ -158,7 +159,9 @@ export function buildWhatsAppConnectorSnapshot(input: WhatsAppUiStateInput): Con
         type: "code",
         label: "WhatsApp Pairing Code",
         value: input.pairingCode,
-        hint: "Enter this code in WhatsApp -> Linked Devices -> Link with phone number",
+        hint: input.pairingCodeExpiresAt
+          ? `Enter this code in WhatsApp -> Linked Devices -> Link with phone number (expires ${input.pairingCodeExpiresAt})`
+          : "Enter this code in WhatsApp -> Linked Devices -> Link with phone number",
       });
     }
 
@@ -183,7 +186,7 @@ export function buildWhatsAppConnectorSnapshot(input: WhatsAppUiStateInput): Con
       });
       pairingBlocks.push({
         type: "form",
-        actionId: "request_pairing_code",
+        actionId: "pair_with_phone_code",
         submitLabel: "Pair with Phone Number",
         fields: [
           {
@@ -316,6 +319,8 @@ export function buildWhatsAppConnectorSnapshot(input: WhatsAppUiStateInput): Con
     queuedEvents: 0,
     queueAgeSec: 0,
     lastSeenAtIso: input.lastSeenAtIso,
+    pairingCode: input.pairingCode,
+    pairingCodeExpiresAt: input.pairingCodeExpiresAt ?? null,
     uiView,
   };
 }

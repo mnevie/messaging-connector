@@ -291,6 +291,8 @@ export function createConnectorWorkerController(
           appVersion: msg.options.appVersion,
           userDataDir: msg.options.userDataDir,
           platformKind: msg.options.platformKind,
+          runtimeMode: msg.options.runtimeMode,
+          hostKind: msg.options.hostKind,
           connectorsConfig: msg.options.connectorsConfig,
           connectorsConfigPath: msg.options.connectorsConfigPath,
           pluginConfigOverrides: mergedOverrides,

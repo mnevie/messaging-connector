@@ -94,6 +94,7 @@ import {
   createInMemorySecretStore,
   getPlatformKind,
   isElectronRuntime,
+  type PlatformKind,
   type SecretStore,
 } from "@mnevie/connector-kit/platform";
 import type {
@@ -225,6 +226,10 @@ export interface BrainWorkerControllerDeps {
   cloudBackupCatchUpDelayMs?: number;
   brokerRpcPorts?: Partial<BrokerRpcDependencyPorts>;
   timeZone?: string;
+  runtimeMode?: "single_user" | "family";
+  hostKind?: "desktop" | "headless";
+  platformKind?: PlatformKind;
+  allowTestSecretStoreFallback?: boolean;
 }
 
 function resolveHostTimeZone(): string {
@@ -243,10 +248,25 @@ export interface BrainWorkerCaptureWithAttachmentsResult extends VaultCaptureDet
   retentions: AttachmentRetentionRecord[];
 }
 
+export function shouldEnableMacOsContactsSync(options: {
+  platform?: PlatformKind | NodeJS.Platform;
+  runtimeMode?: "single_user" | "family";
+  hostKind?: "desktop" | "headless";
+} = {}): boolean {
+  const platform = options.platform ?? getPlatformKind();
+  const isMacOs = platform === "macos" || platform === "darwin";
+  const runtimeMode = options.runtimeMode ?? "single_user";
+  const hostKind = options.hostKind ?? "desktop";
+  return isMacOs && runtimeMode === "single_user" && hostKind === "desktop";
+}
+
 export async function loadDefaultMacOsContactsSyncAdapter(options: {
   executionLedgerPath?: string;
+  platform?: PlatformKind | NodeJS.Platform;
+  runtimeMode?: "single_user" | "family";
+  hostKind?: "desktop" | "headless";
 } = {}): Promise<ContactsSyncNativeAdapter | undefined> {
-  if (getPlatformKind() !== "macos") {
+  if (!shouldEnableMacOsContactsSync(options)) {
     return undefined;
   }
   try {
@@ -467,13 +487,40 @@ export function createBrainWorkerController(
   const nowFn = deps.now ?? (() => Date.now());
   const defaultBrainVersion = deps.brainVersion ?? DESKTOP_CONNECTOR_VERSION;
   let runtimeBrainVersion = defaultBrainVersion;
-  const ocrPort: OcrPort =
-    deps.ocrPort ??
-    (getPlatformKind() === "macos"
-      ? new AppleVisionOcrAdapter()
-      : getPlatformKind() === "windows"
-        ? new WindowsOcrAdapter()
-        : new StubOcrPort());
+  let runtimePlatformKind: PlatformKind = deps.platformKind ?? getPlatformKind();
+  let runtimeMode: "single_user" | "family" = deps.runtimeMode ?? "single_user";
+  let runtimeHostKind: "desktop" | "headless" = deps.hostKind ?? "desktop";
+  let allowTestSecretStoreFallback =
+    process.env.NODE_ENV === "production"
+      ? false
+      : (deps.allowTestSecretStoreFallback ?? true);
+
+  function resolvePlatformOcr(platform: PlatformKind): {
+    port: OcrPort;
+    available: boolean;
+    unavailableReason: string | null;
+  } {
+    if (deps.ocrPort) {
+      return { port: deps.ocrPort, available: true, unavailableReason: null };
+    }
+    if (platform === "macos") {
+      return { port: new AppleVisionOcrAdapter(), available: true, unavailableReason: null };
+    }
+    if (platform === "windows") {
+      return { port: new WindowsOcrAdapter(), available: true, unavailableReason: null };
+    }
+    return {
+      port: new StubOcrPort(),
+      available: false,
+      unavailableReason:
+        "Local OCR is unavailable on Linux (Apple Vision and Windows OCR are not available). Attachments are retained locally without cloud OCR fallback.",
+    };
+  }
+
+  let resolvedOcr = resolvePlatformOcr(runtimePlatformKind);
+  let ocrPort: OcrPort = resolvedOcr.port;
+  let ocrAvailable = resolvedOcr.available;
+  let ocrUnavailableReason: string | null = resolvedOcr.unavailableReason;
   const minOcrConfidence =
     typeof deps.minOcrConfidence === "number" && Number.isFinite(deps.minOcrConfidence)
       ? Math.max(0, Math.min(1, deps.minOcrConfidence))
@@ -940,6 +987,8 @@ export function createBrainWorkerController(
       backfillQueued,
       emailQuota: emailQuota ? { ...emailQuota } : null,
       shadowParity: getShadowParityStats(),
+      ocrAvailable,
+      ocrUnavailableReason,
       lifecycle,
     };
   }
@@ -1289,6 +1338,15 @@ export function createBrainWorkerController(
       }
     }
 
+    if (!allowTestSecretStoreFallback || process.env.NODE_ENV === "production") {
+      throw Object.assign(
+        new Error(
+          "Production secret store is unavailable; refusing plaintext file or in-memory fallback.",
+        ),
+        { code: "production_secret_store_required" },
+      );
+    }
+
     if (vaultDir && !isElectronRuntime()) {
       resolvedSecretStore = createNodeTestFileSecretStore(
         path.join(vaultDir, "secrets", "vault-keystore.json"),
@@ -1309,6 +1367,14 @@ export function createBrainWorkerController(
     if (existingDekHex && /^[0-9a-f]{64}$/i.test(existingDekHex.trim())) {
       vaultDek = Buffer.from(existingDekHex.trim(), "hex");
     } else {
+      if (useSqliteVault && vaultDir && fs.existsSync(path.join(vaultDir, "vault.sqlite"))) {
+        throw Object.assign(
+          new Error(
+            "Vault encryption key is missing for an existing encrypted SQLite vault; refusing to generate a replacement key.",
+          ),
+          { code: "vault_dek_missing_for_existing_vault" },
+        );
+      }
       vaultDek = crypto.randomBytes(32);
       await store.setSecret(VAULT_DEK_SECRET_KEY, vaultDek.toString("hex"));
     }
@@ -2930,9 +2996,9 @@ export function createBrainWorkerController(
           evidenceId,
           mimeType,
           fileName,
-          localOnly: ocrSucceeded,
-          shouldUploadRawToCloud: !ocrSucceeded,
-          ocrStatus: ocr.status,
+          localOnly: !ocrAvailable ? true : ocrSucceeded,
+          shouldUploadRawToCloud: !ocrAvailable ? false : !ocrSucceeded,
+          ocrStatus: !ocrAvailable ? "unavailable" : ocr.status,
           extractedText: ocr.text,
           ...(ocr.confidence !== undefined ? { confidence: ocr.confidence } : {}),
           ...(ocr.metadata ? { metadata: ocr.metadata } : {}),
@@ -3238,6 +3304,19 @@ export function createBrainWorkerController(
         deviceId = msg.config.deviceId?.trim() || deviceId;
         vaultDir = msg.config.vaultDir?.trim() || null;
         useSqliteVault = Boolean(msg.config.useSqliteVault && vaultDir);
+        runtimePlatformKind = msg.config.platformKind ?? deps.platformKind ?? getPlatformKind();
+        runtimeMode = msg.config.runtimeMode ?? deps.runtimeMode ?? "single_user";
+        runtimeHostKind = msg.config.hostKind ?? deps.hostKind ?? "desktop";
+        allowTestSecretStoreFallback =
+          process.env.NODE_ENV === "production"
+            ? false
+            : (msg.config.allowTestSecretStoreFallback ??
+              deps.allowTestSecretStoreFallback ??
+              true);
+        resolvedOcr = resolvePlatformOcr(runtimePlatformKind);
+        ocrPort = resolvedOcr.port;
+        ocrAvailable = resolvedOcr.available;
+        ocrUnavailableReason = resolvedOcr.unavailableReason;
         runtimeDashboardBaseUrl = msg.config.dashboardBaseUrl?.trim() || undefined;
         runtimeAuthToken = msg.config.authToken ?? undefined;
         authorityMode = "desktop_primary";
@@ -3296,17 +3375,36 @@ export function createBrainWorkerController(
         brokerConfigured = Boolean(msg.config.brokerBaseUrl && msg.config.authToken);
 
         if (brokerConfigured) {
-          if (!deps.contactsSyncAdapter) {
+          if (
+            !deps.contactsSyncAdapter &&
+            shouldEnableMacOsContactsSync({
+              platform: runtimePlatformKind,
+              runtimeMode,
+              hostKind: runtimeHostKind,
+            })
+          ) {
             const adapter = await loadDefaultMacOsContactsSyncAdapter({
               executionLedgerPath: msg.config.vaultDir
                 ? path.join(msg.config.vaultDir, "apple-contact-executions.json")
                 : undefined,
+              platform: runtimePlatformKind,
+              runtimeMode,
+              hostKind: runtimeHostKind,
             });
             if (adapter && !disposed) {
               contactsSyncManager?.configure({ nativeAdapter: adapter });
             }
           }
-          contactsSyncManager?.start();
+          if (
+            deps.contactsSyncAdapter ||
+            shouldEnableMacOsContactsSync({
+              platform: runtimePlatformKind,
+              runtimeMode,
+              hostKind: runtimeHostKind,
+            })
+          ) {
+            contactsSyncManager?.start();
+          }
           void connectionManager.start().catch(() => {});
         }
 
@@ -3486,17 +3584,29 @@ export function createBrainWorkerController(
             brokerConfigured = Boolean(msg.brokerBaseUrl && msg.authToken);
           }
           if ((brokerConfigured || msg.connect) && msg.connect !== false) {
-            if (!deps.contactsSyncAdapter) {
+            const allowNativeMacContacts = shouldEnableMacOsContactsSync({
+              platform: runtimePlatformKind,
+              runtimeMode,
+              hostKind: runtimeHostKind,
+            });
+            if (!deps.contactsSyncAdapter && allowNativeMacContacts) {
               const adapter = await loadDefaultMacOsContactsSyncAdapter({
                 executionLedgerPath: vaultDir
                   ? path.join(vaultDir, "apple-contact-executions.json")
                   : undefined,
+                platform: runtimePlatformKind,
+                runtimeMode,
+                hostKind: runtimeHostKind,
               });
               if (adapter && !disposed) {
                 contactsSyncManager?.configure({ nativeAdapter: adapter });
               }
             }
-            contactsSyncManager?.start();
+            if (deps.contactsSyncAdapter || allowNativeMacContacts) {
+              contactsSyncManager?.start();
+            } else {
+              contactsSyncManager?.stop();
+            }
           }
           if (msg.connect) {
             brokerConfigured = true;
@@ -3791,7 +3901,7 @@ export function createBrainWorkerController(
             deps.replayPendingInbox ??
             (brokerConfigured
               ? async () => {
-                  await connectionManager.start({ takeover: true });
+                  await connectionManager.start();
                 }
               : undefined),
           onBumpWriterGeneration: async () => {
@@ -3956,7 +4066,7 @@ export function createBrainWorkerController(
             deps.replayPendingInbox ??
             (brokerConfigured
               ? async () => {
-                  await connectionManager.start({ takeover: true });
+                  await connectionManager.start();
                 }
               : undefined),
           onBumpWriterGeneration: async () => {

@@ -161,6 +161,7 @@ export interface ParentPortLike {
 }
 
 export interface GoogleMessagesIncomingConfig {
+  profileId?: string;
   autoStartWorker?: boolean;
   autoConnect?: boolean;
   syncMode?: "live" | "backfill";

@@ -1,6 +1,6 @@
 {
   "name": "mnevie-messaging-connector-monorepo",
-  "version": "0.2.17",
+  "version": "0.3.0",
   "private": true,
   "description": "Mnevie Brain desktop monorepo with configuration-driven Incoming and Outgoing plugin architecture (Apache-2.0).",
   "license": "Apache-2.0",
@@ -22,7 +22,10 @@
     "test:boundaries": "node --test scripts/check-boundaries.test.mjs",
     "test:unit": "pnpm -r --workspace-concurrency=1 run test:unit",
     "test:pure": "pnpm run build && pnpm run test:boundaries && pnpm -r --workspace-concurrency=1 run test:pure",
+    "test:adr008": "pnpm run build && pnpm run test:boundaries && pnpm --filter @mnevie/messaging-connector run test:adr008",
     "test": "pnpm run build && pnpm run test:boundaries && pnpm run test:unit",
+    "bench:household": "pnpm run build && node apps/desktop/scripts/household-load-qualification.mjs",
+    "smoke:headless": "pnpm run build && node apps/desktop/scripts/headless-smoke.mjs",
     "package:smoke": "pnpm run build && pnpm --filter @mnevie/messaging-connector run package:smoke",
     "package:mac": "pnpm run build && pnpm --filter @mnevie/messaging-connector run package:mac",
     "package:win": "pnpm run build && pnpm --filter @mnevie/messaging-connector run package:win",

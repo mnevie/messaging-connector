@@ -6,16 +6,22 @@ import type {
   ConnectorActionResult,
   ConnectorDirection,
 } from "@mnevie/connector-core/ui";
+import type { SecretStore } from "@mnevie/connector-kit/platform";
 import {
+  BoundedCaptureRelay,
   createElectronMessageChannelPair,
   createElectronUtilityProcessTransport,
+  createNodeChildProcessTransport,
   createNodeMessageChannelPair,
   getElectronMainApisOrNull,
   isConnectorToMainMessage,
+  nextWorkerGeneration,
   toBrainRuntimeUiStatus,
   type BrainInitConfig,
   type ConnectorWorkerInitOptions,
   type MainToConnectorMessage,
+  type NodeChildProcessTransport,
+  type NodeChildProcessTransportOptions,
   type RawMessagePortLike,
   type VaultCapturePortRequestMessage,
   type VaultCapturePortResponseMessage,
@@ -24,6 +30,7 @@ import {
 import {
   BrainWorkerHost,
   createElectronBrainWorkerTransport,
+  createNodeBrainWorkerTransport,
 } from "./brain-worker-host.js";
 import type {
   AddDestinationInput,
@@ -52,6 +59,20 @@ export function createElectronConnectorWorkerTransport(
     serviceName: options.serviceName ?? "mnevie-desktop-connectors",
     env: options.env,
   });
+}
+
+export interface CreateNodeConnectorWorkerTransportOptions
+  extends NodeChildProcessTransportOptions {
+  workerModulePath?: string;
+}
+
+export function createNodeConnectorWorkerTransport(
+  options: CreateNodeConnectorWorkerTransportOptions = {},
+): NodeChildProcessTransport {
+  const { workerModulePath, ...transportOptions } = options;
+  const resolvedPath =
+    workerModulePath ?? fileURLToPath(new URL("./connector-worker.js", import.meta.url));
+  return createNodeChildProcessTransport(resolvedPath, transportOptions);
 }
 
 export interface ConnectorWorkerHostHandlers {
@@ -482,6 +503,7 @@ export class ConnectorWorkerHost {
 }
 
 export interface SplitDesktopRuntimeOptions {
+  profileId?: string;
   brainInit?: BrainInitConfig;
   connectorInit?: ConnectorWorkerInitOptions;
   brainTransportFactory?: () => WorkerProcessTransport;
@@ -491,6 +513,10 @@ export interface SplitDesktopRuntimeOptions {
     rawPort2: RawMessagePortLike;
   };
   useTunnelForVaultCapture?: boolean;
+  maxCaptureOutstandingRequests?: number;
+  maxCaptureOutstandingBytes?: number;
+  captureRelayTimeoutMs?: number;
+  secretStore?: SecretStore;
   rpcTimeoutMs?: number;
   initTimeoutMs?: number;
 }
@@ -498,6 +524,7 @@ export interface SplitDesktopRuntimeOptions {
 export interface SplitDesktopRuntimeHandle {
   readonly brain: BrainWorkerHost;
   readonly connector: ConnectorWorkerHost;
+  readonly captureRelay: BoundedCaptureRelay | null;
   rebridgeVaultCaptureChannel(): Promise<void>;
   respawnBrain(initConfig?: BrainInitConfig): Promise<BrainWorkerHost>;
   respawnConnector(initOptions?: ConnectorWorkerInitOptions): Promise<ConnectorWorkerHost>;
@@ -508,39 +535,96 @@ export async function startSplitDesktopRuntime(
   options: SplitDesktopRuntimeOptions = {},
 ): Promise<SplitDesktopRuntimeHandle> {
   const electronApis = getElectronMainApisOrNull();
+  const profileId = options.profileId ?? "default";
   const createBrainTransport =
-    options.brainTransportFactory ?? (() => createElectronBrainWorkerTransport());
+    options.brainTransportFactory ??
+    (electronApis
+      ? () => createElectronBrainWorkerTransport()
+      : () =>
+          createNodeBrainWorkerTransport({
+            profileId,
+            cwd: options.brainInit?.vaultDir,
+          }));
   const createConnectorTransport =
-    options.connectorTransportFactory ?? (() => createElectronConnectorWorkerTransport());
+    options.connectorTransportFactory ??
+    (electronApis
+      ? () => createElectronConnectorWorkerTransport()
+      : () =>
+          createNodeConnectorWorkerTransport({
+            profileId,
+            cwd: options.connectorInit?.userDataDir,
+          }));
   const createChannelPair =
     options.channelPairFactory ??
     (electronApis
       ? () => createElectronMessageChannelPair()
       : () => createNodeMessageChannelPair());
 
-  const useTunnel = Boolean(options.useTunnelForVaultCapture);
+  const useTunnel =
+    options.useTunnelForVaultCapture !== undefined
+      ? Boolean(options.useTunnelForVaultCapture)
+      : !electronApis && !options.channelPairFactory;
 
   let currentBrain: BrainWorkerHost | undefined;
   let currentConnector: ConnectorWorkerHost | undefined;
+  let currentBrainGen = 0;
+  let currentConnectorGen = 0;
+
+  const captureRelay = useTunnel
+    ? new BoundedCaptureRelay({
+        profileId,
+        brainGeneration: 0,
+        connectorGeneration: 0,
+        maxOutstandingRequests: options.maxCaptureOutstandingRequests,
+        maxOutstandingBytes: options.maxCaptureOutstandingBytes,
+        requestTimeoutMs: options.captureRelayTimeoutMs,
+        sendToBrain: (message, brainGen) => {
+          if (brainGen !== currentBrainGen || !currentBrain?.isAlive()) {
+            return false;
+          }
+          currentBrain.forwardTunnelCaptureRequest(message);
+          return true;
+        },
+        sendToConnector: (message, connectorGen, disconnected) => {
+          if (connectorGen !== currentConnectorGen || !currentConnector?.isAlive()) {
+            return;
+          }
+          currentConnector.forwardTunnelCaptureResponse(message, disconnected);
+        },
+      })
+    : null;
 
   const spawnBrain = async (initCfg?: BrainInitConfig): Promise<BrainWorkerHost> => {
+    const transport = createBrainTransport();
+    const brainGen =
+      typeof (transport as Partial<NodeChildProcessTransport>).generation === "number"
+        ? (transport as NodeChildProcessTransport).generation
+        : nextWorkerGeneration();
+    currentBrainGen = brainGen;
+    captureRelay?.rebind({ brainGeneration: brainGen });
+
     const host = new BrainWorkerHost({
-      transport: createBrainTransport(),
+      transport,
+      secretStore: options.secretStore,
       rpcTimeoutMs: options.rpcTimeoutMs,
       initTimeoutMs: options.initTimeoutMs,
       handlers: {
         onBrainStatusChanged: (stats) => {
-          if (currentConnector?.isAlive()) {
+          if (brainGen === currentBrainGen && currentConnector?.isAlive()) {
             void currentConnector.setBrainStatus(toBrainRuntimeUiStatus(stats)).catch(() => {});
           }
         },
         onTunnelVaultCaptureResponse: (message) => {
-          if (currentConnector?.isAlive()) {
+          if (captureRelay) {
+            captureRelay.forwardResponseFromBrain(message, brainGen);
+          } else if (brainGen === currentBrainGen && currentConnector?.isAlive()) {
             currentConnector.forwardTunnelCaptureResponse(message, false);
           }
         },
         onExit: () => {
-          if (useTunnel && currentConnector?.isAlive()) {
+          if (captureRelay) {
+            captureRelay.onBrainExited(brainGen);
+          } else if (useTunnel && brainGen === currentBrainGen && currentConnector?.isAlive()) {
             currentConnector.forwardTunnelCaptureResponse(
               {
                 channel: VAULT_CAPTURE_IPC_CHANNEL,
@@ -566,18 +650,28 @@ export async function startSplitDesktopRuntime(
   const spawnConnector = async (
     initOpts?: ConnectorWorkerInitOptions,
   ): Promise<ConnectorWorkerHost> => {
+    const transport = createConnectorTransport();
+    const connectorGen =
+      typeof (transport as Partial<NodeChildProcessTransport>).generation === "number"
+        ? (transport as NodeChildProcessTransport).generation
+        : nextWorkerGeneration();
+    currentConnectorGen = connectorGen;
+    captureRelay?.rebind({ connectorGeneration: connectorGen });
+
     const host = new ConnectorWorkerHost({
-      transport: createConnectorTransport(),
+      transport,
       rpcTimeoutMs: options.rpcTimeoutMs,
       initTimeoutMs: options.initTimeoutMs,
       handlers: {
         onBrainPauseModeRequested: (pauseMode) => {
-          if (currentBrain?.isAlive()) {
+          if (connectorGen === currentConnectorGen && currentBrain?.isAlive()) {
             void currentBrain.setPauseMode(pauseMode).catch(() => {});
           }
         },
         onTunnelVaultCaptureRequest: (message) => {
-          if (currentBrain?.isAlive()) {
+          if (captureRelay) {
+            captureRelay.forwardRequestFromConnector(message, connectorGen);
+          } else if (currentBrain?.isAlive()) {
             currentBrain.forwardTunnelCaptureRequest(message);
           } else {
             host.forwardTunnelCaptureResponse(
@@ -593,6 +687,9 @@ export async function startSplitDesktopRuntime(
               true,
             );
           }
+        },
+        onExit: () => {
+          captureRelay?.onConnectorExited(connectorGen);
         },
       },
     });
@@ -627,6 +724,7 @@ export async function startSplitDesktopRuntime(
       await currentConnector.setBrainStatus(toBrainRuntimeUiStatus(initialStats));
     }
   } catch (err) {
+    captureRelay?.dispose();
     await Promise.allSettled([currentConnector?.stop(), currentBrain?.stop()]);
     throw err;
   }
@@ -637,6 +735,9 @@ export async function startSplitDesktopRuntime(
     },
     get connector() {
       return currentConnector!;
+    },
+    get captureRelay() {
+      return captureRelay;
     },
     rebridgeVaultCaptureChannel: bridgeChannel,
     async respawnBrain(initConfig?: BrainInitConfig): Promise<BrainWorkerHost> {
@@ -654,6 +755,7 @@ export async function startSplitDesktopRuntime(
       return nextConnector;
     },
     async stop(): Promise<void> {
+      captureRelay?.dispose();
       await Promise.allSettled([currentConnector?.stop(), currentBrain?.stop()]);
     },
   };

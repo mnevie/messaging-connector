@@ -18,6 +18,8 @@ export const googleMessagesIncomingPlugin: IncomingConnectorPlugin<GoogleMessage
       attachments: true,
       syncWindow: true,
       diagnostics: true,
+      singleUserOnly: true,
+      headlessSupported: false,
     },
     configSchema: {
       type: "object",

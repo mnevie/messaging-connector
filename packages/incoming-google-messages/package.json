@@ -21,7 +21,7 @@
   },
   "dependencies": {
     "@mnevie/connector-core": "workspace:*",
-    "@mnevie/connector-kit": "0.1.0",
+    "@mnevie/connector-kit": "0.2.0",
     "@mnevie/ingestion-protocol": "0.2.0",
     "better-sqlite3-multiple-ciphers": "^13.2.0",
     "protobufjs": "^7.4.0",

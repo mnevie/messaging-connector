@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   app,
   autoUpdater as nativeElectronAutoUpdater,
@@ -66,6 +67,8 @@ import {
   startDesktopHostService,
   type DesktopHostServiceHandle,
 } from "./runtime/desktop-host-service.js";
+import { EmbeddedDaemonShellController } from "./runtime/embedded-daemon-shell.js";
+import { runDaemonEntrypoint } from "./daemon/entry.js";
 import { buildApplicationMenuTemplate } from "./ui/app-menu.js";
 import {
   CONTROL_WINDOW_WEB_PREFERENCES,
@@ -1055,8 +1058,64 @@ async function startInteractiveDesktopConnector(): Promise<void> {
 
 const isSmokeMode =
   process.env.MNEVIE_ELECTRON_SMOKE === "1" || process.argv.includes("--smoke");
+const isEmbeddedDaemonHelper =
+  process.env.MNEVIE_EMBEDDED_DAEMON === "1" && !isSmokeMode;
+const isDaemonShellMode =
+  process.env.MNEVIE_DAEMON_MODE === "1" && !isSmokeMode && !isEmbeddedDaemonHelper;
 
-if (isSmokeMode) {
+async function startEmbeddedDaemonShellDesktop(): Promise<void> {
+  await app.whenReady();
+  app.setAppUserModelId(DESKTOP_CONNECTOR_APP_ID);
+  const appPaths = ensureAppDirectories(createElectronAppPaths(app, "messaging-connector"));
+  const daemonEntryPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "daemon",
+    "entry.js",
+  );
+  const runtimeMode = process.env.MNEVIE_RUNTIME_MODE === "family" ? "family" : "single_user";
+
+  const shellController = new EmbeddedDaemonShellController({
+    baseDir: appPaths.baseDir,
+    daemonEntryPath,
+    runtimeMode,
+    platformKind: getPlatformKind(),
+    powerMonitor,
+    runAsNode: true,
+  });
+
+  const quitController = createQuitLifecycleController({
+    cleanupTimeoutMs: 8_000,
+    appQuit: () => app.quit(),
+    appExit: (code) => app.exit(code),
+    performCleanup: async () => {
+      await shellController.prepareForUpdateQuitAndInstall();
+    },
+  });
+
+  if (typeof nativeElectronAutoUpdater?.on === "function") {
+    nativeElectronAutoUpdater.on("before-quit-for-update", () => {
+      void shellController.prepareForUpdateQuitAndInstall().catch(() => {});
+    });
+  }
+
+  app.on("before-quit", (event) => {
+    quitController.handleBeforeQuit(event);
+  });
+  app.once("quit", () => {
+    quitController.markQuit();
+  });
+
+  await shellController.start();
+}
+
+if (isEmbeddedDaemonHelper) {
+  void runDaemonEntrypoint(process.argv.slice(2)).catch((err) => {
+    process.stderr.write(
+      `[mnevie-embedded-daemon] fatal startup error: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+    process.exit(1);
+  });
+} else if (isSmokeMode) {
   const exitAfterFlush = (stream: NodeJS.WriteStream, text: string, code: number): void => {
     setTimeout(() => process.exit(code), 500).unref();
     stream.write(text, () => {
@@ -1120,6 +1179,11 @@ if (isSmokeMode) {
     const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
     exitAfterFlush(process.stderr, `Electron smoke initialization failed: ${detail}\n`, 1);
   }
+} else if (isDaemonShellMode) {
+  void startEmbeddedDaemonShellDesktop().catch((err) => {
+    console.error(err);
+    app.exit(1);
+  });
 } else {
   void startInteractiveDesktopConnector().catch((err) => {
     console.error(err);

@@ -6,5 +6,12 @@
     "outDir": "./dist/ui",
     "rootDir": "./src/ui"
   },
-  "include": ["src/ui/renderer.ts", "src/ui/memory-explorer-view.ts", "src/ui/ipc-types.ts", "src/ui/vault-backup-view.ts"]
+  "include": [
+    "src/ui/renderer.ts",
+    "src/ui/memory-explorer-view.ts",
+    "src/ui/ipc-types.ts",
+    "src/ui/vault-backup-view.ts",
+    "src/ui/web-bridge.ts",
+    "src/ui/household-views.ts"
+  ]
 }

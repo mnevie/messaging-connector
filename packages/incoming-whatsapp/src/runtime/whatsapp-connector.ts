@@ -55,10 +55,12 @@ import type {
 import {
   BaileysWorkerBridge,
   createElectronUtilityProcessTransport,
+  createNodeChildWorkerTransport,
 } from "../worker/electron-worker-host.js";
 import { buildWhatsAppConnectorSnapshot } from "./ui-view.js";
 
 const DEFAULT_WORKER_SHUTDOWN_TIMEOUT_MS = 5_000;
+const DEFAULT_PAIRING_CODE_TTL_MS = 180_000;
 const MAX_RECENT_ERRORS = 20;
 
 function decodeNumericTimestampIso(rawTs: unknown, fallbackIso: string): string {
@@ -123,6 +125,7 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
   private pairingState: WhatsAppPairingState = "idle";
   private qrDataUrl: string | null = null;
   private pairingCode: string | null = null;
+  private pairingCodeExpiresAt: string | null = null;
   private ownAccountLabel: string | null = null;
   private lastError: string | null = null;
   private emittedEventsCount = 0;
@@ -221,6 +224,7 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
     this.pairingState = "idle";
     this.qrDataUrl = null;
     this.pairingCode = null;
+    this.pairingCodeExpiresAt = null;
     this.ownAccountLabel = null;
     this.lastError = null;
 
@@ -304,7 +308,14 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
 
   private createBridge(): BaileysWorkerBridge {
     const transportFactory =
-      this.ctx.config.createWorkerTransport ?? (() => createElectronUtilityProcessTransport());
+      this.ctx.config.createWorkerTransport ??
+      (() =>
+        isElectronRuntime()
+          ? createElectronUtilityProcessTransport()
+          : createNodeChildWorkerTransport({
+              cwd: this.ctx.paths.baseDir,
+              profileId: this.ctx.config.profileId,
+            }));
 
     const activeBridge = new BaileysWorkerBridge({
       transport: transportFactory(),
@@ -326,6 +337,7 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
           const epoch = this.sessionEpoch;
           this.pairingState = "qr_ready";
           this.pairingCode = null;
+          this.pairingCodeExpiresAt = null;
           this.lastError = null;
           void QRCode.toDataURL(qr, { width: 240, margin: 1 })
             .then((url) => {
@@ -359,6 +371,7 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
           if (this.stopped || this.disconnected || this.bridge !== activeBridge) return;
           this.qrDataUrl = null;
           this.pairingCode = null;
+          this.pairingCodeExpiresAt = null;
           this.pairingState = "paired";
           this.lastError = null;
           this.emitState();
@@ -372,6 +385,7 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
             this.pairingState = "paired";
             this.qrDataUrl = null;
             this.pairingCode = null;
+            this.pairingCodeExpiresAt = null;
             this.lastError = null;
 
             const connectedAt = conn.connectedAtIso
@@ -434,6 +448,7 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
             this.pairingState = "requires_reconnect";
             this.qrDataUrl = null;
             this.pairingCode = null;
+            this.pairingCodeExpiresAt = null;
             this.lastError = "whatsapp_logged_out";
             this.prefsStore?.markOfflineIfUnset(new Date(this.now()).toISOString());
             if (this.signalStore && !this.signalStore.isClosed()) {
@@ -1027,6 +1042,7 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
     this.currentPairingCodeMode = opts?.pairingCodeMode ?? false;
     this.qrDataUrl = null;
     this.pairingCode = null;
+    this.pairingCodeExpiresAt = null;
     this.pairingState = "idle";
     this.lastError = null;
 
@@ -1060,7 +1076,9 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
       throw new Error("Baileys worker bridge is unavailable.");
     }
     const code = await this.bridge.requestPairingCode(digits);
+    const ttlMs = Math.max(10_000, this.ctx.config.pairingCodeTtlMs ?? DEFAULT_PAIRING_CODE_TTL_MS);
     this.pairingCode = code;
+    this.pairingCodeExpiresAt = new Date(this.now() + ttlMs).toISOString();
     this.pairingState = "code_ready";
     this.qrDataUrl = null;
     this.lastError = null;
@@ -1117,6 +1135,7 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
     this.pairingState = "idle";
     this.qrDataUrl = null;
     this.pairingCode = null;
+    this.pairingCodeExpiresAt = null;
     this.ownAccountLabel = null;
     this.lastError = null;
     this.resolvedGroups.clear();
@@ -1427,6 +1446,7 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
       },
       qrDataUrl: this.qrDataUrl,
       pairingCode: this.pairingCode,
+      pairingCodeExpiresAt: this.pairingCodeExpiresAt,
       ownAccountLabel: this.ownAccountLabel,
       lastSeenAtIso: offline.lastSeenAtIso,
       offlineDurationSec: offline.offlineDurationSec,
@@ -1485,6 +1505,19 @@ export class WhatsAppIncomingInstance implements IncomingConnectorInstance {
         case "start_qr": {
           await this.startBaileysInternal({ pairingCodeMode: false });
           return { ok: true };
+        }
+
+        case "pair_with_phone_code": {
+          const phone = typeof payload?.phoneNumber === "string" ? payload.phoneNumber : "";
+          const code = await this.requestPairingCodeInternal(phone);
+          return {
+            ok: true,
+            data: {
+              code,
+              pairingCode: code,
+              pairingCodeExpiresAt: this.pairingCodeExpiresAt,
+            },
+          };
         }
 
         case "request_pairing_code": {

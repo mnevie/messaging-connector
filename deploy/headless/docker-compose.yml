@@ -1,0 +1,38 @@
+# Primary Household Appliance Deployment (ADR 008)
+# Uses network_mode: host so *.mnevie.direct detects the host's primary RFC 1918
+# LAN interface and supports optional mDNS discovery.
+#
+# Prerequisites:
+#   1. Provision an external 0600 master keyfile OUTSIDE /var/lib/mnevie-brain:
+#        sudo install -d -m 0700 -o 10001 -g 10001 /etc/mnevie /var/lib/mnevie-brain
+#        openssl rand -base64 32 | sudo tee /etc/mnevie/master.key >/dev/null
+#        sudo chown 10001:10001 /etc/mnevie/master.key
+#        sudo chmod 0600 /etc/mnevie/master.key
+#   2. Never mount /var/run/docker.sock into this container. Host-side container
+#      updates are performed by the separate mnevie-brain-docker-updater.service unit.
+
+services:
+  mnevie-brain:
+    image: ghcr.io/mnevie/mnevie-brain-headless:0.3.0
+    container_name: mnevie-brain
+    restart: unless-stopped
+    network_mode: host
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    environment:
+      NODE_ENV: production
+      MNEVIE_DATA_DIR: /var/lib/mnevie-brain
+      MNEVIE_HOST_KIND: headless
+      MNEVIE_RUNTIME_MODE: family
+      MNEVIE_KEYFILE_PATH: /run/secrets/mnevie-master.key
+    volumes:
+      - /var/lib/mnevie-brain:/var/lib/mnevie-brain:rw
+      - /etc/mnevie/master.key:/run/secrets/mnevie-master.key:ro
+    mem_limit: 4g
+    cpus: 3.5

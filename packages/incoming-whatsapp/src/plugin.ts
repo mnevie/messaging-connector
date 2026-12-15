@@ -12,16 +12,22 @@ export const whatsappIncomingPlugin: IncomingConnectorPlugin<WhatsAppIncomingCon
     direction: "incoming",
     displayName: "WhatsApp",
     subtitle: "Linked WhatsApp device (QR or phone pairing)",
-    platforms: ["macos", "windows"],
+    platforms: ["macos", "windows", "linux"],
     capabilities: {
       chatFilters: true,
       attachments: true,
       syncWindow: true,
       diagnostics: true,
+      singleUserOnly: false,
+      headlessSupported: true,
     },
     configSchema: {
       type: "object",
       properties: {
+        profileId: {
+          type: "string",
+          title: "Profile ID (optional isolation scope)",
+        },
         autoStartWorker: {
           type: "boolean",
           title: "Auto-start WhatsApp worker",

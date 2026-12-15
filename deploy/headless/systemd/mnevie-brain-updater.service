@@ -1,0 +1,28 @@
+[Unit]
+Description=Mnevie Brain Independent Forward-Only Updater (One-Shot Check & Apply)
+Documentation=https://github.com/mnevie/messaging-connector/blob/main/docs/HEADLESS_DEPLOYMENT_GUIDE.md
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+
+[Service]
+Type=oneshot
+User=mnevie-updater
+Group=mnevie
+Environment=NODE_ENV=production
+Environment=MNEVIE_DATA_DIR=/var/lib/mnevie-brain
+Environment=MNEVIE_INSTALL_DIR=/opt/mnevie-brain
+Environment=MNEVIE_UPDATE_MANIFEST_URL=https://github.com/mnevie/messaging-connector/releases/latest/download/headless-manifest.signed.json
+Environment=MNEVIE_UPDATE_TRUSTED_KEYS=/etc/mnevie/release-public-keys.json
+ExecStart=/usr/bin/node /opt/mnevie-brain/updater/dist/updater/entry.js \
+  --once \
+  --data-dir /var/lib/mnevie-brain \
+  --install-dir /opt/mnevie-brain
+
+# Hardened independent process (never shares Brain vault master key!)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/opt/mnevie-brain /var/lib/mnevie-brain/state
+UMask=0027

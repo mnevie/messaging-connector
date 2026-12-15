@@ -53,3 +53,14 @@ if (!fs.existsSync(srcConfigPath)) {
   throw new Error(`Missing required connector config: ${srcConfigPath}`);
 }
 fs.copyFileSync(srcConfigPath, path.join(distDir, "connectors.config.json"));
+
+const srcLaunchAgentPlist = path.join(root, "build", "com.mnevie.brain.daemon.plist");
+if (!fs.existsSync(srcLaunchAgentPlist)) {
+  throw new Error(`Missing required macOS SMAppService plist: ${srcLaunchAgentPlist}`);
+}
+const distLaunchAgentsDir = path.join(distDir, "launchagents");
+fs.mkdirSync(distLaunchAgentsDir, { recursive: true });
+fs.copyFileSync(
+  srcLaunchAgentPlist,
+  path.join(distLaunchAgentsDir, "com.mnevie.brain.daemon.plist"),
+);

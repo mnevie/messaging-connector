@@ -11,10 +11,16 @@ import type {
 import type {
   ConnectorDirection,
   ConnectorPluginManifest,
+  HostRuntimeKind,
   PlatformKind,
+  RuntimeMode,
 } from "./ui-types.js";
 
+export type { HostRuntimeKind, RuntimeMode };
+
 export const PlatformKindSchema = z.enum(["macos", "windows", "linux"]);
+export const RuntimeModeSchema = z.enum(["single_user", "family"]);
+export const HostRuntimeKindSchema = z.enum(["desktop", "headless"]);
 export const ConnectorDirectionSchema = z.enum(["incoming", "outgoing"]);
 
 export const ConnectorCapabilitiesSchema = z.object({
@@ -23,6 +29,8 @@ export const ConnectorCapabilitiesSchema = z.object({
   syncWindow: z.boolean().optional(),
   diagnostics: z.boolean().optional(),
   perSourceInstallations: z.boolean().optional(),
+  singleUserOnly: z.boolean().default(false),
+  headlessSupported: z.boolean().default(true),
 });
 
 export const ConnectorPluginManifestSchema = z.object({
@@ -69,6 +77,73 @@ export interface PluginLoaderOptions {
   importer: (packageName: string) => Promise<unknown>;
   /** Optional in-memory module/plugin overrides keyed by package name or connector id (for tests). */
   overrides?: Record<string, unknown>;
+  /** Runtime mode for ADR 008 §3.5 capability matrix gating (defaults to "single_user"). */
+  runtimeMode?: RuntimeMode;
+  /** Host runtime kind for ADR 008 §3.5 capability matrix gating (defaults to "desktop"). */
+  hostKind?: HostRuntimeKind;
+}
+
+export interface CapabilityMatrixEvaluationInput {
+  manifest: Pick<ConnectorPluginManifest, "id" | "displayName" | "platforms" | "capabilities">;
+  platform: PlatformKind;
+  runtimeMode: RuntimeMode;
+  hostKind: HostRuntimeKind;
+}
+
+export interface CapabilityMatrixEvaluationResult {
+  available: boolean;
+  unavailableReason: string | null;
+}
+
+/**
+ * Evaluates ADR 008 §3.5 connector availability across `(platform, runtimeMode, hostKind)`:
+ * - `apple-messages`: macOS + desktop + single_user only (`singleUserOnly: true, headlessSupported: false`).
+ * - `google-messages`: macOS/Windows + desktop + single_user only (`singleUserOnly: true, headlessSupported: false`).
+ * - `whatsapp`: macOS/Windows/Linux + desktop & headless + single_user & family.
+ * - Hosted Email / general plugins: evaluated strictly against manifest platform & capability flags.
+ */
+export function evaluateConnectorCapabilityMatrix(
+  input: CapabilityMatrixEvaluationInput,
+): CapabilityMatrixEvaluationResult {
+  const { manifest, platform, runtimeMode, hostKind } = input;
+
+  if (!manifest.platforms.includes(platform)) {
+    return {
+      available: false,
+      unavailableReason: `${manifest.displayName} is only available on ${manifest.platforms.join(", ")} (current platform: ${platform}).`,
+    };
+  }
+
+  const singleUserOnly =
+    manifest.capabilities.singleUserOnly === true ||
+    manifest.id === "apple-messages" ||
+    manifest.id === "google-messages";
+
+  if (singleUserOnly && runtimeMode !== "single_user") {
+    return {
+      available: false,
+      unavailableReason: `${manifest.displayName} is only available in single-user mode and is disabled in multi-profile family mode.`,
+    };
+  }
+
+  const headlessSupported =
+    manifest.capabilities.headlessSupported === false ||
+    manifest.id === "apple-messages" ||
+    manifest.id === "google-messages"
+      ? false
+      : true;
+
+  if (!headlessSupported && hostKind !== "desktop") {
+    return {
+      available: false,
+      unavailableReason: `${manifest.displayName} requires an interactive desktop runtime and is unavailable in headless mode.`,
+    };
+  }
+
+  return {
+    available: true,
+    unavailableReason: null,
+  };
 }
 
 export interface LoadedIncomingPluginDescriptor {
@@ -181,6 +256,8 @@ function extractPluginExport(
 export class PluginLoader {
   private readonly importer: (packageName: string) => Promise<unknown>;
   private readonly overrides: Record<string, unknown>;
+  private readonly runtimeMode: RuntimeMode;
+  private readonly hostKind: HostRuntimeKind;
 
   constructor(options: PluginLoaderOptions) {
     if (typeof options?.importer !== "function") {
@@ -188,12 +265,15 @@ export class PluginLoader {
     }
     this.importer = options.importer;
     this.overrides = options.overrides ?? {};
+    this.runtimeMode = options.runtimeMode ?? "single_user";
+    this.hostKind = options.hostKind ?? "desktop";
   }
 
   async loadPlugin<TDirection extends ConnectorDirection>(
     entry: ConnectorPluginEntryConfig,
     expectedDirection: TDirection,
     platform: PlatformKind,
+    context?: { runtimeMode?: RuntimeMode; hostKind?: HostRuntimeKind },
   ): Promise<LoadedPluginDescriptor<TDirection>> {
     let rawModule: unknown;
     if (Object.prototype.hasOwnProperty.call(this.overrides, entry.package)) {
@@ -237,10 +317,12 @@ export class PluginLoader {
       );
     }
 
-    const available = isPluginAvailableOnPlatform(manifest, platform);
-    const unavailableReason = available
-      ? null
-      : `${manifest.displayName} is only available on ${manifest.platforms.join(", ")} (current platform: ${platform}).`;
+    const { available, unavailableReason } = evaluateConnectorCapabilityMatrix({
+      manifest,
+      platform,
+      runtimeMode: context?.runtimeMode ?? this.runtimeMode,
+      hostKind: context?.hostKind ?? this.hostKind,
+    });
 
     const resolvedConfig = deepMergeRecords(
       manifest.defaultConfig ?? {},
@@ -277,15 +359,16 @@ export class PluginLoader {
   async loadConfiguredPlugins(
     config: ConnectorAppConfig,
     platform: PlatformKind,
+    context?: { runtimeMode?: RuntimeMode; hostKind?: HostRuntimeKind },
   ): Promise<LoadedConfiguredPlugins> {
     const incoming: LoadedIncomingPluginDescriptor[] = [];
     for (const entry of config.incoming) {
-      incoming.push(await this.loadPlugin(entry, "incoming", platform));
+      incoming.push(await this.loadPlugin(entry, "incoming", platform, context));
     }
 
     const outgoing: LoadedOutgoingPluginDescriptor[] = [];
     for (const entry of config.outgoing) {
-      outgoing.push(await this.loadPlugin(entry, "outgoing", platform));
+      outgoing.push(await this.loadPlugin(entry, "outgoing", platform, context));
     }
 
     return { incoming, outgoing };

@@ -1,5 +1,9 @@
 export type PlatformKind = "macos" | "windows" | "linux";
 
+export type RuntimeMode = "single_user" | "family";
+
+export type HostRuntimeKind = "desktop" | "headless";
+
 export type ConnectorDirection = "incoming" | "outgoing";
 
 export type ConnectorStatus =
@@ -24,6 +28,10 @@ export interface ConnectorCapabilities {
   diagnostics?: boolean;
   /** Outgoing plugin manages separate per-source installations/spools (e.g., Mnevie). */
   perSourceInstallations?: boolean;
+  /** Connector can only run in single-user mode (disabled in multi-profile family mode). */
+  singleUserOnly?: boolean;
+  /** Connector supports headless daemon runtimes (false when interactive desktop/OS session required). */
+  headlessSupported?: boolean;
 }
 
 export interface ConnectorPluginManifest {
@@ -142,6 +150,10 @@ export interface ConnectorSnapshot {
   queueAgeSec?: number;
   lastSeenAtIso?: string | null;
   unavailableReason?: string | null;
+  /** Optional active alphanumeric pairing code (e.g. WhatsApp phone-code pairing). */
+  pairingCode?: string | null;
+  /** Optional ISO timestamp when active pairingCode expires. */
+  pairingCodeExpiresAt?: string | null;
   /** Declarative UI blocks rendered by the core desktop shell. */
   uiView: ConnectorUiView;
 }
