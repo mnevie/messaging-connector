@@ -31,6 +31,7 @@ import type {
   MemoryExplorerSearchResult,
   MemoryExplorerWriteAuthority,
   MessagingConnectorBridge,
+  MnevieAccountActionResult,
   VaultAccountDeletionInput,
   VaultBackupExportInput,
   VaultBackupInspectInput,
@@ -196,6 +197,15 @@ const bridge: MessagingConnectorBridge = {
       ipcRenderer.invoke("mc:vault:pick-cloud-backup-download-path", defaultFilename) as Promise<
         string | null
       >,
+  },
+
+  mnevieAccount: {
+    getState: () =>
+      ipcRenderer.invoke("mc:mnevie-account:get-state") as Promise<MnevieAccountActionResult>,
+    signIn: () =>
+      ipcRenderer.invoke("mc:mnevie-account:sign-in") as Promise<MnevieAccountActionResult>,
+    signOut: () =>
+      ipcRenderer.invoke("mc:mnevie-account:sign-out") as Promise<MnevieAccountActionResult>,
   },
 
   emailForwarding: {

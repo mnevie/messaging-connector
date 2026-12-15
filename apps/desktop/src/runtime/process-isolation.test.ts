@@ -160,7 +160,7 @@ describe("Split Brain & Connector OS subprocess SIGKILL crash isolation", () => 
         const stats = await runtime.brain.getVaultStats();
         const ui = await runtime.connector.getUiState();
         const mnevieSlot = ui.outgoing.find((s) => s.manifest.id === "mnevie");
-        return stats.committedEvidenceCount === 1 && (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 0;
+        return stats.committedEvidenceCount === 1 && mnevieSlot === undefined;
       });
 
       // 1. SIGKILL Connector OS process -> Brain OS process stays alive & uncorrupted

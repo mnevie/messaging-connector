@@ -95,9 +95,6 @@ importers:
       '@mnevie/outgoing-local-brain':
         specifier: workspace:*
         version: link:../../packages/outgoing-local-brain
-      '@mnevie/outgoing-mnevie':
-        specifier: workspace:*
-        version: link:../../packages/outgoing-mnevie
       better-sqlite3-multiple-ciphers:
         specifier: ^13.2.0
         version: 13.2.0
@@ -208,24 +205,6 @@ importers:
       '@mnevie/connector-kit':
         specifier: file:../../vendor/mnevie-connector-kit-0.2.0.tgz
         version: file:vendor/mnevie-connector-kit-0.2.0.tgz(supports-color@7.2.0)
-      '@mnevie/ingestion-protocol':
-        specifier: file:../../vendor/mnevie-ingestion-protocol-0.2.0.tgz
-        version: file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
-      zod:
-        specifier: ^3.24.1
-        version: 3.25.76
-
-  packages/outgoing-mnevie:
-    dependencies:
-      '@mnevie/connector-core':
-        specifier: workspace:*
-        version: link:../connector-core
-      '@mnevie/connector-kit':
-        specifier: file:../../vendor/mnevie-connector-kit-0.2.0.tgz
-        version: file:vendor/mnevie-connector-kit-0.2.0.tgz(supports-color@7.2.0)
-      '@mnevie/ingestion-client':
-        specifier: file:../../vendor/mnevie-ingestion-client-0.2.0.tgz
-        version: file:vendor/mnevie-ingestion-client-0.2.0.tgz
       '@mnevie/ingestion-protocol':
         specifier: file:../../vendor/mnevie-ingestion-protocol-0.2.0.tgz
         version: file:vendor/mnevie-ingestion-protocol-0.2.0.tgz

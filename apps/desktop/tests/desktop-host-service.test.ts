@@ -367,20 +367,14 @@ describe("DesktopHostService", () => {
         "whatsapp",
         "google-messages",
       ]);
-      expect(state.outgoing.map((s) => s.manifest.id)).toEqual(["mnevie", "local-brain"]);
+      expect(state.outgoing.map((s) => s.manifest.id)).toEqual(["local-brain"]);
       expect(state.incoming.every((s) => s.available && s.snapshot !== null)).toBe(true);
       expect(state.outgoing.every((s) => s.available && s.snapshot !== null)).toBe(true);
 
       const macGmsgSlot = state.incoming.find((s) => s.manifest.id === "google-messages")!;
       expect(macGmsgSlot.manifest.capabilities.chatFilters).toBe(true);
       expect(macGmsgSlot.filterState).not.toBeNull();
-      expect(state.routes).toContainEqual(
-        expect.objectContaining({
-          incomingId: "google-messages",
-          outgoingId: "mnevie",
-          enabled: false,
-        }),
-      );
+      expect(state.routes.some((r) => r.outgoingId === "mnevie")).toBe(false);
       expect(state.routes).toContainEqual(
         expect.objectContaining({
           incomingId: "google-messages",
@@ -392,11 +386,7 @@ describe("DesktopHostService", () => {
       expect(fs.existsSync(path.join(macDir, "incoming", "apple-messages"))).toBe(true);
       expect(fs.existsSync(path.join(macDir, "incoming", "whatsapp"))).toBe(true);
       expect(fs.existsSync(path.join(macDir, "incoming", "google-messages"))).toBe(true);
-      expect(fs.existsSync(path.join(macDir, "outgoing", "mnevie"))).toBe(true);
-      // Verify registerSource() provisioned per-source Mnevie store for google-messages
-      expect(
-        fs.existsSync(path.join(macDir, "outgoing", "mnevie", "sources", "google-messages", "connector.db")),
-      ).toBe(true);
+      expect(fs.existsSync(path.join(macDir, "outgoing", "local-brain"))).toBe(true);
 
       // Verify dynamic tray menu includes Google Messages
       expect(trayMenus.length).toBeGreaterThan(0);
@@ -1897,11 +1887,7 @@ describe("DesktopHostService", () => {
           const gmsg = state.incoming.find((s) => s.manifest.id === "google-messages");
           expect(gmsg?.available).toBe(true);
           expect(gmsg?.snapshot?.status).toBe("disconnected");
-          expect(
-            fs.existsSync(
-              path.join(dir, "outgoing", "mnevie", "sources", "google-messages", "connector.db"),
-            ),
-          ).toBe(true);
+          expect(state.outgoing.some((s) => s.manifest.id === "mnevie")).toBe(false);
         } finally {
           await host.stop();
         }
@@ -4338,6 +4324,98 @@ describe("DesktopHostService", () => {
       expect(host.getUiState().outgoing.find((s) => s.manifest.id === "dest-routes-fail")?.available).toBe(
         false,
       );
+    } finally {
+      await host.stop();
+    }
+  });
+
+  it("strips legacy mnevie outgoing entries and active/paused mnevie routes from connectors.user.json and routes.json on startup", async () => {
+    const dir = makeTempDir();
+    fs.writeFileSync(
+      path.join(dir, "connectors.user.json"),
+      JSON.stringify({
+        outgoing: [
+          {
+            id: "mnevie",
+            package: "@mnevie/outgoing-mnevie",
+            enabled: true,
+            config: { authBaseUrl: "https://mnevie.com" },
+          },
+          {
+            id: "local-brain",
+            package: "@mnevie/outgoing-local-brain",
+            enabled: true,
+            config: {},
+          },
+        ],
+        routes: [
+          { incomingId: "whatsapp", outgoingId: "mnevie", enabled: true },
+          { incomingId: "apple-messages", outgoingId: "mnevie", enabled: false },
+          { incomingId: "whatsapp", outgoingId: "local-brain", enabled: true },
+        ],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dir, "routes.json"),
+      JSON.stringify({
+        version: 1,
+        routes: [
+          { incomingId: "whatsapp", outgoingId: "mnevie", enabled: true },
+          { incomingId: "google-messages", outgoingId: "mnevie", enabled: false },
+          { incomingId: "whatsapp", outgoingId: "local-brain", enabled: true },
+        ],
+      }),
+    );
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters: createTestHostAdapters(dir, "macos").adapters,
+      connectorsConfig: {
+        incoming: [
+          {
+            id: "whatsapp",
+            package: "@mnevie/test-wa",
+            enabled: true,
+            config: {},
+          },
+        ],
+        outgoing: [
+          {
+            id: "local-brain",
+            package: "@mnevie/test-local-brain",
+            enabled: true,
+            config: {},
+          },
+        ],
+        routes: [{ incomingId: "whatsapp", outgoingId: "local-brain", enabled: true }],
+      },
+      pluginOverrides: {
+        "@mnevie/test-wa": createFakeIncomingPlugin({ id: "whatsapp", displayName: "WhatsApp" }),
+        "@mnevie/test-local-brain": createFakeOutgoingPlugin({
+          id: "local-brain",
+          displayName: "Local Brain",
+        }),
+      },
+    });
+    try {
+      const state = host.getUiState();
+      expect(state.outgoing.map((s) => s.manifest.id)).toEqual(["local-brain"]);
+      expect(state.routes.some((r) => r.outgoingId === "mnevie")).toBe(false);
+      expect(state.routes).toContainEqual(
+        expect.objectContaining({ incomingId: "whatsapp", outgoingId: "local-brain", enabled: true }),
+      );
+
+      const cleanedUser = JSON.parse(
+        fs.readFileSync(path.join(dir, "connectors.user.json"), "utf8"),
+      ) as { outgoing?: Array<{ id?: string }>; routes?: Array<{ outgoingId?: string }> };
+      expect(cleanedUser.outgoing?.some((o) => o.id === "mnevie")).toBe(false);
+      expect(cleanedUser.routes?.some((r) => r.outgoingId === "mnevie")).toBe(false);
+
+      const cleanedRoutes = JSON.parse(
+        fs.readFileSync(path.join(dir, "routes.json"), "utf8"),
+      ) as { routes: Array<{ outgoingId: string }> };
+      expect(cleanedRoutes.routes.some((r) => r.outgoingId === "mnevie")).toBe(false);
     } finally {
       await host.stop();
     }

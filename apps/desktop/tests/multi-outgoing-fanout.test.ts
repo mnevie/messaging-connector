@@ -21,13 +21,84 @@ import {
   type PlatformAdapters,
   type SecretStore,
 } from "@mnevie/connector-kit/platform";
+import { IngestionClient } from "@mnevie/ingestion-client";
 import { InMemoryIngestionMockServer } from "@mnevie/ingestion-client/testing";
 import { INGESTION_SCOPES } from "@mnevie/ingestion-protocol";
-import mnevieOutgoingPlugin from "@mnevie/outgoing-mnevie";
 
-const testMneviePlugin = {
-  ...mnevieOutgoingPlugin,
-  manifest: { ...mnevieOutgoingPlugin.manifest, id: "ingest-sink" },
+const testMneviePlugin: OutgoingConnectorPlugin<{
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
+  personalToken?: string;
+  sourceInstallationIds?: Record<string, string>;
+}> = {
+  manifest: {
+    id: "ingest-sink",
+    apiVersion: "1.0",
+    direction: "outgoing",
+    displayName: "Test Ingest Sink",
+    subtitle: "In-test outgoing sink",
+    platforms: ["macos", "windows", "linux"],
+    capabilities: {},
+    configSchema: { type: "object" },
+  },
+  async create(ctx: ConnectorPluginContext<{
+    baseUrl?: string;
+    fetchImpl?: typeof fetch;
+    personalToken?: string;
+    sourceInstallationIds?: Record<string, string>;
+  }>): Promise<OutgoingConnectorInstance> {
+    const queued: Array<{ sourceId: string; event: NormalizedIncomingEvent["event"] }> = [];
+    const listeners = new Set<(snapshot: ConnectorSnapshot) => void>();
+    const client = new IngestionClient({
+      baseUrl: ctx.config.baseUrl ?? "https://ingest.mnevie.test",
+      clientVersion: "0.3.0",
+      getAccessToken: async () => ctx.config.personalToken ?? "tok",
+      fetchImpl: ctx.config.fetchImpl ?? fetch,
+    });
+    const getSnapshot = (): ConnectorSnapshot => ({
+      status: "connected",
+      statusLabel: "Connected",
+      queuedEvents: queued.length,
+      uiView: { overviewCard: { metrics: [] }, sections: [] },
+    });
+    const emit = () => {
+      const snap = getSnapshot();
+      for (const l of listeners) l(snap);
+    };
+    return {
+      async start() {},
+      async stop() {
+        listeners.clear();
+      },
+      async ingest(sourceId, events) {
+        for (const item of events) {
+          queued.push({ sourceId, event: item.event });
+        }
+        emit();
+      },
+      getSnapshot,
+      onStateChanged(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      async invokeAction(actionId) {
+        if (actionId !== "drain_now") {
+          return { ok: false, errorCode: "unknown_action" };
+        }
+        let drained = 0;
+        const batch: NormalizedIncomingEvent["event"][] = [];
+        while (queued.length > 0) {
+          batch.push(queued.shift()!.event);
+        }
+        if (batch.length > 0) {
+          await client.ingestEvents(batch as never);
+          drained = batch.length;
+        }
+        emit();
+        return { ok: true, data: { drained, quarantined: 0 } };
+      },
+    };
+  },
 };
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -466,7 +537,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
       outgoing: [
         {
           id: "ingest-sink",
-          package: "@mnevie/outgoing-mnevie",
+          package: "@mnevie/test-ingest-sink",
           enabled: true,
           config: {
             baseUrl: "https://ingest.mnevie.test/v1",
@@ -503,7 +574,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
       secretStoreFactory: () => createInMemorySecretStore(),
       pluginOverrides: {
         "@mnevie/test-gmsg": createEmitterIncomingPlugin("google-messages", "Google Messages", emitters),
-        "@mnevie/outgoing-mnevie": testMneviePlugin,
+        "@mnevie/test-ingest-sink": testMneviePlugin,
         "@mnevie/test-muse": musePlugin,
       },
     });
@@ -626,7 +697,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
       outgoing: [
         {
           id: "ingest-sink",
-          package: "@mnevie/outgoing-mnevie",
+          package: "@mnevie/test-ingest-sink",
           enabled: true,
           config: {
             baseUrl: "https://ingest.mnevie.test/v1",
@@ -652,7 +723,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
 
     const pluginOverrides = {
       "@mnevie/test-gmsg": createEmitterIncomingPlugin("google-messages", "Google Messages", emitters),
-      "@mnevie/outgoing-mnevie": testMneviePlugin,
+      "@mnevie/test-ingest-sink": testMneviePlugin,
       "@mnevie/test-muse": createMuseReadySinkPlugin({ observation: museObs }),
     };
 
@@ -846,7 +917,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
         outgoing: [
           {
             id: "ingest-sink",
-            package: "@mnevie/outgoing-mnevie",
+            package: "@mnevie/test-ingest-sink",
             enabled: true,
             config: {
               baseUrl: "https://ingest.mnevie.test/v1",
@@ -876,7 +947,7 @@ describe("Multi-outgoing fan-out & hot-added destination", () => {
       secretStoreFactory: () => createInMemorySecretStore(),
       pluginOverrides: {
         "@mnevie/test-gmsg": createEmitterIncomingPlugin("google-messages", "Google Messages", emitters),
-        "@mnevie/outgoing-mnevie": testMneviePlugin,
+        "@mnevie/test-ingest-sink": testMneviePlugin,
         "@mnevie/test-muse": createMuseReadySinkPlugin({
           beforeIngest: async () => {
             await blockedMuseGate;

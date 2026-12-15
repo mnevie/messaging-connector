@@ -16,7 +16,6 @@ export const ALLOWED_MNEVIE_PACKAGES = new Set([
   "@mnevie/brain-storage-sqlite",
   "@mnevie/brain-intake",
   "@mnevie/brain-context",
-  "@mnevie/outgoing-mnevie",
   "@mnevie/outgoing-local-brain",
   "@mnevie/incoming-apple-messages",
   "@mnevie/incoming-whatsapp",

@@ -36,7 +36,6 @@
     "@mnevie/ingestion-client": "0.2.0",
     "@mnevie/ingestion-protocol": "0.2.0",
     "@mnevie/outgoing-local-brain": "workspace:*",
-    "@mnevie/outgoing-mnevie": "workspace:*",
     "better-sqlite3-multiple-ciphers": "^13.2.0",
     "electron-updater": "^6.8.11",
     "sqlite-vec": "0.1.9"

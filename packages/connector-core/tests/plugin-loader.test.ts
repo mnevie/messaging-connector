@@ -64,7 +64,7 @@ describe("PluginLoader", () => {
         if (pkgName === "@mnevie/incoming-apple-messages") {
           return { default: incoming };
         }
-        if (pkgName === "@mnevie/outgoing-mnevie") {
+        if (pkgName === "@mnevie/outgoing-local-brain") {
           return { plugin: outgoing };
         }
         throw new Error(`Unknown package ${pkgName}`);
@@ -83,7 +83,7 @@ describe("PluginLoader", () => {
       outgoing: [
         {
           id: "mnevie",
-          package: "@mnevie/outgoing-mnevie",
+          package: "@mnevie/outgoing-local-brain",
           enabled: true,
           config: {},
         },
@@ -94,7 +94,7 @@ describe("PluginLoader", () => {
     const loadedWindows = await loader.loadConfiguredPlugins(config, "windows");
     expect(imported).toEqual([
       "@mnevie/incoming-apple-messages",
-      "@mnevie/outgoing-mnevie",
+      "@mnevie/outgoing-local-brain",
     ]);
 
     expect(loadedWindows.incoming[0]?.available).toBe(false);
@@ -118,14 +118,14 @@ describe("PluginLoader", () => {
         throw new Error("importer should not be called when override matches");
       },
       overrides: {
-        "@mnevie/outgoing-mnevie": { default: outgoing },
+        "@mnevie/outgoing-local-brain": { default: outgoing },
       },
     });
 
     const descriptor = await loader.loadPlugin(
       {
         id: "mnevie",
-        package: "@mnevie/outgoing-mnevie",
+        package: "@mnevie/outgoing-local-brain",
         enabled: true,
         config: {},
       },
@@ -252,7 +252,7 @@ describe("PluginLoader", () => {
     expect(direct.unavailableReason).toContain("linux");
 
     const byId = await loader.loadPlugin(
-      { id: "mnevie", package: "@mnevie/outgoing-mnevie", enabled: true, config: {} },
+      { id: "mnevie", package: "@mnevie/outgoing-local-brain", enabled: true, config: {} },
       "outgoing",
       "windows",
     );

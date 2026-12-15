@@ -98,6 +98,8 @@ let selectedCatalogDestinationId: string | null = null;
 let addDestinationSubmitting = false;
 let addDestinationError: string | null = null;
 let vaultActionFeedback: { tone: "ok" | "error"; message: string } | null = null;
+let mnevieAccountLoading = false;
+let mnevieAccountFeedback: { tone: "ok" | "error"; message: string } | null = null;
 let vaultBackupInspectResult: VaultBackupInspectionView | null = null;
 let vaultExportPathDraft = "";
 let vaultExportPasswordDraft = "";
@@ -672,9 +674,8 @@ function maybeHydrateEmailForwarding(state: AppUiState): void {
   if (!api || typeof api.getState !== "function") {
     return;
   }
-  const mnevieSlot = state.outgoing.find((s) => s.manifest.id === "mnevie");
   const signedInLikely =
-    mnevieSlot?.snapshot?.status === "connected" ||
+    state.mnevieAccount?.status === "authenticated" ||
     state.emailForwardingSummary?.signedIn === true;
   if (!signedInLikely) {
     return;
@@ -1604,6 +1605,69 @@ function renderOverviewView(state: AppUiState): DocumentFragment {
   header.appendChild(titleWrap);
   frag.appendChild(header);
 
+  const mnevieAcct = state.mnevieAccount;
+  if (mnevieAcct && mnevieAcct.status !== "authenticated") {
+    const authBanner = document.createElement("div");
+    authBanner.className = "banner warn";
+    const authTitle = document.createElement("div");
+    authTitle.className = "banner-title";
+    authTitle.textContent =
+      mnevieAcct.status === "requires_reconnect"
+        ? "Mnevie Account Reconnection Required"
+        : "Sign in to Your Mnevie Account";
+    const authBody = document.createElement("div");
+    authBody.className = "banner-body";
+    authBody.textContent =
+      mnevieAcct.status === "requires_reconnect"
+        ? `Your Mnevie session needs to be re-authenticated (${mnevieAcct.lastError ?? "requires_reconnect"}) to sync Cloud Organizer, cloud backups, and AI inference.`
+        : "Sign in with your Mnevie account to enable Cloud Organizer sync, encrypted cloud vault backups, and cloud AI inference.";
+    const authActions = document.createElement("div");
+    authActions.className = "banner-actions";
+    const mnevieApi = bridge.mnevieAccount;
+    if (mnevieApi) {
+      const signInBtn = document.createElement("button");
+      signInBtn.type = "button";
+      signInBtn.className = "btn primary";
+      signInBtn.textContent = mnevieAccountLoading
+        ? "Signing in…"
+        : mnevieAcct.status === "requires_reconnect"
+          ? "Reconnect Mnevie Account"
+          : "Sign in to Mnevie";
+      signInBtn.disabled = mnevieAccountLoading;
+      signInBtn.dataset["focusKey"] = "ov:mnevie-sign-in";
+      signInBtn.addEventListener("click", () => {
+        mnevieAccountLoading = true;
+        mnevieAccountFeedback = null;
+        if (currentState) render(currentState);
+        void mnevieApi
+          .signIn()
+          .then((res) => {
+            mnevieAccountFeedback = res.ok
+              ? { tone: "ok", message: "Signed in to Mnevie." }
+              : {
+                  tone: "error",
+                  message: res.errorMessage ?? "Failed to sign in to Mnevie.",
+                };
+          })
+          .catch(reportAsyncUiError)
+          .finally(() => {
+            mnevieAccountLoading = false;
+            if (currentState) render(currentState);
+          });
+      });
+      authActions.appendChild(signInBtn);
+    }
+    const manageAcctBtn = document.createElement("button");
+    manageAcctBtn.type = "button";
+    manageAcctBtn.className = "btn";
+    manageAcctBtn.textContent = "Vault & Account…";
+    manageAcctBtn.dataset["focusKey"] = "ov:mnevie-account-view";
+    manageAcctBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    authActions.appendChild(manageAcctBtn);
+    authBanner.append(authTitle, authBody, authActions);
+    frag.appendChild(authBanner);
+  }
+
   const vl = state.vaultLifecycle;
   if (vl?.pendingCollision) {
     const colBanner = document.createElement("div");
@@ -2094,6 +2158,69 @@ function renderConnectorDetailView(
   }
   frag.appendChild(header);
 
+  const mnevieAcct = state.mnevieAccount;
+  if (mnevieAcct && mnevieAcct.status !== "authenticated") {
+    const authBanner = document.createElement("div");
+    authBanner.className = "banner warn";
+    const authTitle = document.createElement("div");
+    authTitle.className = "banner-title";
+    authTitle.textContent =
+      mnevieAcct.status === "requires_reconnect"
+        ? "Mnevie Account Reconnection Required"
+        : "Sign in to Your Mnevie Account";
+    const authBody = document.createElement("div");
+    authBody.className = "banner-body";
+    authBody.textContent =
+      mnevieAcct.status === "requires_reconnect"
+        ? `Your Mnevie session needs to be re-authenticated (${mnevieAcct.lastError ?? "requires_reconnect"}) to sync Cloud Organizer, cloud backups, and AI inference.`
+        : "Sign in with your Mnevie account to enable Cloud Organizer sync, encrypted cloud vault backups, and cloud AI inference.";
+    const authActions = document.createElement("div");
+    authActions.className = "banner-actions";
+    const mnevieApi = bridge.mnevieAccount;
+    if (mnevieApi) {
+      const signInBtn = document.createElement("button");
+      signInBtn.type = "button";
+      signInBtn.className = "btn primary";
+      signInBtn.textContent = mnevieAccountLoading
+        ? "Signing in…"
+        : mnevieAcct.status === "requires_reconnect"
+          ? "Reconnect Mnevie Account"
+          : "Sign in to Mnevie";
+      signInBtn.disabled = mnevieAccountLoading;
+      signInBtn.dataset["focusKey"] = "ov:mnevie-sign-in";
+      signInBtn.addEventListener("click", () => {
+        mnevieAccountLoading = true;
+        mnevieAccountFeedback = null;
+        if (currentState) render(currentState);
+        void mnevieApi
+          .signIn()
+          .then((res) => {
+            mnevieAccountFeedback = res.ok
+              ? { tone: "ok", message: "Signed in to Mnevie." }
+              : {
+                  tone: "error",
+                  message: res.errorMessage ?? "Failed to sign in to Mnevie.",
+                };
+          })
+          .catch(reportAsyncUiError)
+          .finally(() => {
+            mnevieAccountLoading = false;
+            if (currentState) render(currentState);
+          });
+      });
+      authActions.appendChild(signInBtn);
+    }
+    const manageAcctBtn = document.createElement("button");
+    manageAcctBtn.type = "button";
+    manageAcctBtn.className = "btn";
+    manageAcctBtn.textContent = "Vault & Account…";
+    manageAcctBtn.dataset["focusKey"] = "ov:mnevie-account-view";
+    manageAcctBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    authActions.appendChild(manageAcctBtn);
+    authBanner.append(authTitle, authBody, authActions);
+    frag.appendChild(authBanner);
+  }
+
   const vl = state.vaultLifecycle;
   if (vl?.pendingCollision) {
     const colBanner = document.createElement("div");
@@ -2347,6 +2474,69 @@ function renderFiltersView(state: AppUiState, connectorId: string): DocumentFrag
   header.append(left, headerActions);
   frag.appendChild(header);
 
+  const mnevieAcct = state.mnevieAccount;
+  if (mnevieAcct && mnevieAcct.status !== "authenticated") {
+    const authBanner = document.createElement("div");
+    authBanner.className = "banner warn";
+    const authTitle = document.createElement("div");
+    authTitle.className = "banner-title";
+    authTitle.textContent =
+      mnevieAcct.status === "requires_reconnect"
+        ? "Mnevie Account Reconnection Required"
+        : "Sign in to Your Mnevie Account";
+    const authBody = document.createElement("div");
+    authBody.className = "banner-body";
+    authBody.textContent =
+      mnevieAcct.status === "requires_reconnect"
+        ? `Your Mnevie session needs to be re-authenticated (${mnevieAcct.lastError ?? "requires_reconnect"}) to sync Cloud Organizer, cloud backups, and AI inference.`
+        : "Sign in with your Mnevie account to enable Cloud Organizer sync, encrypted cloud vault backups, and cloud AI inference.";
+    const authActions = document.createElement("div");
+    authActions.className = "banner-actions";
+    const mnevieApi = bridge.mnevieAccount;
+    if (mnevieApi) {
+      const signInBtn = document.createElement("button");
+      signInBtn.type = "button";
+      signInBtn.className = "btn primary";
+      signInBtn.textContent = mnevieAccountLoading
+        ? "Signing in…"
+        : mnevieAcct.status === "requires_reconnect"
+          ? "Reconnect Mnevie Account"
+          : "Sign in to Mnevie";
+      signInBtn.disabled = mnevieAccountLoading;
+      signInBtn.dataset["focusKey"] = "ov:mnevie-sign-in";
+      signInBtn.addEventListener("click", () => {
+        mnevieAccountLoading = true;
+        mnevieAccountFeedback = null;
+        if (currentState) render(currentState);
+        void mnevieApi
+          .signIn()
+          .then((res) => {
+            mnevieAccountFeedback = res.ok
+              ? { tone: "ok", message: "Signed in to Mnevie." }
+              : {
+                  tone: "error",
+                  message: res.errorMessage ?? "Failed to sign in to Mnevie.",
+                };
+          })
+          .catch(reportAsyncUiError)
+          .finally(() => {
+            mnevieAccountLoading = false;
+            if (currentState) render(currentState);
+          });
+      });
+      authActions.appendChild(signInBtn);
+    }
+    const manageAcctBtn = document.createElement("button");
+    manageAcctBtn.type = "button";
+    manageAcctBtn.className = "btn";
+    manageAcctBtn.textContent = "Vault & Account…";
+    manageAcctBtn.dataset["focusKey"] = "ov:mnevie-account-view";
+    manageAcctBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    authActions.appendChild(manageAcctBtn);
+    authBanner.append(authTitle, authBody, authActions);
+    frag.appendChild(authBanner);
+  }
+
   const vl = state.vaultLifecycle;
   if (vl?.pendingCollision) {
     const colBanner = document.createElement("div");
@@ -2468,6 +2658,69 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
   left.append(h1, sub);
   header.appendChild(left);
   frag.appendChild(header);
+
+  const mnevieAcct = state.mnevieAccount;
+  if (mnevieAcct && mnevieAcct.status !== "authenticated") {
+    const authBanner = document.createElement("div");
+    authBanner.className = "banner warn";
+    const authTitle = document.createElement("div");
+    authTitle.className = "banner-title";
+    authTitle.textContent =
+      mnevieAcct.status === "requires_reconnect"
+        ? "Mnevie Account Reconnection Required"
+        : "Sign in to Your Mnevie Account";
+    const authBody = document.createElement("div");
+    authBody.className = "banner-body";
+    authBody.textContent =
+      mnevieAcct.status === "requires_reconnect"
+        ? `Your Mnevie session needs to be re-authenticated (${mnevieAcct.lastError ?? "requires_reconnect"}) to sync Cloud Organizer, cloud backups, and AI inference.`
+        : "Sign in with your Mnevie account to enable Cloud Organizer sync, encrypted cloud vault backups, and cloud AI inference.";
+    const authActions = document.createElement("div");
+    authActions.className = "banner-actions";
+    const mnevieApi = bridge.mnevieAccount;
+    if (mnevieApi) {
+      const signInBtn = document.createElement("button");
+      signInBtn.type = "button";
+      signInBtn.className = "btn primary";
+      signInBtn.textContent = mnevieAccountLoading
+        ? "Signing in…"
+        : mnevieAcct.status === "requires_reconnect"
+          ? "Reconnect Mnevie Account"
+          : "Sign in to Mnevie";
+      signInBtn.disabled = mnevieAccountLoading;
+      signInBtn.dataset["focusKey"] = "ov:mnevie-sign-in";
+      signInBtn.addEventListener("click", () => {
+        mnevieAccountLoading = true;
+        mnevieAccountFeedback = null;
+        if (currentState) render(currentState);
+        void mnevieApi
+          .signIn()
+          .then((res) => {
+            mnevieAccountFeedback = res.ok
+              ? { tone: "ok", message: "Signed in to Mnevie." }
+              : {
+                  tone: "error",
+                  message: res.errorMessage ?? "Failed to sign in to Mnevie.",
+                };
+          })
+          .catch(reportAsyncUiError)
+          .finally(() => {
+            mnevieAccountLoading = false;
+            if (currentState) render(currentState);
+          });
+      });
+      authActions.appendChild(signInBtn);
+    }
+    const manageAcctBtn = document.createElement("button");
+    manageAcctBtn.type = "button";
+    manageAcctBtn.className = "btn";
+    manageAcctBtn.textContent = "Vault & Account…";
+    manageAcctBtn.dataset["focusKey"] = "ov:mnevie-account-view";
+    manageAcctBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
+    authActions.appendChild(manageAcctBtn);
+    authBanner.append(authTitle, authBody, authActions);
+    frag.appendChild(authBanner);
+  }
 
   const vl = state.vaultLifecycle;
   if (vl?.pendingCollision) {
@@ -4362,6 +4615,122 @@ function renderVaultView(state: AppUiState): DocumentFragment {
 
   const vl = state.vaultLifecycle;
   const vaultApi = bridge.vault;
+  const mnevieAcct = state.mnevieAccount;
+  const mnevieApi = bridge.mnevieAccount;
+
+  // 0. Mnevie Account Connection
+  if (mnevieAcct) {
+    const acctCard = document.createElement("div");
+    acctCard.className = "card";
+    const acctHdr = document.createElement("div");
+    acctHdr.className = "card-header";
+    const acctTitle = document.createElement("h2");
+    acctTitle.textContent = "Mnevie Account";
+    acctHdr.appendChild(acctTitle);
+    acctCard.appendChild(acctHdr);
+
+    if (mnevieAccountFeedback) {
+      const afb = document.createElement("div");
+      afb.className = `banner ${mnevieAccountFeedback.tone === "ok" ? "ok" : "error"}`;
+      afb.textContent = mnevieAccountFeedback.message;
+      acctCard.appendChild(afb);
+    }
+
+    const acctGrid = document.createElement("div");
+    acctGrid.className = "grid";
+    const acctStatusLabel =
+      mnevieAcct.status === "authenticated"
+        ? "Connected"
+        : mnevieAcct.status === "requires_reconnect"
+          ? "Reconnect Required"
+          : "Signed Out";
+    const acctMetrics: Array<{ label: string; value: string }> = [
+      { label: "Status", value: acctStatusLabel },
+      { label: "Cloud Endpoint", value: mnevieAcct.authBaseUrl },
+      ...(mnevieAcct.lastError ? [{ label: "Last Error", value: mnevieAcct.lastError }] : []),
+    ];
+    for (const m of acctMetrics) {
+      const box = document.createElement("div");
+      box.className = "metric";
+      const lbl = document.createElement("div");
+      lbl.className = "label";
+      lbl.textContent = m.label;
+      const val = document.createElement("div");
+      val.className = "val";
+      val.textContent = m.value;
+      box.append(lbl, val);
+      acctGrid.appendChild(box);
+    }
+    acctCard.appendChild(acctGrid);
+
+    if (mnevieApi) {
+      const acctBtnRow = document.createElement("div");
+      acctBtnRow.className = "row";
+      if (mnevieAcct.status !== "authenticated") {
+        const signInBtn = document.createElement("button");
+        signInBtn.type = "button";
+        signInBtn.className = "btn primary";
+        signInBtn.textContent = mnevieAccountLoading
+          ? "Signing in…"
+          : mnevieAcct.status === "requires_reconnect"
+            ? "Reconnect Mnevie Account"
+            : "Sign in to Mnevie";
+        signInBtn.disabled = mnevieAccountLoading;
+        signInBtn.dataset["focusKey"] = "vault:mnevie-sign-in";
+        signInBtn.addEventListener("click", () => {
+          mnevieAccountLoading = true;
+          mnevieAccountFeedback = null;
+          if (currentState) render(currentState);
+          void mnevieApi
+            .signIn()
+            .then((res) => {
+              mnevieAccountFeedback = res.ok
+                ? { tone: "ok", message: "Signed in to Mnevie." }
+                : {
+                    tone: "error",
+                    message: res.errorMessage ?? "Failed to sign in to Mnevie.",
+                  };
+            })
+            .catch(reportAsyncUiError)
+            .finally(() => {
+              mnevieAccountLoading = false;
+              if (currentState) render(currentState);
+            });
+        });
+        acctBtnRow.appendChild(signInBtn);
+      } else {
+        const signOutBtn = document.createElement("button");
+        signOutBtn.type = "button";
+        signOutBtn.className = "btn";
+        signOutBtn.textContent = mnevieAccountLoading ? "Signing out…" : "Sign out of Mnevie";
+        signOutBtn.disabled = mnevieAccountLoading;
+        signOutBtn.dataset["focusKey"] = "vault:mnevie-sign-out";
+        signOutBtn.addEventListener("click", () => {
+          mnevieAccountLoading = true;
+          mnevieAccountFeedback = null;
+          if (currentState) render(currentState);
+          void mnevieApi
+            .signOut()
+            .then((res) => {
+              mnevieAccountFeedback = res.ok
+                ? { tone: "ok", message: "Signed out of Mnevie." }
+                : {
+                    tone: "error",
+                    message: res.errorMessage ?? "Failed to sign out of Mnevie.",
+                  };
+            })
+            .catch(reportAsyncUiError)
+            .finally(() => {
+              mnevieAccountLoading = false;
+              if (currentState) render(currentState);
+            });
+        });
+        acctBtnRow.appendChild(signOutBtn);
+      }
+      acctCard.appendChild(acctBtnRow);
+    }
+    frag.appendChild(acctCard);
+  }
 
   // 1. Vault Binding Summary
   const summaryCard = document.createElement("div");

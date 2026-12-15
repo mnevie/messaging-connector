@@ -18,7 +18,7 @@ test("checkBoundaries passes on clean plugin workspace structure", () => {
   withTempWorkspace((dir) => {
     fs.mkdirSync(path.join(dir, "packages/incoming-apple-messages/src"), { recursive: true });
     fs.mkdirSync(path.join(dir, "packages/incoming-whatsapp/src"), { recursive: true });
-    fs.mkdirSync(path.join(dir, "packages/outgoing-mnevie/src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "packages/outgoing-local-brain/src"), { recursive: true });
     fs.mkdirSync(path.join(dir, "apps/desktop/src/runtime"), { recursive: true });
     fs.writeFileSync(
       path.join(dir, "packages/incoming-apple-messages/src/index.ts"),
@@ -29,8 +29,8 @@ test("checkBoundaries passes on clean plugin workspace structure", () => {
       'import "@mnevie/connector-core";\nexport const y = 2;\n',
     );
     fs.writeFileSync(
-      path.join(dir, "packages/outgoing-mnevie/src/index.ts"),
-      'import "@mnevie/connector-core";\nimport "@mnevie/ingestion-client";\nexport const z = 3;\n',
+      path.join(dir, "packages/outgoing-local-brain/src/index.ts"),
+      'import "@mnevie/connector-core";\nexport const z = 3;\n',
     );
     fs.writeFileSync(
       path.join(dir, "apps/desktop/src/main.ts"),
@@ -69,7 +69,7 @@ test("checkBoundaries enforces strict directional isolation in packages/incoming
 
     fs.writeFileSync(
       path.join(dir, "packages/incoming-apple-messages/src/bad-outgoing.ts"),
-      'import "@mnevie/outgoing-mnevie";\n',
+      'import "@mnevie/outgoing-local-brain";\n',
     );
     assert.throws(() => checkBoundaries(dir), /Forbidden outgoing\/client\/cross-incoming dependency/);
     fs.rmSync(path.join(dir, "packages/incoming-apple-messages/src/bad-outgoing.ts"));
@@ -114,7 +114,7 @@ test("checkBoundaries rejects static plugin imports in apps/desktop/src/runtime 
     fs.mkdirSync(path.join(dir, "apps/desktop/src/ui"), { recursive: true });
     fs.writeFileSync(
       path.join(dir, "apps/desktop/src/ui/bad.ts"),
-      'import out from "@mnevie/outgoing-mnevie";\nexport default out;\n',
+      'import out from "@mnevie/outgoing-local-brain";\nexport default out;\n',
     );
     assert.throws(() => checkBoundaries(dir), /Static plugin import forbidden/);
   });
@@ -194,52 +194,50 @@ test("checkBoundaries allows @mnevie/connector-core and rejects forbidden import
   });
 });
 
-test("checkBoundaries allows @mnevie/outgoing-mnevie and enforces isolation in packages/outgoing-*", () => {
+test("checkBoundaries allows @mnevie/outgoing-local-brain and enforces isolation in packages/outgoing-*", () => {
   withTempWorkspace((dir) => {
-    fs.mkdirSync(path.join(dir, "packages/outgoing-mnevie/src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "packages/outgoing-local-brain/src"), { recursive: true });
     fs.writeFileSync(
-      path.join(dir, "packages/outgoing-mnevie/package.json"),
+      path.join(dir, "packages/outgoing-local-brain/package.json"),
       JSON.stringify({
-        name: "@mnevie/outgoing-mnevie",
+        name: "@mnevie/outgoing-local-brain",
         dependencies: {
           "@mnevie/connector-core": "workspace:*",
           "@mnevie/connector-kit": "0.1.0",
-          "@mnevie/ingestion-client": "0.2.0",
-          "@mnevie/ingestion-protocol": "0.2.0",
         },
       }),
     );
     fs.writeFileSync(
-      path.join(dir, "packages/outgoing-mnevie/src/index.ts"),
-      'import "@mnevie/connector-core";\nimport "@mnevie/ingestion-client";\n',
+      path.join(dir, "packages/outgoing-local-brain/src/index.ts"),
+      'import "@mnevie/connector-core";\n',
     );
     assert.equal(checkBoundaries(dir).sourceFilesChecked, 1);
 
     const incomingPkg = ["@mnevie", "incoming-whatsapp"].join("/");
     fs.writeFileSync(
-      path.join(dir, "packages/outgoing-mnevie/src/bad-incoming.ts"),
+      path.join(dir, "packages/outgoing-local-brain/src/bad-incoming.ts"),
       `import "${incomingPkg}";\n`,
     );
     assert.throws(() => checkBoundaries(dir), /Forbidden incoming\/cross-outgoing dependency/);
-    fs.rmSync(path.join(dir, "packages/outgoing-mnevie/src/bad-incoming.ts"));
+    fs.rmSync(path.join(dir, "packages/outgoing-local-brain/src/bad-incoming.ts"));
 
     const otherOutgoingPkg = ["@mnevie", "outgoing-muse"].join("/");
     fs.writeFileSync(
-      path.join(dir, "packages/outgoing-mnevie/src/bad-outgoing.ts"),
+      path.join(dir, "packages/outgoing-local-brain/src/bad-outgoing.ts"),
       `import "${otherOutgoingPkg}";\n`,
     );
     assert.throws(() => checkBoundaries(dir), /Forbidden incoming\/cross-outgoing dependency/);
-    fs.rmSync(path.join(dir, "packages/outgoing-mnevie/src/bad-outgoing.ts"));
+    fs.rmSync(path.join(dir, "packages/outgoing-local-brain/src/bad-outgoing.ts"));
 
     fs.writeFileSync(
-      path.join(dir, "packages/outgoing-mnevie/src/bad-jid.ts"),
+      path.join(dir, "packages/outgoing-local-brain/src/bad-jid.ts"),
       `export const jid = "15551234567@${["s.whatsapp", "net"].join(".")}";\n`,
     );
     assert.throws(() => checkBoundaries(dir), /legacy WhatsApp JID literal/);
-    fs.rmSync(path.join(dir, "packages/outgoing-mnevie/src/bad-jid.ts"));
+    fs.rmSync(path.join(dir, "packages/outgoing-local-brain/src/bad-jid.ts"));
 
     fs.writeFileSync(
-      path.join(dir, "packages/outgoing-mnevie/src/bad-apple.ts"),
+      path.join(dir, "packages/outgoing-local-brain/src/bad-apple.ts"),
       `export const db = "${["chat", "db"].join(".")}";\n`,
     );
     assert.throws(() => checkBoundaries(dir), /Apple Messages chat\.db reference/);
