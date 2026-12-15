@@ -529,14 +529,14 @@ describe("ADR 008 Automated Acceptance Suite (A1-A15, MNE-877)", () => {
     expect(kp.keyFingerprintSha256).toMatch(/^[a-f0-9]{64}$/);
   });
 
-  it("A6: *.mnevie.direct ACME DNS-01 TLS lifecycle, RFC 1918 IP validation, DNS rebinding check, and --trusted-origin policy", async () => {
+  it("A6: *.mnevie.net ACME DNS-01 TLS lifecycle, RFC 1918 IP validation, DNS rebinding check, and --trusted-origin policy", async () => {
     const baseDir = makeTempDir("adr008-a6-tls-");
     const privateLanIp = [192, 168, 50, 20].join(".");
     expect(isPrivateRfc1918Ipv4(privateLanIp)).toBe(true);
     expect(isPrivateRfc1918Ipv4("8.8.8.8")).toBe(false);
 
     const hostname = buildDirectHostname("homebox01");
-    expect(hostname).toBe("homebox01.mnevie.direct");
+    expect(hostname).toBe("homebox01.mnevie.net");
 
     const okRebind = await checkDnsRebindingRisk(hostname, privateLanIp, async () => [privateLanIp]);
     expect(okRebind.matchesLocalIp).toBe(true);
@@ -602,7 +602,7 @@ describe("ADR 008 Automated Acceptance Suite (A1-A15, MNE-877)", () => {
 
     const issuedCert = await certManager.issueOrRenewCertificate(true);
     expect(txtChallengeSet).toBe(true);
-    expect(issuedCert.hostname).toBe("homebox01.mnevie.direct");
+    expect(issuedCert.hostname).toBe("homebox01.mnevie.net");
     expect((await certManager.evaluateLanTlsServeStatus()).canServe).toBe(true);
 
     // --trusted-origin enforces strict HTTPS origin and rejects HTTP origins
@@ -611,7 +611,7 @@ describe("ADR 008 Automated Acceptance Suite (A1-A15, MNE-877)", () => {
     expect(() => new TrustedOriginPolicy("http://brain.example.ts.net")).toThrow();
   });
 
-  it("A7: Strict session cookies (__Host-), Host/Origin isolation against sibling *.mnevie.direct, idle timeout, and immediate lock/switch revocation", async () => {
+  it("A7: Strict session cookies (__Host-), Host/Origin isolation against sibling *.mnevie.net, idle timeout, and immediate lock/switch revocation", async () => {
     const baseDir = makeTempDir("adr008-a7-sess-");
     let nowMs = Date.parse("2026-12-15T12:00:00Z");
     const store = new ProfileStore({ baseDir, defaultMode: "family", now: () => nowMs });
@@ -641,12 +641,12 @@ describe("ADR 008 Automated Acceptance Suite (A1-A15, MNE-877)", () => {
     expect(issued.cookieHeader).toContain("Secure");
     expect(issued.cookieHeader).not.toContain("Domain=");
 
-    // Reject sibling *.mnevie.direct origin
+    // Reject sibling *.mnevie.net origin
     expect(
       validateHostAndOrigin({
-        expectedOrigin: "https://home-a.mnevie.direct:8443",
-        hostHeader: "home-a.mnevie.direct:8443",
-        originHeader: "https://home-b.mnevie.direct:8443",
+        expectedOrigin: "https://home-a.mnevie.net:8443",
+        hostHeader: "home-a.mnevie.net:8443",
+        originHeader: "https://home-b.mnevie.net:8443",
         method: "POST",
       }).ok,
     ).toBe(false);

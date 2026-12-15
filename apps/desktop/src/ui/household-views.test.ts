@@ -237,7 +237,7 @@ describe("ADR 008 Phase 4: web-bridge.ts, Household Views & Per-Profile Organize
             platform: "linux",
             listenerKind: "lan_direct",
             lanEnabled: true,
-            directHostname: "box.mnevie.direct",
+            directHostname: "box.mnevie.net",
             session: staleMode
               ? null
               : {
@@ -284,7 +284,7 @@ describe("ADR 008 Phase 4: web-bridge.ts, Household Views & Per-Profile Organize
 
     const windowListeners = new Map<string, (ev: { persisted?: boolean }) => void>();
     const bridge = new DaemonWebBridge({
-      baseOrigin: "https://box.mnevie.direct:8443",
+      baseOrigin: "https://box.mnevie.net:8443",
       fetchImpl: fakeFetch,
       eventSourceFactory: () => fakeEventSource,
       windowEvents: {
@@ -352,7 +352,7 @@ describe("ADR 008 Phase 4: web-bridge.ts, Household Views & Per-Profile Organize
       platform: "linux",
       listenerKind: "lan_direct",
       lanEnabled: true,
-      directHostname: "box.mnevie.direct",
+      directHostname: "box.mnevie.net",
       session: null,
       pickerProfiles: [],
     };
@@ -512,7 +512,7 @@ describe("ADR 008 Phase 4: web-bridge.ts, Household Views & Per-Profile Organize
       cloudConnectivity: { status: "connected", lastCheckedAtIso: "2026-07-15T10:00:00.000Z" },
       tlsCertificate: {
         enabled: true,
-        hostname: "box.mnevie.direct",
+        hostname: "box.mnevie.net",
         canServe: true,
         expiresAtIso: "2026-08-01T00:00:00.000Z",
         renewalDue: true,

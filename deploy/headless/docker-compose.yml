@@ -1,5 +1,5 @@
 # Primary Household Appliance Deployment (ADR 008)
-# Uses network_mode: host so *.mnevie.direct detects the host's primary RFC 1918
+# Uses network_mode: host so *.mnevie.net detects the host's primary RFC 1918
 # LAN interface and supports optional mDNS discovery.
 #
 # Prerequisites:

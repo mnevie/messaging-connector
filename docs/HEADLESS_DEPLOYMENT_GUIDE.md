@@ -57,7 +57,7 @@ Use [`deploy/headless/docker-compose.yml`](../deploy/headless/docker-compose.yml
 ```bash
 docker compose -f deploy/headless/docker-compose.yml up -d
 ```
-- Uses `network_mode: host` so `*.mnevie.direct` automatically detects the host's primary RFC 1918 private LAN IPv4 address and supports optional mDNS discovery.
+- Uses `network_mode: host` so `*.mnevie.net` automatically detects the host's primary RFC 1918 private LAN IPv4 address and supports optional mDNS discovery.
 - Runs as non-root UID/GID `10001:10001` with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`.
 - Mounts persistent data at `/var/lib/mnevie-brain` (local SSD volume) and the external keyfile read-only at `/run/secrets/mnevie-master.key`.
 - **Never** mounts `/var/run/docker.sock` inside the Brain container.
@@ -100,12 +100,12 @@ Copy [`deploy/headless/launchd/com.mnevie.brain.headless.plist`](../deploy/headl
 
 ---
 
-## 5. `*.mnevie.direct` HTTPS TLS & Router DNS-Rebinding Guidance
+## 5. `*.mnevie.net` HTTPS TLS & Router DNS-Rebinding Guidance
 
-- Each claimed appliance generates a local Ed25519 identity keypair and provisions a unique `<appliance-id>.mnevie.direct` hostname pointing to its private RFC 1918 LAN IPv4 address, with automated ACME DNS-01 Let's Encrypt certificates stored under `<baseDir>/host-tls/`.
+- Each claimed appliance generates a local Ed25519 identity keypair and provisions a unique `<appliance-id>.mnevie.net` hostname pointing to its private RFC 1918 LAN IPv4 address, with automated ACME DNS-01 Let's Encrypt certificates stored under `<baseDir>/host-tls/`.
 - **Router DNS-Rebinding Protection:** Some consumer routers (OpenWrt `dnsmasq`, pfSense/OPNsense Unbound, UniFi, FRITZ!Box, Pi-hole) strip DNS `A` responses that resolve to private RFC 1918 LAN ranges.
-  - The daemon runs an automatic DNS-rebinding diagnostic check and surfaces a clear warning in **Updates & Diagnostics** if `<appliance-id>.mnevie.direct` fails to resolve to the host's local LAN IP.
-  - **Fix:** Add `mnevie.direct` to your router's DNS rebinding exception list (e.g., `rebind-domain-ok=/mnevie.direct/` in dnsmasq, or `private-domain: "mnevie.direct"` in Unbound), **or** deploy behind Tailscale Serve / Caddy using `--trusted-origin`.
+  - The daemon runs an automatic DNS-rebinding diagnostic check and surfaces a clear warning in **Updates & Diagnostics** if `<appliance-id>.mnevie.net` fails to resolve to the host's local LAN IP.
+  - **Fix:** Add `mnevie.net` to your router's DNS rebinding exception list (e.g., `rebind-domain-ok=/mnevie.net/` in dnsmasq, or `private-domain: "mnevie.net"` in Unbound), **or** deploy behind Tailscale Serve / Caddy using `--trusted-origin`.
 - **Stale-Clock Cold-Boot Protection (Raspberry Pi 5 without RTC):** On hosts without a battery-backed RTC, `TrustedTimeGate` blocks TLS certificate issuance/renewal and cloud writer leases until system time passes the plausibility floor and NTP sync completes (`systemd-timesyncd` / `chrony`), while keeping local console recovery accessible.
 
 ---

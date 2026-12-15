@@ -126,7 +126,7 @@ describe("Phase 3: Box Admin Governance, §4.3 Role Isolation, Console Successio
     const baseDir = createTempDir("mnevie-gov-roles-");
     const nowMs = Date.UTC(2026, 6, 1, 12, 0, 0);
     const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
-    const audience = "https://box-gov.mnevie.direct";
+    const audience = "https://box-gov.mnevie.net";
 
     const store = new ProfileStore({ baseDir, defaultMode: "family", now: () => nowMs });
     const keyProvider = createTestKeyProvider(baseDir);
@@ -300,10 +300,10 @@ describe("Phase 3: Box Admin Governance, §4.3 Role Isolation, Console Successio
     const baseDir = createTempDir("mnevie-d11-");
     const nowMs = Date.UTC(2026, 6, 1, 12, 0, 0);
     const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
-    const audience = "https://box-d11.mnevie.direct";
+    const audience = "https://box-d11.mnevie.net";
 
     const store = new ProfileStore({ baseDir, defaultMode: "family", now: () => nowMs });
-    await store.updateLanConfig({ enabled: true, applianceId: "box-d11", directHostname: "box-d11.mnevie.direct" });
+    await store.updateLanConfig({ enabled: true, applianceId: "box-d11", directHostname: "box-d11.mnevie.net" });
     const keyProvider = createTestKeyProvider(baseDir);
     const keyStore = new ApplianceIdentityKeyStore({
       baseDir,

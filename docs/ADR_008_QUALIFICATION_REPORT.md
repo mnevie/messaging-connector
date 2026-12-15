@@ -27,8 +27,8 @@ This report records the automated ADR 008 acceptance suite (**`A1`–`A15`**) an
 | **A3** | Multi-profile isolation (10-profile ceiling, 11th rejected, path traversal & symlink escape rejected, AAD-bound per-profile key unwrap, connector DEK denial) | `adr008-acceptance.test.ts`, `profile-store.test.ts` | PASS |
 | **A4** | Capability matrix gating (`single_user` vs `family`, `desktop` vs `headless`; Apple Messages/Native Contacts/Google Messages disabled in family/headless; WhatsApp enabled on Linux/headless) | `adr008-acceptance.test.ts`, `phase1-runtime.test.ts` | PASS |
 | **A5** | First-boot LAN claim flow (single-use claim code, brute-force lockouts, claim race safety) + Ed25519 appliance identity keypair | `adr008-acceptance.test.ts`, `appliance-tls-claim.test.ts` | PASS |
-| **A6** | `*.mnevie.direct` HTTPS ACME DNS-01 TLS lifecycle, RFC 1918 LAN IP validation, DNS rebinding check, `--trusted-origin` loopback fallback | `adr008-acceptance.test.ts`, `appliance-tls-claim.test.ts` | PASS |
-| **A7** | `__Host-mnevie_session` strict cookies, Host/Origin isolation against sibling `*.mnevie.direct`, idle timeout ignoring polls, immediate lock/switch revocation | `adr008-acceptance.test.ts`, `sessions-and-auth.test.ts` | PASS |
+| **A6** | `*.mnevie.net` HTTPS ACME DNS-01 TLS lifecycle, RFC 1918 LAN IP validation, DNS rebinding check, `--trusted-origin` loopback fallback | `adr008-acceptance.test.ts`, `appliance-tls-claim.test.ts` | PASS |
+| **A7** | `__Host-mnevie_session` strict cookies, Host/Origin isolation against sibling `*.mnevie.net`, idle timeout ignoring polls, immediate lock/switch revocation | `adr008-acceptance.test.ts`, `sessions-and-auth.test.ts` | PASS |
 | **A8** | Single-user desktop shell private-pipe (`fd 3`) launch secret, fail-closed peer UID/PID reattach, `powerMonitor` lock/suspend -> `/api/v1/auth/lock`, crash-safe mode transition & boot resume | `adr008-acceptance.test.ts`, `embedded-daemon-shell.test.ts` | PASS |
 | **A9** | Role matrix enforcement (`AdminGovernanceManager` + Web API): Box Admin strictly denied private member data/connectors/grants/exports/diagnostics | `adr008-acceptance.test.ts`, `admin-and-local-mcp.test.ts`, `web-api-server.test.ts` | PASS |
 | **A10** | Invitations, staged enrollment, role transfer, immediate removal + erasure, and local-console-only last-admin succession (`consoleRecoverLastAdmin`) | `adr008-acceptance.test.ts`, `admin-and-local-mcp.test.ts` | PASS |
@@ -87,7 +87,7 @@ The following dimensions **cannot** be substituted by a 15-second developer lapt
 | Long-horizon memory leak & RSS plateau detection | Short-window RSS verified | Verify flat 72h RSS trend (`<= 3.5 GiB` / `<= 6.5 GiB`) |
 | Thermal throttling & sustained CPU ceiling (`<= 45%` / `<= 75%`) | Not applicable on desktop dev host | Measure under passive/compact cooling on N100/N150 & RPi 5 |
 | Flash/NVMe WAL write amplification & checkpoint stability | Verified across 15s + restart | Measure 72h SMART/IOPS & WAL growth on target SSDs |
-| Real LAN `*.mnevie.direct` ACME DNS-01 + DHCP IP churn + router DNS rebinding | Unit/mocked in A6 | Verify on physical home routers & real Let's Encrypt staging/prod |
+| Real LAN `*.mnevie.net` ACME DNS-01 + DHCP IP churn + router DNS rebinding | Unit/mocked in A6 | Verify on physical home routers & real Let's Encrypt staging/prod |
 | RTC-less cold-boot NTP recovery | Mocked clock in A1 | Power-cycle physical Raspberry Pi 5 without RTC battery |
 
 ### Physical Hardware Soak Command

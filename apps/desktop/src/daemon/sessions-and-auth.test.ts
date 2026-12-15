@@ -89,11 +89,11 @@ describe("Phase 3: __Host- Sessions, Picker Isolation, Timeouts, Locking & Cloud
       { profileId: alice.profileId, displayName: "Alice", avatarId: "cat" },
     ]);
 
-    // Sibling *.mnevie.direct origin rejected!
+    // Sibling *.mnevie.net origin rejected!
     const siblingCheck = validateHostAndOrigin({
-      expectedOrigin: "https://box-a.mnevie.direct",
-      hostHeader: "box-a.mnevie.direct",
-      originHeader: "https://box-b.mnevie.direct",
+      expectedOrigin: "https://box-a.mnevie.net",
+      hostHeader: "box-a.mnevie.net",
+      originHeader: "https://box-b.mnevie.net",
       method: "POST",
     });
     expect(siblingCheck.ok).toBe(false);
@@ -310,7 +310,7 @@ describe("Phase 3: __Host- Sessions, Picker Isolation, Timeouts, Locking & Cloud
   it("validates 60s signed cloud UI proofs, rejects cross-purpose/replays/user mismatches, and redacts device_code & user_code", async () => {
     const nowMs = Date.UTC(2026, 6, 1, 12, 0, 0);
     const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
-    const audience = "https://box-a.mnevie.direct";
+    const audience = "https://box-a.mnevie.net";
 
     let capturedNonce = "";
     const fakeFetch: typeof fetch = async (input, init) => {

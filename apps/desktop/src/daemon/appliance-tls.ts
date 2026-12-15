@@ -11,7 +11,7 @@ import { TrustedTimeGate } from "../runtime/trusted-time-gate.js";
 import { AuditLog } from "./audit-log.js";
 import { writeFileAtomicSync0600 } from "./profile-store.js";
 
-export const MNEVIE_DIRECT_SUFFIX = "mnevie.direct";
+export const MNEVIE_DIRECT_SUFFIX = "mnevie.net";
 export const DEFAULT_CERT_RENEWAL_LEAD_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 export const LOOPBACK_PROXY_HOST = "127.0.0.1";
 
@@ -565,7 +565,7 @@ export class DhcpIpWatcher {
 }
 
 // ============================================================================
-// RFC 8555 ACME DNS-01 Certificate Manager (`<appliance-id>.mnevie.direct`)
+// RFC 8555 ACME DNS-01 Certificate Manager (`<appliance-id>.mnevie.net`)
 // ============================================================================
 
 export interface AcmeDns01OrderChallenge {
@@ -873,7 +873,7 @@ export class AcmeDns01CertificateManager {
   }
 
   /**
-   * Orders and persists an exact-name `<appliance-id>.mnevie.direct` TLS certificate
+   * Orders and persists an exact-name `<appliance-id>.mnevie.net` TLS certificate
    * via ACME DNS-01. Enforces `TrustedTimeGate`, ensures local private key never
    * leaves the appliance, and ALWAYS cleans up `_acme-challenge` TXT in `finally`.
    */

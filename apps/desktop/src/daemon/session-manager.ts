@@ -198,7 +198,7 @@ export function getAuthSecurityResponseHeaders(): Readonly<Record<string, string
 
 /**
  * Validates `Host` and `Origin` headers strictly for daemon UI HTTP requests,
- * explicitly rejecting sibling `*.mnevie.direct` origins or mismatched hosts.
+ * explicitly rejecting sibling `*.mnevie.net` origins or mismatched hosts.
  */
 export function validateHostAndOrigin(params: {
   expectedOrigin: string;
