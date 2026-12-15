@@ -110,6 +110,32 @@ export class DesktopLaunchSecretBroker {
   }
 
   /**
+   * Registers a single-use launch secret received exclusively over a private
+   * parent-child pipe from the launching desktop shell process.
+   */
+  registerLaunchSecretFromPipe(secret: string): { expiresAtIso: string } {
+    const trimmed = secret.trim();
+    if (trimmed.length < 16) {
+      throw new SessionAuthError(
+        "launch_secret_invalid",
+        "Launch secret received over private pipe is invalid.",
+        400,
+      );
+    }
+    const nowMs = this.now();
+    const expiresAtMs = nowMs + this.launchSecretTtlMs;
+    this.pendingLaunchSecret = {
+      secretHash: sha256Hex(trimmed),
+      issuedAtMs: nowMs,
+      expiresAtMs,
+      consumed: false,
+    };
+    return {
+      expiresAtIso: new Date(expiresAtMs).toISOString(),
+    };
+  }
+
+  /**
    * Exchanges the single-use launch secret on the loopback desktop listener
    * for a `loopback_http` session. Strictly rejects replays, expiry, and
    * non-loopback listeners (e.g., `--trusted-origin` proxy!).

@@ -1,0 +1,46 @@
+# Fallback Household Deployment behind Tailscale Serve / Caddy (--trusted-origin)
+# Use this compose file when network_mode: host is unavailable (e.g., Docker Desktop,
+# segmented container networks, or explicit reverse-proxy TLS termination).
+#
+# The Brain daemon binds strictly to loopback (127.0.0.1:8443) and requires an
+# explicit HTTPS --trusted-origin (e.g., https://brain.tailnet.ts.net).
+# Never mount /var/run/docker.sock into this container.
+
+services:
+  mnevie-brain:
+    image: ghcr.io/mnevie/mnevie-brain-headless:0.3.0
+    container_name: mnevie-brain
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    ports:
+      - "127.0.0.1:8443:8443"
+    environment:
+      NODE_ENV: production
+      MNEVIE_DATA_DIR: /var/lib/mnevie-brain
+      MNEVIE_HOST_KIND: headless
+      MNEVIE_RUNTIME_MODE: family
+      MNEVIE_KEYFILE_PATH: /run/secrets/mnevie-master.key
+      MNEVIE_TRUSTED_ORIGIN: ${MNEVIE_TRUSTED_ORIGIN:?Set MNEVIE_TRUSTED_ORIGIN to your HTTPS reverse proxy origin}
+    command:
+      - "--data-dir"
+      - "/var/lib/mnevie-brain"
+      - "--host-kind"
+      - "headless"
+      - "--runtime-mode"
+      - "family"
+      - "--key-provider"
+      - "docker_keyfile"
+      - "--trusted-origin"
+      - "${MNEVIE_TRUSTED_ORIGIN}"
+    volumes:
+      - /var/lib/mnevie-brain:/var/lib/mnevie-brain:rw
+      - /etc/mnevie/master.key:/run/secrets/mnevie-master.key:ro
+    mem_limit: 4g
+    cpus: 3.5

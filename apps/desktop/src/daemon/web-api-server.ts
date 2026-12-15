@@ -15,6 +15,7 @@ import {
 } from "@mnevie/connector-core";
 import { redactDeviceAuthSensitiveData } from "@mnevie/connector-kit/auth";
 import { getPlatformKind } from "@mnevie/connector-kit/platform";
+import { DESKTOP_CONNECTOR_VERSION } from "../runtime/app-version.js";
 import { probeFreeDiskBytes } from "../runtime/system-resource-monitor.js";
 import {
   AdminGovernanceError,
@@ -37,6 +38,7 @@ import {
 } from "./claim-manager.js";
 import { DaemonLocalMcpError, DaemonLocalMcpManager } from "./daemon-local-mcp.js";
 import {
+  DesktopLaunchSecretBroker,
   LocalOsAuthError,
   type LocalOsAuthenticator,
   type LocalSensitiveOperation,
@@ -345,6 +347,7 @@ export interface DaemonWebApiServerOptions {
   cloudAuth: UiCloudAuthCoordinator;
   localMcpManager?: DaemonLocalMcpManager;
   localOsAuthenticator?: LocalOsAuthenticator;
+  launchSecretBroker?: DesktopLaunchSecretBroker;
   certManager?: AcmeDns01CertificateManager;
   keyStore?: ApplianceIdentityKeyStore;
   auditLog?: AuditLog;
@@ -935,6 +938,7 @@ export class DaemonWebApiServer {
   readonly cloudAuth: UiCloudAuthCoordinator;
   readonly localMcpManager?: DaemonLocalMcpManager;
   readonly localOsAuthenticator?: LocalOsAuthenticator;
+  readonly launchSecretBroker?: DesktopLaunchSecretBroker;
   readonly certManager?: AcmeDns01CertificateManager;
   readonly keyStore?: ApplianceIdentityKeyStore;
   readonly auditLog: AuditLog;
@@ -981,6 +985,7 @@ export class DaemonWebApiServer {
     this.cloudAuth = options.cloudAuth;
     this.localMcpManager = options.localMcpManager;
     this.localOsAuthenticator = options.localOsAuthenticator;
+    this.launchSecretBroker = options.launchSecretBroker;
     this.certManager = options.certManager;
     this.keyStore = options.keyStore;
     this.auditLog = options.auditLog ?? options.profileStore.auditLog;
@@ -1034,14 +1039,67 @@ export class DaemonWebApiServer {
     this.backupProvider =
       options.backupProvider ?? createDefaultBackupProvider(this.profileStore, this.now);
     this.telemetryProvider = options.telemetryProvider ?? {
-      getUpdaterInfo: () => ({
-        daemonVersion: "0.2.17",
-        updaterVersion: "0.2.17",
-        status: "up_to_date",
-        availableVersion: null,
-        lastCheckAtIso: new Date(this.now()).toISOString(),
-        lastFailureReport: null,
-      }),
+      getUpdaterInfo: () => {
+        const updaterStatusPath = path.join(
+          this.profileStore.baseDir,
+          "state",
+          "updater-status.json",
+        );
+        if (fs.existsSync(updaterStatusPath)) {
+          try {
+            const raw = JSON.parse(fs.readFileSync(updaterStatusPath, "utf8")) as Record<
+              string,
+              unknown
+            >;
+            const validStatuses = new Set([
+              "idle",
+              "checking",
+              "available",
+              "downloading",
+              "downloaded",
+              "up_to_date",
+              "error",
+            ]);
+            const rawStatus = typeof raw["status"] === "string" ? raw["status"] : "idle";
+            const status = (
+              validStatuses.has(rawStatus)
+                ? rawStatus
+                : rawStatus === "deferred_window"
+                  ? "available"
+                  : rawStatus === "applying"
+                    ? "downloading"
+                    : "idle"
+            ) as UpdaterDiagnosticsInfo["status"];
+            return {
+              daemonVersion:
+                typeof raw["daemonVersion"] === "string"
+                  ? raw["daemonVersion"]
+                  : DESKTOP_CONNECTOR_VERSION,
+              updaterVersion:
+                typeof raw["updaterVersion"] === "string"
+                  ? raw["updaterVersion"]
+                  : DESKTOP_CONNECTOR_VERSION,
+              status,
+              availableVersion:
+                typeof raw["availableVersion"] === "string" ? raw["availableVersion"] : null,
+              lastCheckAtIso:
+                typeof raw["lastCheckAtIso"] === "string" ? raw["lastCheckAtIso"] : null,
+              lastFailureReport:
+                typeof raw["lastFailureReport"] === "string" ? raw["lastFailureReport"] : null,
+            };
+          } catch {
+            // Fall through to default version snapshot.
+          }
+        }
+        return {
+          daemonVersion: DESKTOP_CONNECTOR_VERSION,
+          updaterVersion: DESKTOP_CONNECTOR_VERSION,
+          status: "up_to_date",
+          availableVersion: null,
+          lastCheckAtIso: new Date(this.now()).toISOString(),
+          lastFailureReport: null,
+        };
+      },
       getCloudConnectivity: () => ({
         status: "connected",
         lastCheckedAtIso: new Date(this.now()).toISOString(),
@@ -1715,6 +1773,59 @@ export class DaemonWebApiServer {
           localAuthReceiptId: receiptId,
           expiresAtIso: new Date(expiresAtMs).toISOString(),
         });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/v1/auth/desktop-loopback") {
+        if (this.listenerKind !== "loopback_http") {
+          this.sendError(
+            res,
+            403,
+            "launch_secret_listener_forbidden",
+            "Desktop loopback authentication is strictly restricted to loopback_http.",
+          );
+          return;
+        }
+        const reg = this.profileStore.loadRegistry();
+        if (reg.mode !== "single_user") {
+          this.sendError(
+            res,
+            403,
+            "family_mode_cloud_login_required",
+            "Family mode requires Mnevie Cloud sign-in; automatic desktop loopback authentication is disabled.",
+          );
+          return;
+        }
+        if (!this.launchSecretBroker) {
+          this.sendError(
+            res,
+            501,
+            "launch_secret_broker_unavailable",
+            "Desktop launch secret broker is not configured.",
+          );
+          return;
+        }
+        const body = await this.readJsonBody(req);
+        const secret = this.requireString(body["secret"], "secret");
+        const browserChannelId =
+          this.optionalString(body["browserChannelId"]) ?? `desktop-shell-${crypto.randomUUID().slice(0, 8)}`;
+        const issued = this.launchSecretBroker.exchangeLaunchSecret({
+          secret,
+          listenerKind: this.listenerKind,
+          browserChannelId,
+        });
+        respondJson(
+          200,
+          {
+            ok: true,
+            profileId: issued.profileId,
+            sessionId: issued.sessionId,
+            csrfToken: issued.csrfToken,
+            sessionGeneration: issued.sessionGeneration,
+            mode: reg.mode,
+          },
+          { "Set-Cookie": issued.cookieHeader },
+        );
         return;
       }
 

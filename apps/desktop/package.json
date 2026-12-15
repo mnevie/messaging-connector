@@ -1,6 +1,6 @@
 {
   "name": "@mnevie/messaging-connector",
-  "version": "0.2.17",
+  "version": "0.3.0",
   "private": true,
   "description": "Mnevie Brain desktop application (Apache-2.0).",
   "license": "Apache-2.0",
@@ -10,7 +10,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
-    "test:unit": "node -e \"require('electron')\" && vitest run tests src/runtime src/daemon src/ui --testTimeout=30000",
+    "test:unit": "node -e \"require('electron')\" && vitest run tests src/runtime src/daemon src/updater src/ui --testTimeout=30000",
+    "test:adr008": "vitest run src/runtime/phase0-feasibility.test.ts src/runtime/phase1-runtime.test.ts src/daemon src/ui/household-views.test.ts --testTimeout=60000",
     "test:pure": "vitest run pure.test.ts tests/storage-migration.test.ts tests/renderer-scroll.test.ts --testTimeout=30000",
     "bench:vector": "pnpm run build && node scripts/vector-benchmark.mjs",
     "package:smoke": "pnpm run build && electron-builder --config electron-builder.smoke.yml",

@@ -1,0 +1,44 @@
+[Unit]
+Description=Mnevie Brain Headless Multi-User Personal Brain Daemon
+Documentation=https://github.com/mnevie/messaging-connector/blob/main/docs/HEADLESS_DEPLOYMENT_GUIDE.md
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=mnevie
+Group=mnevie
+WorkingDirectory=/var/lib/mnevie-brain
+Environment=NODE_ENV=production
+Environment=MNEVIE_DATA_DIR=/var/lib/mnevie-brain
+Environment=MNEVIE_HOST_KIND=headless
+Environment=MNEVIE_RUNTIME_MODE=family
+LoadCredentialEncrypted=mnevie-master-key:/etc/mnevie/mnevie-master-key.cred
+ExecStart=/usr/bin/node /opt/mnevie-brain/current/dist/daemon/entry.js \
+  --data-dir /var/lib/mnevie-brain \
+  --host-kind headless \
+  --runtime-mode family \
+  --key-provider linux_systemd_credential
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+
+# Security Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/mnevie-brain
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

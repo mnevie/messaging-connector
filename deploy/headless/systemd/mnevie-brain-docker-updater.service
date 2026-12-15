@@ -1,0 +1,17 @@
+[Unit]
+Description=Mnevie Brain Scoped Host-Side Docker Forward-Only Updater
+Documentation=https://github.com/mnevie/messaging-connector/blob/main/docs/HEADLESS_DEPLOYMENT_GUIDE.md
+After=docker.service network-online.target time-sync.target
+Requires=docker.service
+Wants=network-online.target time-sync.target
+
+[Service]
+Type=oneshot
+# Runs strictly on the host outside the Brain container so the Brain container
+# NEVER mounts /var/run/docker.sock. Scoped exclusively to the mnevie-brain service.
+WorkingDirectory=/etc/mnevie/compose
+ExecStart=/usr/bin/docker compose --file /etc/mnevie/compose/docker-compose.yml pull --quiet mnevie-brain
+ExecStart=/usr/bin/docker compose --file /etc/mnevie/compose/docker-compose.yml up --detach --no-deps --remove-orphans mnevie-brain
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true

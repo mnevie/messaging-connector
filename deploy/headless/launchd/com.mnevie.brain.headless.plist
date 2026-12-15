@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <string>com.mnevie.brain.headless</string>
+    <key>ProgramArguments</key>
+    <array>
+      <string>/usr/local/bin/node</string>
+      <string>/opt/mnevie-brain/current/dist/daemon/entry.js</string>
+      <string>--data-dir</string>
+      <string>/Library/Application Support/MnevieBrain</string>
+      <string>--host-kind</string>
+      <string>headless</string>
+      <string>--runtime-mode</string>
+      <string>family</string>
+      <string>--key-provider</string>
+      <string>macos_keychain</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>NODE_ENV</key>
+      <string>production</string>
+      <key>MNEVIE_DATA_DIR</key>
+      <string>/Library/Application Support/MnevieBrain</string>
+      <key>MNEVIE_HOST_KIND</key>
+      <string>headless</string>
+      <key>MNEVIE_RUNTIME_MODE</key>
+      <string>family</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+      <key>SuccessfulExit</key>
+      <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/MnevieBrain/daemon.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/MnevieBrain/daemon.stderr.log</string>
+  </dict>
+</plist>

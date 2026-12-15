@@ -339,6 +339,16 @@ function checkPackageNameAllowed(pkgName, relFile) {
     );
   }
 
+  if (
+    (relFile.startsWith("apps/desktop/src/daemon/") ||
+      relFile.startsWith("apps/desktop/src/updater/")) &&
+    (pkgName === "electron" || pkgName === "electron-updater")
+  ) {
+    throw new Error(
+      `Forbidden Electron dependency in pure-Node daemon/updater module ${relFile}: ${pkgName}`,
+    );
+  }
+
   const inDesktopRuntimeOrUi =
     relFile.startsWith("apps/desktop/src/runtime/") ||
     relFile.startsWith("apps/desktop/src/ui/");

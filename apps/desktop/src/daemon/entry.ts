@@ -1,6 +1,8 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HostRuntimeKind, RuntimeMode } from "@mnevie/connector-core";
+import { DESKTOP_CONNECTOR_VERSION } from "../runtime/app-version.js";
 import { startHeadlessDaemon, type HeadlessDaemonHandle } from "./daemon-core.js";
 import type { DeploymentProviderPreference } from "../runtime/key-providers.js";
 
@@ -12,6 +14,33 @@ export interface DaemonCliOptions {
   hostKind: HostRuntimeKind;
   keyProviderPreference: DeploymentProviderPreference;
   keyfilePath?: string;
+  trustedOrigin?: string;
+  printVersion?: boolean;
+  embeddedDaemon?: boolean;
+  launchSecretPipeFd?: number;
+}
+
+export function readLaunchSecretFromPipeFd(fd: number): string | null {
+  if (!Number.isInteger(fd) || fd < 3) {
+    return null;
+  }
+  try {
+    const raw = fs.readFileSync(fd, "utf8");
+    const line = raw.split(/\r?\n/).find((l) => l.trim().length > 0);
+    if (!line) return null;
+    const parsed = JSON.parse(line) as { type?: unknown; protocolVersion?: unknown; secret?: unknown };
+    if (
+      parsed.type === "launch_secret" &&
+      parsed.protocolVersion === 1 &&
+      typeof parsed.secret === "string" &&
+      parsed.secret.trim().length >= 16
+    ) {
+      return parsed.secret.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export function parseDaemonCliArgs(
@@ -27,6 +56,13 @@ export function parseDaemonCliArgs(
     env["MNEVIE_HOST_KIND"] === "desktop" ? "desktop" : "headless";
   let keyProviderPreference: DeploymentProviderPreference = "auto";
   let keyfilePath = env["MNEVIE_KEYFILE_PATH"]?.trim() || undefined;
+  let trustedOrigin = env["MNEVIE_TRUSTED_ORIGIN"]?.trim() || undefined;
+  let printVersion = false;
+  const embeddedDaemon = env["MNEVIE_EMBEDDED_DAEMON"] === "1";
+  const rawPipeFd = env["MNEVIE_LAUNCH_SECRET_FD"]?.trim();
+  const parsedPipeFd = rawPipeFd ? Number.parseInt(rawPipeFd, 10) : Number.NaN;
+  const launchSecretPipeFd =
+    Number.isInteger(parsedPipeFd) && parsedPipeFd >= 3 ? parsedPipeFd : undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -59,6 +95,11 @@ export function parseDaemonCliArgs(
     } else if (arg === "--keyfile" && next) {
       keyfilePath = path.resolve(next);
       i += 1;
+    } else if (arg === "--trusted-origin" && next) {
+      trustedOrigin = next;
+      i += 1;
+    } else if (arg === "--version") {
+      printVersion = true;
     }
   }
 
@@ -70,6 +111,10 @@ export function parseDaemonCliArgs(
     hostKind,
     keyProviderPreference,
     ...(keyfilePath ? { keyfilePath } : {}),
+    ...(trustedOrigin ? { trustedOrigin } : {}),
+    ...(printVersion ? { printVersion } : {}),
+    ...(embeddedDaemon ? { embeddedDaemon } : {}),
+    ...(launchSecretPipeFd !== undefined ? { launchSecretPipeFd } : {}),
   };
 }
 
@@ -107,6 +152,11 @@ export async function runDaemonEntrypoint(
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const cliPreview = parseDaemonCliArgs(process.argv.slice(2));
+  if (cliPreview.printVersion) {
+    process.stdout.write(`mnevie-brain-headless ${DESKTOP_CONNECTOR_VERSION}\n`);
+    process.exit(0);
+  }
   void runDaemonEntrypoint().catch((err) => {
     process.stderr.write(
       `[mnevie-daemon] fatal startup error: ${err instanceof Error ? err.message : String(err)}\n`,

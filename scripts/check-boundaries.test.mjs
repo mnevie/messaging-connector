@@ -424,3 +424,39 @@ test("checkBoundaries allows @mnevie/brain-storage-sqlite ONLY in brain-worker* 
     }
   });
 });
+
+test("checkBoundaries forbids Electron imports in apps/desktop/src/daemon and apps/desktop/src/updater", () => {
+  withTempWorkspace((dir) => {
+    fs.mkdirSync(path.join(dir, "apps/desktop/src/daemon"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "apps/desktop/src/updater"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/daemon/ok.ts"),
+      'import fs from "node:fs";\nexport const x = fs;\n',
+    );
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/updater/ok.ts"),
+      'import crypto from "node:crypto";\nexport const y = crypto;\n',
+    );
+    assert.equal(checkBoundaries(dir).sourceFilesChecked, 2);
+
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/daemon/bad-electron.ts"),
+      'import { app } from "electron";\nexport const a = app;\n',
+    );
+    assert.throws(
+      () => checkBoundaries(dir),
+      /Forbidden Electron dependency in pure-Node daemon\/updater module/,
+    );
+    fs.rmSync(path.join(dir, "apps/desktop/src/daemon/bad-electron.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/updater/bad-updater.ts"),
+      'import { autoUpdater } from "electron-updater";\nexport const u = autoUpdater;\n',
+    );
+    assert.throws(
+      () => checkBoundaries(dir),
+      /Forbidden Electron dependency in pure-Node daemon\/updater module/,
+    );
+  });
+});
