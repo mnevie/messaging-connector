@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { getCliRuntimeEnv } from "./cli-path-resolver.js";
 import type { ExternalAssistantProvider } from "./external-assistant-discovery.js";
 import type { ExternalAssistantApprovalStore } from "./external-assistant-store.js";
 
@@ -154,10 +155,12 @@ async function defaultCliExecutor(
   prompt: string,
 ): Promise<string> {
   const timeoutMs = 120_000;
+  const env = await getCliRuntimeEnv();
   if (provider === "claude") {
     const { stdout } = await execFileAsync("claude", ["-p", prompt], {
       timeout: timeoutMs,
       encoding: "utf8",
+      env,
     });
     return stdout.trim();
   }
@@ -165,12 +168,14 @@ async function defaultCliExecutor(
     const { stdout } = await execFileAsync("codex", ["exec", prompt], {
       timeout: timeoutMs,
       encoding: "utf8",
+      env,
     });
     return stdout.trim();
   }
   const { stdout } = await execFileAsync("gemini", ["-p", prompt], {
     timeout: timeoutMs,
     encoding: "utf8",
+    env,
   });
   return stdout.trim();
 }
