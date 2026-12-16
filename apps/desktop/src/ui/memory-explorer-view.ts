@@ -694,6 +694,16 @@ export function createMemoryExplorerViewController(options: {
       card.appendChild(actions);
     }
 
+    if (
+      !isReadOnly &&
+      pendingModal?.kind === "confirm_delete_source" &&
+      pendingModal.evidenceId === ev.evidenceId
+    ) {
+      const confirmEl = renderModalBox(pendingModal);
+      confirmEl.style.marginTop = "8px";
+      card.appendChild(confirmEl);
+    }
+
     return card;
   }
 
@@ -924,14 +934,35 @@ export function createMemoryExplorerViewController(options: {
       );
     }
 
+    if (
+      !params.isReadOnly &&
+      pendingModal?.kind === "confirm" &&
+      pendingModal.targetKind === params.targetKind &&
+      pendingModal.targetId === params.targetId
+    ) {
+      const wrap = document.createElement("div");
+      const confirmEl = renderModalBox(pendingModal);
+      confirmEl.style.marginTop = "8px";
+      wrap.append(row, confirmEl);
+      return wrap;
+    }
+
     return row;
   }
 
   function renderModalSection(isReadOnly: boolean): HTMLElement | null {
-    if (!pendingModal || isReadOnly) {
+    if (
+      !pendingModal ||
+      isReadOnly ||
+      pendingModal.kind === "confirm" ||
+      pendingModal.kind === "confirm_delete_source"
+    ) {
       return null;
     }
-    const modal = pendingModal;
+    return renderModalBox(pendingModal);
+  }
+
+  function renderModalBox(modal: PendingMutationModal): HTMLElement {
     const container = document.createElement("div");
     container.className = "banner info";
     container.setAttribute("role", "alertdialog");

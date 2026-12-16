@@ -728,8 +728,12 @@ export function registerControlWindowIpcHandlers(
 
   handle("mc:vault:run-cloud-backup", (rawInput) => {
     const valid = assertPlainRecord(rawInput, "input");
+    const rawPassword = valid["password"];
+    if (rawPassword !== undefined && typeof rawPassword !== "string") {
+      throw new TypeError('Invalid IPC argument "password": expected string.');
+    }
     return service.vaultLifecycle.runCloudBackup({
-      password: assertNonEmptyString(valid["password"], "password"),
+      password: rawPassword ?? "",
     });
   });
 

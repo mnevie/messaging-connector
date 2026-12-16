@@ -13,19 +13,35 @@ export interface VaultBackupViewCallbacks {
   reportAsyncError: (err: unknown) => void;
 }
 
+type InlineFeedback = { tone: "ok" | "error"; message: string } | null;
+
 let openExportDirDraft = "";
 let openExportIncludeAttachments = true;
 let lastOpenExportResult: VaultOpenExportResultView | null = null;
+let openExportFeedback: InlineFeedback = null;
 
 let cloudBackupListState: CloudBackupListResultView | null = null;
 let cloudBackupScheduleState: CloudBackupScheduleView | null = null;
 let cloudBackupAutoLoadAttempted = false;
 let cloudBackupAutoLoadInFlight = false;
 let cloudBackupPasswordDraft = "";
+let cloudBackupInlineFeedback: InlineFeedback = null;
+let cloudRunFeedback: InlineFeedback = null;
 let cloudRotateOldPasswordDraft = "";
 let cloudRotateNewPasswordDraft = "";
+let cloudRotateFeedback: InlineFeedback = null;
 let cloudRestorePasswordDraft = "";
 let cloudRestoreConfirmOverwrite = false;
+let cloudVersionsFeedback: InlineFeedback = null;
+
+function createInlineFeedbackBanner(feedback: NonNullable<InlineFeedback>): HTMLDivElement {
+  const el = document.createElement("div");
+  el.className = feedback.tone === "ok" ? "banner ok" : "banner error";
+  el.style.marginTop = "8px";
+  el.style.marginBottom = "8px";
+  el.textContent = feedback.message;
+  return el;
+}
 
 function formatByteSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -117,15 +133,17 @@ export function renderOpenExportAndCloudBackupCards(
       .then((res) => {
         if (res.ok && res.data) {
           lastOpenExportResult = res.data;
-          callbacks.setFeedback({
+          callbacks.setFeedback(null);
+          openExportFeedback = {
             tone: "ok",
             message: `Open Vault exported and verified (${res.data.verifiedFileCount} files) to ${res.data.outputDir}.`,
-          });
+          };
         } else {
-          callbacks.setFeedback({
+          callbacks.setFeedback(null);
+          openExportFeedback = {
             tone: "error",
             message: res.errorMessage ?? "Failed to export open Vault bundle.",
-          });
+          };
         }
         callbacks.renderState(res.state);
       })
@@ -134,6 +152,10 @@ export function renderOpenExportAndCloudBackupCards(
 
   openForm.append(dirRow, attWrap, openExportBtn);
   openExportCard.appendChild(openForm);
+
+  if (openExportFeedback) {
+    openExportCard.appendChild(createInlineFeedbackBanner(openExportFeedback));
+  }
 
   if (lastOpenExportResult) {
     const summary = document.createElement("div");
@@ -207,12 +229,13 @@ export function renderOpenExportAndCloudBackupCards(
         if (res.ok && res.data) {
           cloudBackupListState = res.data;
           cloudBackupScheduleState = res.data.schedule;
+          cloudBackupInlineFeedback = null;
           callbacks.setFeedback(null);
         } else {
-          callbacks.setFeedback({
+          cloudBackupInlineFeedback = {
             tone: "error",
             message: res.errorMessage ?? "Failed to load managed cloud backups.",
-          });
+          };
         }
         callbacks.renderState(res.state);
       })
@@ -230,11 +253,12 @@ export function renderOpenExportAndCloudBackupCards(
     if (!vaultApi) return;
     const enabling = !schedEnabled;
     if (enabling && !hasStoredPassword && cloudBackupPasswordDraft.length === 0) {
-      callbacks.setFeedback({
+      callbacks.setFeedback(null);
+      cloudBackupInlineFeedback = {
         tone: "error",
         message:
           "Enter your cloud backup encryption password below first so daily auto-backup can save it securely in your OS keychain.",
-      });
+      };
       const st = callbacks.getCurrentState();
       if (st) callbacks.renderState(st);
       return;
@@ -255,17 +279,19 @@ export function renderOpenExportAndCloudBackupCards(
           if (enabling && cloudBackupPasswordDraft.length > 0) {
             cloudBackupPasswordDraft = "";
           }
-          callbacks.setFeedback({
+          callbacks.setFeedback(null);
+          cloudBackupInlineFeedback = {
             tone: "ok",
             message: res.data.enabled
               ? `Daily managed cloud backup schedule enabled${res.data.nextScheduledRunAt ? ` (next run ${res.data.nextScheduledRunAt})` : ""}.`
               : "Daily managed cloud backup schedule paused.",
-          });
+          };
         } else {
-          callbacks.setFeedback({
+          callbacks.setFeedback(null);
+          cloudBackupInlineFeedback = {
             tone: "error",
             message: res.errorMessage ?? "Failed to update backup schedule.",
-          });
+          };
         }
         callbacks.renderState(res.state);
       })
@@ -290,15 +316,17 @@ export function renderOpenExportAndCloudBackupCards(
             if (cloudBackupListState) {
               cloudBackupListState = { ...cloudBackupListState, schedule: res.data };
             }
-            callbacks.setFeedback({
+            callbacks.setFeedback(null);
+            cloudBackupInlineFeedback = {
               tone: "ok",
               message: "Saved backup password removed from local keychain and daily auto-backup paused.",
-            });
+            };
           } else {
-            callbacks.setFeedback({
+            callbacks.setFeedback(null);
+            cloudBackupInlineFeedback = {
               tone: "error",
               message: res.errorMessage ?? "Failed to clear saved backup password.",
-            });
+            };
           }
           callbacks.renderState(res.state);
         })
@@ -308,6 +336,10 @@ export function renderOpenExportAndCloudBackupCards(
   }
 
   cloudCard.appendChild(refreshRow);
+
+  if (cloudBackupInlineFeedback) {
+    cloudCard.appendChild(createInlineFeedbackBanner(cloudBackupInlineFeedback));
+  }
 
   if (effectiveSchedule) {
     const schedBanner = document.createElement("div");
@@ -362,7 +394,9 @@ export function renderOpenExportAndCloudBackupCards(
   runForm.className = "ui-form";
   const runPwInput = document.createElement("input");
   runPwInput.type = "password";
-  runPwInput.placeholder = "Cloud backup encryption password";
+  runPwInput.placeholder = hasStoredPassword
+    ? "Using saved keychain password (enter to override)"
+    : "Cloud backup encryption password";
   runPwInput.value = cloudBackupPasswordDraft;
   runPwInput.dataset["focusKey"] = "vault:cloud-backup-password";
   runPwInput.addEventListener("input", () => {
@@ -380,10 +414,11 @@ export function renderOpenExportAndCloudBackupCards(
       .then((res) => {
         if (res.ok) {
           cloudBackupPasswordDraft = "";
-          callbacks.setFeedback({
+          callbacks.setFeedback(null);
+          cloudRunFeedback = {
             tone: "ok",
             message: "Incremental encrypted cloud backup uploaded, verified, and watermark reported.",
-          });
+          };
           return vaultApi.listCloudBackups().then((listRes) => {
             if (listRes.ok && listRes.data) {
               cloudBackupListState = listRes.data;
@@ -392,16 +427,20 @@ export function renderOpenExportAndCloudBackupCards(
             callbacks.renderState(listRes.state);
           });
         }
-        callbacks.setFeedback({
+        callbacks.setFeedback(null);
+        cloudRunFeedback = {
           tone: "error",
           message: res.errorMessage ?? "Cloud backup upload failed.",
-        });
+        };
         callbacks.renderState(res.state);
       })
       .catch(callbacks.reportAsyncError);
   });
   runForm.append(runPwInput, runBtn);
   cloudCard.appendChild(runForm);
+  if (cloudRunFeedback) {
+    cloudCard.appendChild(createInlineFeedbackBanner(cloudRunFeedback));
+  }
 
   // Rotate password form
   const rotHeading = document.createElement("div");
@@ -441,10 +480,11 @@ export function renderOpenExportAndCloudBackupCards(
         if (res.ok) {
           cloudRotateOldPasswordDraft = "";
           cloudRotateNewPasswordDraft = "";
-          callbacks.setFeedback({
+          callbacks.setFeedback(null);
+          cloudRotateFeedback = {
             tone: "ok",
             message: "Cloud backup password rotated (manifest DEKs re-wrapped with zero blob re-uploads).",
-          });
+          };
           return vaultApi.listCloudBackups().then((listRes) => {
             if (listRes.ok && listRes.data) {
               cloudBackupListState = listRes.data;
@@ -453,16 +493,20 @@ export function renderOpenExportAndCloudBackupCards(
             callbacks.renderState(listRes.state);
           });
         }
-        callbacks.setFeedback({
+        callbacks.setFeedback(null);
+        cloudRotateFeedback = {
           tone: "error",
           message: res.errorMessage ?? "Failed to rotate backup password.",
-        });
+        };
         callbacks.renderState(res.state);
       })
       .catch(callbacks.reportAsyncError);
   });
   rotForm.append(oldPwInput, newPwInput, rotBtn);
   cloudCard.append(rotHeading, rotForm);
+  if (cloudRotateFeedback) {
+    cloudCard.appendChild(createInlineFeedbackBanner(cloudRotateFeedback));
+  }
 
   // Version restore password + confirmation + table
   if (cloudBackupListState && cloudBackupListState.backups.length > 0) {
@@ -496,6 +540,9 @@ export function renderOpenExportAndCloudBackupCards(
     crLbl.textContent = "Confirm point-in-time overwrite before restoring a cloud backup version.";
     crWrap.append(crConfirm, crLbl);
     cloudCard.append(crPwInput, crWrap);
+    if (cloudVersionsFeedback) {
+      cloudCard.appendChild(createInlineFeedbackBanner(cloudVersionsFeedback));
+    }
 
     for (const ver of cloudBackupListState.backups) {
       const row = document.createElement("div");
@@ -519,12 +566,13 @@ export function renderOpenExportAndCloudBackupCards(
           .then((destPath) => {
             if (!destPath) return;
             return vaultApi.downloadCloudBackup({ backupId: ver.backupId, destPath }).then((res) => {
-              callbacks.setFeedback({
+              callbacks.setFeedback(null);
+              cloudVersionsFeedback = {
                 tone: res.ok ? "ok" : "error",
                 message: res.ok
                   ? `Downloaded cloud backup #${ver.sequenceNumber} to ${destPath}.`
                   : (res.errorMessage ?? "Download failed."),
-              });
+              };
               callbacks.renderState(res.state);
             });
           })
@@ -547,15 +595,17 @@ export function renderOpenExportAndCloudBackupCards(
             if (res.ok) {
               cloudRestorePasswordDraft = "";
               cloudRestoreConfirmOverwrite = false;
-              callbacks.setFeedback({
+              callbacks.setFeedback(null);
+              cloudVersionsFeedback = {
                 tone: "ok",
                 message: `Restored Vault from cloud backup #${ver.sequenceNumber}.`,
-              });
+              };
             } else {
-              callbacks.setFeedback({
+              callbacks.setFeedback(null);
+              cloudVersionsFeedback = {
                 tone: "error",
                 message: res.errorMessage ?? "Cloud backup restore failed.",
-              });
+              };
             }
             callbacks.renderState(res.state);
           })
@@ -572,10 +622,11 @@ export function renderOpenExportAndCloudBackupCards(
           .deleteCloudBackup(ver.backupId)
           .then((res) => {
             if (res.ok) {
-              callbacks.setFeedback({
+              callbacks.setFeedback(null);
+              cloudVersionsFeedback = {
                 tone: "ok",
                 message: `Deleted cloud backup #${ver.sequenceNumber} (shared attachment blobs retained if still referenced).`,
-              });
+              };
               return vaultApi.listCloudBackups().then((listRes) => {
                 if (listRes.ok && listRes.data) {
                   cloudBackupListState = listRes.data;
@@ -583,10 +634,11 @@ export function renderOpenExportAndCloudBackupCards(
                 callbacks.renderState(listRes.state);
               });
             }
-            callbacks.setFeedback({
+            callbacks.setFeedback(null);
+            cloudVersionsFeedback = {
               tone: "error",
               message: res.errorMessage ?? "Delete failed.",
-            });
+            };
             callbacks.renderState(res.state);
           })
           .catch(callbacks.reportAsyncError);

@@ -4089,14 +4089,24 @@ export function createBrainWorkerController(
       }
 
       case "run_cloud_backup": {
+        const providedPassword = msg.input.password?.trim() ?? "";
+        let effectivePassword = providedPassword;
+        if (!effectivePassword && hasStoredCloudBackupPassword) {
+          const store = await resolveSecretStore();
+          effectivePassword =
+            (await store.getSecret(VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY))?.trim() ?? "";
+        }
+        if (!effectivePassword) {
+          throw new Error("Enter a cloud backup encryption password.");
+        }
         const result = await executeCloudBackup({
-          password: msg.input.password,
+          password: effectivePassword,
           dashboardBaseUrl: msg.dashboardBaseUrl,
           authToken: msg.authToken,
         });
-        if (hasStoredCloudBackupPassword) {
+        if (hasStoredCloudBackupPassword && providedPassword) {
           const store = await resolveSecretStore();
-          await store.setSecret(VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY, msg.input.password);
+          await store.setSecret(VAULT_CLOUD_BACKUP_PASSWORD_SECRET_KEY, effectivePassword);
         }
         cloudBackupManager.recordManualBackupSuccess(
           result.backup.verifiedAt ?? result.backup.createdAt,
