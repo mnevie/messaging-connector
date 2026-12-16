@@ -172,6 +172,29 @@ async function defaultCliExecutor(
     });
     return stdout.trim();
   }
+  let hasAgy = false;
+  try {
+    const { stdout: whichOut } = await execFileAsync("which", ["agy"], {
+      timeout: 3000,
+      encoding: "utf8",
+      env,
+    });
+    hasAgy = whichOut.trim().length > 0;
+  } catch {
+    hasAgy = false;
+  }
+  if (hasAgy) {
+    const { stdout } = await execFileAsync(
+      "agy",
+      ["-p", "--disable-slash-commands", prompt],
+      {
+        timeout: timeoutMs,
+        encoding: "utf8",
+        env,
+      },
+    );
+    return stdout.trim();
+  }
   const { stdout } = await execFileAsync("gemini", ["-p", prompt], {
     timeout: timeoutMs,
     encoding: "utf8",

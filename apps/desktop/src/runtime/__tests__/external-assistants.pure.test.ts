@@ -225,6 +225,7 @@ describe("Desktop External AI Assistants (MNE-717)", () => {
     expect(parts).toContain("/Users/alice/.custom/bin");
     expect(parts).toContain("/opt/homebrew/bin");
     expect(parts).toContain("/Users/alice/.local/bin");
+    expect(parts).toContain("/Users/alice/.gemini/bin");
     expect(new Set(parts).size).toBe(parts.length);
 
     const env = await getCliRuntimeEnv({
@@ -269,5 +270,62 @@ describe("Desktop External AI Assistants (MNE-717)", () => {
     expect(claude.installed).toBe(true);
     expect(claude.signedIn).toBe(false);
     expect(claude.statusLabel).toBe("Not signed in");
+  });
+
+  it("discovers Antigravity CLI (agy) for Gemini provider and checks login --status", async () => {
+    const discovery = new AssistantDiscoveryService({
+      runCmd: async (cmd, args) => {
+        if (cmd === "which" && args[0] === "agy") {
+          return { ok: true, stdout: "/Users/alice/.local/bin/agy\n", stderr: "" };
+        }
+        if (cmd === "which") {
+          return { ok: false, stdout: "", stderr: "not found" };
+        }
+        if (cmd === "agy" && args[0] === "--version") {
+          return { ok: true, stdout: "1.5.31\n", stderr: "" };
+        }
+        if (cmd === "agy" && args[0] === "login" && args[1] === "--status") {
+          return {
+            ok: true,
+            stdout: "Signed in as alice@example.com (Google OAuth).\n",
+            stderr: "",
+          };
+        }
+        return { ok: false, stdout: "", stderr: "" };
+      },
+    });
+
+    const results = await discovery.discoverAll();
+    const gemini = results.find((r) => r.provider === "gemini")!;
+    expect(gemini.installed).toBe(true);
+    expect(gemini.cliBinary).toBe("agy");
+    expect(gemini.cliVersion).toBe("1.5.31");
+    expect(gemini.signedIn).toBe(true);
+    expect(gemini.statusLabel).toBe("Signed in");
+    expect(gemini.accountLabel).toBe("alice@example.com");
+  });
+
+  it("falls back to legacy gemini binary when agy is not installed", async () => {
+    const discovery = new AssistantDiscoveryService({
+      runCmd: async (cmd, args) => {
+        if (cmd === "which" && args[0] === "gemini") {
+          return { ok: true, stdout: "/opt/homebrew/bin/gemini\n", stderr: "" };
+        }
+        if (cmd === "which") {
+          return { ok: false, stdout: "", stderr: "not found" };
+        }
+        if (cmd === "gemini" && args[0] === "--version") {
+          return { ok: true, stdout: "0.4.2\n", stderr: "" };
+        }
+        return { ok: false, stdout: "", stderr: "" };
+      },
+    });
+
+    const results = await discovery.discoverAll();
+    const gemini = results.find((r) => r.provider === "gemini")!;
+    expect(gemini.installed).toBe(true);
+    expect(gemini.cliBinary).toBe("gemini");
+    expect(gemini.cliVersion).toBe("0.4.2");
+    expect(gemini.signedIn).toBe(true);
   });
 });
