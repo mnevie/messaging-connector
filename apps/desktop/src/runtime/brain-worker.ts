@@ -244,6 +244,66 @@ function resolveHostTimeZone(): string {
   return "UTC";
 }
 
+function validNonUtcIanaTimeZone(tz?: string | null): string | undefined {
+  if (!tz || typeof tz !== "string") return undefined;
+  const trimmed = tz.trim();
+  if (!trimmed) return undefined;
+  const upper = trimmed.toUpperCase();
+  if (upper === "UTC" || upper === "ETC/UTC") return undefined;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface DesktopActionTimeZoneContext {
+  timeZone: string;
+  homeTimeZone: string;
+  clientTimeZone?: string;
+  clientTimeZoneObservedAt?: string;
+}
+
+export function resolveDesktopActionTimeZoneContext(input: {
+  explicitTimeZone?: string;
+  hostKind?: "desktop" | "headless";
+  hostTimeZone: string;
+  syncedHomeTimeZone?: string;
+  syncedClientTimeZone?: string;
+  syncedClientTimeZoneUpdatedAt?: string;
+}): DesktopActionTimeZoneContext {
+  const explicitTz = validNonUtcIanaTimeZone(input.explicitTimeZone);
+  const hostTz = validNonUtcIanaTimeZone(input.hostTimeZone);
+  const syncedHomeTz = validNonUtcIanaTimeZone(input.syncedHomeTimeZone);
+  const syncedClientTz = validNonUtcIanaTimeZone(input.syncedClientTimeZone);
+
+  const homeTimeZone =
+    syncedHomeTz ?? explicitTz ?? hostTz ?? syncedClientTz ?? input.explicitTimeZone?.trim() ?? "UTC";
+
+  if (input.hostKind === "headless") {
+    const clientTimeZone = syncedClientTz ?? explicitTz;
+    return {
+      timeZone: clientTimeZone ?? homeTimeZone,
+      homeTimeZone,
+      ...(clientTimeZone ? { clientTimeZone } : {}),
+      ...(syncedClientTz && input.syncedClientTimeZoneUpdatedAt
+        ? { clientTimeZoneObservedAt: input.syncedClientTimeZoneUpdatedAt }
+        : {}),
+    };
+  }
+
+  const clientTimeZone = explicitTz ?? hostTz ?? syncedClientTz;
+  const observedAt =
+    !explicitTz && !hostTz && syncedClientTz ? input.syncedClientTimeZoneUpdatedAt : undefined;
+  return {
+    timeZone: clientTimeZone ?? homeTimeZone,
+    homeTimeZone,
+    ...(clientTimeZone ? { clientTimeZone } : {}),
+    ...(observedAt ? { clientTimeZoneObservedAt: observedAt } : {}),
+  };
+}
+
 export interface BrainWorkerCaptureWithAttachmentsResult extends VaultCaptureDetailedResult {
   retentions: AttachmentRetentionRecord[];
 }
@@ -553,6 +613,9 @@ export function createBrainWorkerController(
   let hasStoredCloudBackupPassword = false;
   let cloudBackupInFlight = false;
   let organizerProfileSync: OrganizerProfileSyncManager | null = null;
+  let syncedHomeTimeZone: string | undefined;
+  let syncedClientTimeZone: string | undefined;
+  let syncedClientTimeZoneUpdatedAt: string | undefined;
   let lastBrokerConnStatus: string | null = null;
   let runtimeDashboardBaseUrl: string | undefined;
   let runtimeAuthToken: string | undefined;
@@ -1079,6 +1142,16 @@ export function createBrainWorkerController(
         getLastInboxSeq: () => bindingManager.getRecord().lastOrganizerEventSeq,
         onInboxSeqAcked: (seq) => {
           bindingManager.setLastOrganizerEventSeq(seq);
+        },
+        onProfileSynced: (cloudState) => {
+          const es = cloudState.explicitSettings;
+          if (es.timeZone && es.timeZone.trim()) {
+            syncedHomeTimeZone = es.timeZone.trim();
+          }
+          if (es.clientTimeZone && es.clientTimeZone.trim()) {
+            syncedClientTimeZone = es.clientTimeZone.trim();
+            syncedClientTimeZoneUpdatedAt = es.clientTimeZoneUpdatedAt;
+          }
         },
         now: nowFn,
       },
@@ -2423,10 +2496,24 @@ export function createBrainWorkerController(
           settledAt: String(payload["settledAt"] ?? new Date(nowFn()).toISOString()),
         };
 
-        const actionTimeZone = deps.timeZone?.trim() || resolveHostTimeZone();
+        const tzCtx = resolveDesktopActionTimeZoneContext({
+          explicitTimeZone: deps.timeZone,
+          hostKind: deps.hostKind,
+          hostTimeZone: resolveHostTimeZone(),
+          syncedHomeTimeZone,
+          syncedClientTimeZone,
+          syncedClientTimeZoneUpdatedAt,
+        });
         const actionResult = await pipeline.actionProcessor.processOpenBufferSettled(
           settledEvent,
-          { timeZone: actionTimeZone },
+          {
+            timeZone: tzCtx.timeZone,
+            homeTimeZone: tzCtx.homeTimeZone,
+            ...(tzCtx.clientTimeZone ? { clientTimeZone: tzCtx.clientTimeZone } : {}),
+            ...(tzCtx.clientTimeZoneObservedAt
+              ? { clientTimeZoneObservedAt: tzCtx.clientTimeZoneObservedAt }
+              : {}),
+          },
         );
         deps.onShadowActionResult?.(actionResult);
         if (
@@ -2473,10 +2560,24 @@ export function createBrainWorkerController(
           return;
         }
 
-        const actionTimeZone = deps.timeZone?.trim() || resolveHostTimeZone();
+        const tzCtx = resolveDesktopActionTimeZoneContext({
+          explicitTimeZone: deps.timeZone,
+          hostKind: deps.hostKind,
+          hostTimeZone: resolveHostTimeZone(),
+          syncedHomeTimeZone,
+          syncedClientTimeZone,
+          syncedClientTimeZoneUpdatedAt,
+        });
         const actionResult = await pipeline.actionProcessor.processClosedWindow(
           closedWindow,
-          { timeZone: actionTimeZone },
+          {
+            timeZone: tzCtx.timeZone,
+            homeTimeZone: tzCtx.homeTimeZone,
+            ...(tzCtx.clientTimeZone ? { clientTimeZone: tzCtx.clientTimeZone } : {}),
+            ...(tzCtx.clientTimeZoneObservedAt
+              ? { clientTimeZoneObservedAt: tzCtx.clientTimeZoneObservedAt }
+              : {}),
+          },
         );
         deps.onShadowActionResult?.(actionResult);
         const fenced =
