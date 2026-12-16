@@ -23,6 +23,7 @@ function getStandardCliDirs(homeDir: string, platform: PlatformKind): string[] {
     return [
       ...(appData ? [path.win32.join(appData, "npm")] : []),
       path.win32.join(homeDir, ".local", "bin"),
+      path.win32.join(homeDir, ".gemini", "bin"),
       path.win32.join(homeDir, ".volta", "bin"),
       path.win32.join(homeDir, ".bun", "bin"),
     ];
@@ -34,6 +35,7 @@ function getStandardCliDirs(homeDir: string, platform: PlatformKind): string[] {
     "/usr/local/bin",
     "/usr/local/sbin",
     path.posix.join(homeDir, ".local", "bin"),
+    path.posix.join(homeDir, ".gemini", "bin"),
     path.posix.join(homeDir, ".npm-global", "bin"),
     path.posix.join(homeDir, "Library", "pnpm"),
     path.posix.join(homeDir, ".local", "share", "pnpm"),

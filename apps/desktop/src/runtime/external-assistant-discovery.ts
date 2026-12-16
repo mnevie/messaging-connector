@@ -47,38 +47,59 @@ async function defaultCommandRunner(
   }
 }
 
+interface CliCandidateSpec {
+  cliBinary: string;
+  versionArgs: string[];
+  authCheckArgs: string[] | null;
+}
+
 const PROVIDER_SPECS: ReadonlyArray<{
   provider: ExternalAssistantProvider;
   displayName: string;
-  cliBinary: string;
-  versionArgs: string[];
-  authCheckArgs: string[];
+  candidates: ReadonlyArray<CliCandidateSpec>;
 }> = [
   {
     provider: "claude",
     displayName: "Claude",
-    cliBinary: "claude",
-    versionArgs: ["--version"],
-    authCheckArgs: ["auth", "status"],
+    candidates: [
+      {
+        cliBinary: "claude",
+        versionArgs: ["--version"],
+        authCheckArgs: ["auth", "status"],
+      },
+    ],
   },
   {
     provider: "chatgpt",
     displayName: "ChatGPT",
-    cliBinary: "codex",
-    versionArgs: ["--version"],
-    authCheckArgs: ["login", "status"],
+    candidates: [
+      {
+        cliBinary: "codex",
+        versionArgs: ["--version"],
+        authCheckArgs: ["login", "status"],
+      },
+    ],
   },
   {
     provider: "gemini",
     displayName: "Gemini",
-    cliBinary: "gemini",
-    versionArgs: ["--version"],
-    authCheckArgs: ["--version"],
+    candidates: [
+      {
+        cliBinary: "agy",
+        versionArgs: ["--version"],
+        authCheckArgs: ["login", "--status"],
+      },
+      {
+        cliBinary: "gemini",
+        versionArgs: ["--version"],
+        authCheckArgs: null,
+      },
+    ],
   },
 ];
 
 /**
- * Probes local official CLIs (`claude`, `codex`, `gemini`) strictly on-device.
+ * Probes local official CLIs (`claude`, `codex`, `agy` / `gemini`) strictly on-device.
  * Discovery results are NEVER uploaded to Mnevie Cloud automatically;
  * only providers explicitly approved by the user in Desktop Settings are synced.
  */
@@ -96,12 +117,20 @@ export class AssistantDiscoveryService {
     const nowIso = new Date().toISOString();
 
     for (const spec of PROVIDER_SPECS) {
-      const whichRes = await this.runCmd("which", [spec.cliBinary], this.timeoutMs);
-      if (!whichRes.ok || !whichRes.stdout.trim()) {
+      let matchedCandidate: CliCandidateSpec | null = null;
+      for (const candidate of spec.candidates) {
+        const whichRes = await this.runCmd("which", [candidate.cliBinary], this.timeoutMs);
+        if (whichRes.ok && whichRes.stdout.trim()) {
+          matchedCandidate = candidate;
+          break;
+        }
+      }
+
+      if (!matchedCandidate) {
         results.push({
           provider: spec.provider,
           displayName: spec.displayName,
-          cliBinary: spec.cliBinary,
+          cliBinary: spec.candidates[0]!.cliBinary,
           installed: false,
           signedIn: false,
           statusLabel: "Not installed",
@@ -112,23 +141,32 @@ export class AssistantDiscoveryService {
         continue;
       }
 
-      const verRes = await this.runCmd(spec.cliBinary, spec.versionArgs, this.timeoutMs);
+      const verRes = await this.runCmd(
+        matchedCandidate.cliBinary,
+        matchedCandidate.versionArgs,
+        this.timeoutMs,
+      );
       const cliVersion = verRes.ok
         ? verRes.stdout.trim().split(/\r?\n/)[0]?.slice(0, 80) || null
         : null;
 
       let signedIn = false;
       let accountLabel: string | null = null;
-      if (spec.provider === "gemini") {
-        // Gemini CLI has no dedicated `auth status` subcommand across all versions;
+      if (matchedCandidate.authCheckArgs === null) {
+        // Legacy Gemini CLI has no dedicated `auth status` subcommand across all versions;
         // presence of the binary + version check indicates it is available locally.
         signedIn = verRes.ok;
       } else {
-        const authRes = await this.runCmd(spec.cliBinary, spec.authCheckArgs, this.timeoutMs);
+        const authRes = await this.runCmd(
+          matchedCandidate.cliBinary,
+          matchedCandidate.authCheckArgs,
+          this.timeoutMs,
+        );
         const combined = `${authRes.stdout}\n${authRes.stderr}`.toLowerCase();
         signedIn =
           authRes.ok &&
           !combined.includes("not logged in") &&
+          !combined.includes("not signed in") &&
           !combined.includes("unauthenticated") &&
           !combined.includes("logged out") &&
           !combined.includes('"loggedin":false') &&
@@ -144,7 +182,7 @@ export class AssistantDiscoveryService {
       results.push({
         provider: spec.provider,
         displayName: spec.displayName,
-        cliBinary: spec.cliBinary,
+        cliBinary: matchedCandidate.cliBinary,
         installed: true,
         signedIn,
         statusLabel: signedIn ? "Signed in" : "Not signed in",
