@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { getCliRuntimeEnv } from "./cli-path-resolver.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -29,9 +30,11 @@ async function defaultCommandRunner(
   timeoutMs: number,
 ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   try {
+    const env = await getCliRuntimeEnv();
     const { stdout, stderr } = await execFileAsync(cmd, args, {
       timeout: timeoutMs,
       encoding: "utf8",
+      env,
     });
     return { ok: true, stdout: stdout ?? "", stderr: stderr ?? "" };
   } catch (err) {
@@ -127,7 +130,9 @@ export class AssistantDiscoveryService {
           authRes.ok &&
           !combined.includes("not logged in") &&
           !combined.includes("unauthenticated") &&
-          !combined.includes("logged out");
+          !combined.includes("logged out") &&
+          !combined.includes('"loggedin":false') &&
+          !combined.includes('"loggedin": false');
         const emailMatch = `${authRes.stdout}\n${authRes.stderr}`.match(
           /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i,
         );

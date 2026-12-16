@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantDiscoveryService } from "../external-assistant-discovery.js";
+import { buildAugmentedCliPath, getCliRuntimeEnv } from "../cli-path-resolver.js";
 import { ExternalAssistantApprovalStore } from "../external-assistant-store.js";
 import {
   BrokerAssistantJobExecutePayloadSchema,
@@ -210,5 +211,63 @@ describe("Desktop External AI Assistants (MNE-717)", () => {
       context: { triggerKind: "feed_mention", triggerPrompt: "Hi" },
     });
     expect(rejected.status).toBe(403);
+  });
+
+  it("augments minimal macOS GUI PATH with Homebrew, ~/.local/bin, and login-shell PATH without duplicates", async () => {
+    const augmented = buildAugmentedCliPath({
+      basePath: "/usr/bin:/bin:/usr/sbin:/sbin",
+      homeDir: "/Users/alice",
+      platform: "macos",
+      extraDirs: ["/opt/homebrew/bin:/Users/alice/.custom/bin"],
+    });
+    const parts = augmented.split(":");
+    expect(parts.slice(0, 4)).toEqual(["/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
+    expect(parts).toContain("/Users/alice/.custom/bin");
+    expect(parts).toContain("/opt/homebrew/bin");
+    expect(parts).toContain("/Users/alice/.local/bin");
+    expect(new Set(parts).size).toBe(parts.length);
+
+    const env = await getCliRuntimeEnv({
+      baseEnv: { PATH: "/usr/bin:/bin", HOME: "/Users/alice", CUSTOM_VAR: "keep-me" },
+      homeDir: "/Users/alice",
+      platform: "macos",
+      loginShellPath: "/Users/alice/.local/bin:/opt/homebrew/bin:/usr/bin",
+    });
+    expect(env["CUSTOM_VAR"]).toBe("keep-me");
+    const envParts = (env["PATH"] ?? "").split(":");
+    expect(envParts[0]).toBe("/usr/bin");
+    expect(envParts).toContain("/opt/homebrew/bin");
+    expect(envParts).toContain("/Users/alice/.local/bin");
+    expect(new Set(envParts).size).toBe(envParts.length);
+  });
+
+  it("treats JSON loggedIn:false from claude auth status as not signed in", async () => {
+    const discovery = new AssistantDiscoveryService({
+      runCmd: async (cmd, args) => {
+        if (cmd === "which" && args[0] === "claude") {
+          return { ok: true, stdout: "/opt/homebrew/bin/claude\n", stderr: "" };
+        }
+        if (cmd === "which") {
+          return { ok: false, stdout: "", stderr: "not found" };
+        }
+        if (cmd === "claude" && args[0] === "--version") {
+          return { ok: true, stdout: "2.1.236 (Claude Code)\n", stderr: "" };
+        }
+        if (cmd === "claude" && args[0] === "auth") {
+          return {
+            ok: true,
+            stdout: '{\n"loggedIn":false,\n"authMethod":"none"\n}\n',
+            stderr: "",
+          };
+        }
+        return { ok: false, stdout: "", stderr: "" };
+      },
+    });
+
+    const results = await discovery.discoverAll();
+    const claude = results.find((r) => r.provider === "claude")!;
+    expect(claude.installed).toBe(true);
+    expect(claude.signedIn).toBe(false);
+    expect(claude.statusLabel).toBe("Not signed in");
   });
 });
