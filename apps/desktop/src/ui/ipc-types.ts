@@ -1253,7 +1253,7 @@ export interface MessagingConnectorBridge {
     getState(): Promise<ExternalAssistantsUiState>;
     discover(): Promise<ExternalAssistantsUiState>;
     setApproval(input: {
-      provider: "chatgpt" | "claude" | "gemini";
+      provider: "chatgpt" | "claude" | "gemini" | "muse";
       approved?: boolean;
       canFeedQa?: boolean;
       canTaskDelegation?: boolean;
@@ -1262,7 +1262,7 @@ export interface MessagingConnectorBridge {
 }
 
 export interface ExternalAssistantUiItem {
-  provider: "chatgpt" | "claude" | "gemini";
+  provider: "chatgpt" | "claude" | "gemini" | "muse";
   displayName: string;
   cliBinary: string;
   installed: boolean;

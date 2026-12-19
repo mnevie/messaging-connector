@@ -56,10 +56,11 @@ describe("Desktop External AI Assistants (MNE-717)", () => {
     });
 
     const results = await discovery.discoverAll();
-    expect(results).toHaveLength(3);
+    expect(results).toHaveLength(4);
     const claude = results.find((r) => r.provider === "claude")!;
     const codex = results.find((r) => r.provider === "chatgpt")!;
     const gemini = results.find((r) => r.provider === "gemini")!;
+    const muse = results.find((r) => r.provider === "muse")!;
 
     expect(claude.installed).toBe(true);
     expect(claude.signedIn).toBe(true);
@@ -67,6 +68,7 @@ describe("Desktop External AI Assistants (MNE-717)", () => {
     expect(codex.installed).toBe(true);
     expect(codex.signedIn).toBe(false);
     expect(gemini.installed).toBe(false);
+    expect(muse.installed).toBe(false);
   });
 
   it("defaults all approvals to OFF and persists encrypted toggles", async () => {
@@ -437,5 +439,85 @@ describe("Desktop External AI Assistants (MNE-717)", () => {
     expect(putCount.n).toBe(1);
     expect(refreshed.syncError).toBeNull();
     expect(refreshed.lastSyncedAtIso).not.toBeNull();
+  });
+
+  it("discovers, approves, and executes jobs for Meta Muse CLI", async () => {
+    const discovery = new AssistantDiscoveryService({
+      runCmd: async (cmd, args) => {
+        if (cmd === "which" && args[0] === "muse") {
+          return { ok: true, stdout: "/usr/local/bin/muse\n", stderr: "" };
+        }
+        if (cmd === "which") return { ok: false, stdout: "", stderr: "" };
+        if (cmd === "muse" && args[0] === "--version") {
+          return { ok: true, stdout: "muse-code 1.2.0\n", stderr: "" };
+        }
+        return { ok: false, stdout: "", stderr: "" };
+      },
+    });
+
+    const results = await discovery.discoverAll();
+    const muse = results.find((r) => r.provider === "muse")!;
+    expect(muse.installed).toBe(true);
+    expect(muse.signedIn).toBe(true);
+    expect(muse.displayName).toBe("Muse");
+    expect(muse.cliBinary).toBe("muse");
+    expect(muse.cliVersion).toBe("muse-code 1.2.0");
+
+    const dir = makeTmpDir();
+    const store = new ExternalAssistantApprovalStore({
+      userDataDir: dir,
+      encryptionKeyHex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    });
+    const initialMuse = await store.getForProvider("muse");
+    expect(initialMuse.approved).toBe(false);
+
+    await store.setApproval({ provider: "muse", approved: true });
+    const reloaded = new ExternalAssistantApprovalStore({
+      userDataDir: dir,
+      encryptionKeyHex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    });
+    expect((await reloaded.getForProvider("muse")).approved).toBe(true);
+
+    const execSpy = vi.fn(
+      async (_provider: string, _prompt: string) => "Muse summary reply.",
+    );
+    const runner = new ExternalAssistantRunner({ store: reloaded, execCli: execSpy });
+    const payload = BrokerAssistantJobExecutePayloadSchema.parse({
+      jobId: "66666666-6666-4666-8666-666666666666",
+      assistantId: "77777777-7777-4777-8777-777777777777",
+      provider: "muse",
+      kind: "feed_question",
+      taskId: null,
+      feedThreadId: "thr-muse",
+      triggerMessageId: "msg-muse",
+      contextSnapshotHash: "hash-muse",
+      context: {
+        triggerKind: "feed_mention",
+        triggerPrompt: "@Muse summarize this",
+        userTimezone: "UTC",
+        task: null,
+        subtasks: [],
+        discussionMessages: [],
+        clarifications: [],
+        evidenceExcerpts: [],
+      },
+    });
+
+    const reports: Array<{ status: string; replyMarkdown?: string }> = [];
+    await runner.executeAndReport({
+      payload,
+      reportCompletion: async (res) => {
+        reports.push(res);
+      },
+    });
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    expect(execSpy.mock.calls[0]?.[0]).toBe("muse");
+    expect(reports).toEqual([
+      {
+        jobId: "66666666-6666-4666-8666-666666666666",
+        status: "completed",
+        replyMarkdown: "Muse summary reply.",
+      },
+    ]);
   });
 });

@@ -4,7 +4,7 @@ import { getCliRuntimeEnv } from "./cli-path-resolver.js";
 
 const execFileAsync = promisify(execFile);
 
-export type ExternalAssistantProvider = "chatgpt" | "claude" | "gemini";
+export type ExternalAssistantProvider = "chatgpt" | "claude" | "gemini" | "muse";
 
 export interface DiscoveredLocalAssistant {
   provider: ExternalAssistantProvider;
@@ -96,10 +96,21 @@ const PROVIDER_SPECS: ReadonlyArray<{
       },
     ],
   },
+  {
+    provider: "muse",
+    displayName: "Muse",
+    candidates: [
+      {
+        cliBinary: "muse",
+        versionArgs: ["--version"],
+        authCheckArgs: null,
+      },
+    ],
+  },
 ];
 
 /**
- * Probes local official CLIs (`claude`, `codex`, `agy` / `gemini`) strictly on-device.
+ * Probes local official CLIs (`claude`, `codex`, `agy` / `gemini`, `muse`) strictly on-device.
  * Discovery results are NEVER uploaded to Mnevie Cloud automatically;
  * only providers explicitly approved by the user in Desktop Settings are synced.
  */

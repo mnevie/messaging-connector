@@ -896,7 +896,7 @@ export function registerControlWindowIpcHandlers(
   handle("mc:external-assistants:set-approval", (rawInput) => {
     const valid = assertPlainRecord(rawInput, "input");
     const provider = assertNonEmptyString(valid["provider"], "provider");
-    if (provider !== "chatgpt" && provider !== "claude" && provider !== "gemini") {
+    if (provider !== "chatgpt" && provider !== "claude" && provider !== "gemini" && provider !== "muse") {
       throw new TypeError(`Invalid IPC argument "provider".`);
     }
     return service.externalAssistants.setApproval({
