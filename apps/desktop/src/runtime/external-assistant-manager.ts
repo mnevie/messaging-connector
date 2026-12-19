@@ -75,8 +75,17 @@ export class ExternalAssistantManager {
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  async discoverAndGetState(): Promise<ExternalAssistantsStateSnapshot> {
+  async discoverAndGetState(options?: {
+    syncIfApproved?: boolean;
+  }): Promise<ExternalAssistantsStateSnapshot> {
     this.lastDiscovery = await this.discovery.discoverAll();
+    if (options?.syncIfApproved) {
+      const current = await this.getState();
+      const hasApprovedInstalled = current.assistants.some((a) => a.approved && a.installed);
+      if (hasApprovedInstalled || this.syncError) {
+        await this.syncApprovedToCloud();
+      }
+    }
     return this.getState();
   }
 
@@ -124,13 +133,50 @@ export class ExternalAssistantManager {
     return this.getState();
   }
 
+  private async putApprovedAssistants(
+    auth: {
+      organizerBaseUrl: string;
+      authToken: string;
+      deviceId: string;
+      writerGeneration: number;
+    },
+    approvedAssistants: Array<{
+      provider: ExternalAssistantProvider;
+      displayName: string;
+      canFeedQa: boolean;
+      canTaskDelegation: boolean;
+      metadata: {
+        cliVersion: string | null;
+        accountLabel: string | null;
+      };
+    }>,
+  ): Promise<Response> {
+    const baseUrl = auth.organizerBaseUrl.replace(/\/+$/, "");
+    return this.fetchImpl(`${baseUrl}/api/mobile/brain/assistants`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${auth.authToken}`,
+      },
+      body: JSON.stringify({
+        brainDeviceId: auth.deviceId,
+        writerGeneration: auth.writerGeneration,
+        approvedAssistants,
+      }),
+    });
+  }
+
   /**
    * Syncs ONLY user-approved assistants to Cloud Organizer (`PUT /api/mobile/brain/assistants`).
    * Unapproved providers are never sent; toggling an assistant OFF revokes it on Cloud.
    */
   async syncApprovedToCloud(): Promise<void> {
     const auth = this.getCloudAuth();
-    if (!auth.organizerBaseUrl || !auth.authToken || auth.writerGeneration < 1) {
+    if (!auth.organizerBaseUrl || !auth.authToken) {
+      return;
+    }
+    if (auth.writerGeneration < 1) {
+      this.syncError = "Waiting for active Brain lease";
       return;
     }
 
@@ -148,23 +194,56 @@ export class ExternalAssistantManager {
         },
       }));
 
-    const baseUrl = auth.organizerBaseUrl.replace(/\/+$/, "");
     try {
-      const res = await this.fetchImpl(`${baseUrl}/api/mobile/brain/assistants`, {
-        method: "PUT",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${auth.authToken}`,
-        },
-        body: JSON.stringify({
-          brainDeviceId: auth.deviceId,
+      let res = await this.putApprovedAssistants(
+        {
+          organizerBaseUrl: auth.organizerBaseUrl,
+          authToken: auth.authToken,
+          deviceId: auth.deviceId,
           writerGeneration: auth.writerGeneration,
-          approvedAssistants,
-        }),
-      });
+        },
+        approvedAssistants,
+      );
+
+      if (res.status === 409) {
+        const refreshedAuth = this.getCloudAuth();
+        if (
+          refreshedAuth.organizerBaseUrl &&
+          refreshedAuth.authToken &&
+          refreshedAuth.writerGeneration >= 1 &&
+          (refreshedAuth.writerGeneration !== auth.writerGeneration ||
+            refreshedAuth.deviceId !== auth.deviceId)
+        ) {
+          res = await this.putApprovedAssistants(
+            {
+              organizerBaseUrl: refreshedAuth.organizerBaseUrl,
+              authToken: refreshedAuth.authToken,
+              deviceId: refreshedAuth.deviceId,
+              writerGeneration: refreshedAuth.writerGeneration,
+            },
+            approvedAssistants,
+          );
+        }
+      }
 
       if (!res.ok) {
-        this.syncError = `Sync failed (HTTP ${res.status})`;
+        let detail: string | null = null;
+        try {
+          const errJson = (await res.json()) as {
+            error?: unknown;
+            rejectedReason?: unknown;
+          };
+          if (typeof errJson.rejectedReason === "string" && errJson.rejectedReason.trim()) {
+            detail = errJson.rejectedReason.trim();
+          } else if (typeof errJson.error === "string" && errJson.error.trim()) {
+            detail = errJson.error.trim();
+          }
+        } catch {
+          // ignore non-JSON error responses
+        }
+        this.syncError = detail
+          ? `Sync failed (HTTP ${res.status}: ${detail})`
+          : `Sync failed (HTTP ${res.status})`;
         return;
       }
 

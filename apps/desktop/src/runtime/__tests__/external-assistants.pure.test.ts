@@ -328,4 +328,114 @@ describe("Desktop External AI Assistants (MNE-717)", () => {
     expect(gemini.cliVersion).toBe("0.4.2");
     expect(gemini.signedIn).toBe(true);
   });
+
+  it("retries once on HTTP 409 when getCloudAuth returns a newer writerGeneration and surfaces persistent 409 details", async () => {
+    const dir = makeTmpDir();
+    let currentGen = 1;
+    const sentGens: number[] = [];
+    const manager = new ExternalAssistantManager({
+      userDataDir: dir,
+      discovery: new AssistantDiscoveryService({
+        runCmd: async (cmd, args) => {
+          if (cmd === "which" && args[0] === "claude") {
+            return { ok: true, stdout: "/opt/homebrew/bin/claude\n", stderr: "" };
+          }
+          if (cmd === "which") return { ok: false, stdout: "", stderr: "" };
+          return { ok: true, stdout: "2.1.0\n", stderr: "" };
+        },
+      }),
+      getCloudAuth: () => ({
+        organizerBaseUrl: "http://127.0.0.1:3000",
+        authToken: "tok-123",
+        deviceId: "desktop-device-1",
+        writerGeneration: currentGen,
+      }),
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { writerGeneration?: number };
+        sentGens.push(body.writerGeneration ?? -1);
+        if (body.writerGeneration === 1) {
+          currentGen = 5435;
+          return new Response(
+            JSON.stringify({
+              error: "stale_writer_generation",
+              rejectedReason: "stale_writer_generation",
+              currentWriterGeneration: 5435,
+            }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ ok: true, syncedCount: 1, revokedCount: 0, approvedAssistants: [], queuedJobIds: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const afterRetry = await manager.setApproval({ provider: "claude", approved: true });
+    expect(sentGens).toEqual([1, 5435]);
+    expect(afterRetry.syncError).toBeNull();
+    expect(afterRetry.lastSyncedAtIso).not.toBeNull();
+
+    // Persistent 409 surfaces rejectedReason in syncError
+    const dir2 = makeTmpDir();
+    const failingManager = new ExternalAssistantManager({
+      userDataDir: dir2,
+      discovery: new AssistantDiscoveryService({
+        runCmd: async (cmd, args) => {
+          if (cmd === "which" && args[0] === "claude") {
+            return { ok: true, stdout: "/opt/homebrew/bin/claude\n", stderr: "" };
+          }
+          if (cmd === "which") return { ok: false, stdout: "", stderr: "" };
+          return { ok: true, stdout: "2.1.0\n", stderr: "" };
+        },
+      }),
+      getCloudAuth: () => ({
+        organizerBaseUrl: "http://127.0.0.1:3000",
+        authToken: "tok-123",
+        deviceId: "desktop-device-1",
+        writerGeneration: 1,
+      }),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ error: "stale_writer_generation", rejectedReason: "stale_writer_generation" }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        ),
+    });
+
+    const failedState = await failingManager.setApproval({ provider: "claude", approved: true });
+    expect(failedState.syncError).toBe("Sync failed (HTTP 409: stale_writer_generation)");
+
+    // discoverAndGetState({ syncIfApproved: true }) re-syncs previously approved assistants
+    const putCount = { n: 0 };
+    const refreshManager = new ExternalAssistantManager({
+      userDataDir: dir,
+      discovery: new AssistantDiscoveryService({
+        runCmd: async (cmd, args) => {
+          if (cmd === "which" && args[0] === "claude") {
+            return { ok: true, stdout: "/opt/homebrew/bin/claude\n", stderr: "" };
+          }
+          if (cmd === "which") return { ok: false, stdout: "", stderr: "" };
+          return { ok: true, stdout: "2.1.0\n", stderr: "" };
+        },
+      }),
+      getCloudAuth: () => ({
+        organizerBaseUrl: "http://127.0.0.1:3000",
+        authToken: "tok-123",
+        deviceId: "desktop-device-1",
+        writerGeneration: 5435,
+      }),
+      fetchImpl: async () => {
+        putCount.n += 1;
+        return new Response(
+          JSON.stringify({ ok: true, syncedCount: 1, revokedCount: 0, approvedAssistants: [], queuedJobIds: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const refreshed = await refreshManager.discoverAndGetState({ syncIfApproved: true });
+    expect(putCount.n).toBe(1);
+    expect(refreshed.syncError).toBeNull();
+    expect(refreshed.lastSyncedAtIso).not.toBeNull();
+  });
 });
