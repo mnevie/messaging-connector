@@ -989,17 +989,20 @@ describe("MNE-693 Privacy Telemetry Guards & EvalConsentStore (pure-TS)", () => 
       await import(rendererPath);
       await new Promise((r) => setTimeout(r, 15));
 
-      // Navigate to Settings while accountless -> toggle disabled and OFF
-      const settingsNav = walk(navList).find((n) => n.dataset["focusKey"] === "nav:settings")!;
-      settingsNav.click();
+      // Navigate to Updates & Diagnostics while accountless -> toggle disabled and OFF
+      const diagNav = walk(navList).find((n) => n.dataset["focusKey"] === "nav:diagnostics")!;
+      diagNav.click();
       await new Promise((r) => setTimeout(r, 15));
       const accountlessToggle = walk(viewHost).find(
         (n) => n.dataset["evalConsentToggle"] === "true",
       )!;
       expect(accountlessToggle.checked).toBe(false);
       expect(accountlessToggle.disabled).toBe(true);
+      expect(
+        walk(viewHost).some((n) => n.dataset["focusKey"] === "diag:open-eval-settings"),
+      ).toBe(false);
 
-      // Sign in -> toggle enabled, defaults OFF, clicking toggles ON & OFF via bridge
+      // Sign in -> toggle enabled, defaults OFF, clicking toggles ON via bridge
       currentAccountMode = "signed_in";
       uiState = {
         ...uiState,
@@ -1008,7 +1011,7 @@ describe("MNE-693 Privacy Telemetry Guards & EvalConsentStore (pure-TS)", () => 
       vi.resetModules();
       await import(rendererPath);
       await new Promise((r) => setTimeout(r, 15));
-      walk(navList).find((n) => n.dataset["focusKey"] === "nav:settings")!.click();
+      walk(navList).find((n) => n.dataset["focusKey"] === "nav:diagnostics")!.click();
       await new Promise((r) => setTimeout(r, 20));
 
       const signedInToggle = walk(viewHost).find(
@@ -1016,6 +1019,12 @@ describe("MNE-693 Privacy Telemetry Guards & EvalConsentStore (pure-TS)", () => 
       )!;
       expect(signedInToggle.checked).toBe(false);
       expect(signedInToggle.disabled).toBe(false);
+      expect(
+        walk(viewHost).some((n) => n.textContent.includes("Retention: 30 days retention")),
+      ).toBe(true);
+      expect(
+        walk(viewHost).some((n) => n.textContent.includes("Opt-Out & Deletion: Turn off to delete")),
+      ).toBe(true);
       signedInToggle.triggerChange(true);
       await new Promise((r) => setTimeout(r, 20));
       expect(setCalls).toEqual([true]);

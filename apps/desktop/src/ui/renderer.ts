@@ -281,6 +281,12 @@ function isSameNavView(a: DesktopNavView, b: DesktopNavView): boolean {
   if (a.kind === "email-forwarding" && b.kind === "email-forwarding") {
     return true;
   }
+  if (a.kind === "assistants" && b.kind === "assistants") {
+    return true;
+  }
+  if (a.kind === "mcp" && b.kind === "mcp") {
+    return true;
+  }
   if (a.kind === "settings" && b.kind === "settings") {
     return true;
   }
@@ -315,8 +321,16 @@ function navigateTo(view: DesktopNavView): void {
     void openEmailForwardingView();
     return;
   }
-  if (view.kind === "settings") {
-    void openSettingsView();
+  if (view.kind === "assistants") {
+    void openAssistantsView();
+    return;
+  }
+  if (view.kind === "mcp" || view.kind === "settings") {
+    void openMcpView();
+    return;
+  }
+  if (view.kind === "diagnostics") {
+    void openDiagnosticsView();
     return;
   }
   if (view.kind === "vault") {
@@ -365,36 +379,48 @@ async function openEmailForwardingView(): Promise<void> {
   }
 }
 
-async function openSettingsView(): Promise<void> {
-  activeView = { kind: "settings" };
+async function openAssistantsView(): Promise<void> {
+  activeView = { kind: "assistants" };
+  pendingConfirm = null;
+  uiTransientError = null;
+  if (currentState) {
+    render(currentState);
+  }
+  const api = bridge?.externalAssistants;
+  if (api && !cachedExternalAssistantsState && !loadingExternalAssistantsState) {
+    loadingExternalAssistantsState = true;
+    if (currentState) {
+      render(currentState);
+    }
+    try {
+      cachedExternalAssistantsState = await api.getState();
+    } catch {
+      // ignore transient IPC errors
+    } finally {
+      loadingExternalAssistantsState = false;
+      if (currentState) {
+        render(currentState);
+      }
+    }
+  }
+}
+
+async function openMcpView(): Promise<void> {
+  activeView = { kind: "mcp" };
   pendingConfirm = null;
   uiTransientError = null;
   aiPermissionsFeedback = null;
   aiPermissionsLoading = true;
-  evalParticipationFeedback = null;
-  evalParticipationLoading = Boolean(bridge.evalParticipation);
   if (currentState) {
     render(currentState);
   }
   try {
     const api = bridge.aiPermissions;
-    const evalApi = bridge.evalParticipation;
-    const [permsRes, evalRes] = await Promise.all([
-      api ? api.getState() : Promise.resolve(null),
-      evalApi ? evalApi.getState() : Promise.resolve(null),
-    ]);
+    const permsRes = api ? await api.getState() : null;
     if (permsRes) {
       aiPermissionsState = permsRes.data;
       if (!permsRes.ok && permsRes.errorMessage) {
         aiPermissionsFeedback = { tone: "error", message: permsRes.errorMessage };
-      }
-    }
-    if (evalRes) {
-      if (evalRes.data) {
-        evalParticipationState = evalRes.data;
-      }
-      if (!evalRes.ok && evalRes.errorMessage) {
-        evalParticipationFeedback = { tone: "error", message: evalRes.errorMessage };
       }
     }
   } catch (err) {
@@ -404,6 +430,38 @@ async function openSettingsView(): Promise<void> {
     };
   } finally {
     aiPermissionsLoading = false;
+    if (currentState) {
+      render(currentState);
+    }
+  }
+}
+
+async function openDiagnosticsView(): Promise<void> {
+  activeView = { kind: "diagnostics" };
+  pendingConfirm = null;
+  uiTransientError = null;
+  evalParticipationFeedback = null;
+  evalParticipationLoading = Boolean(bridge.evalParticipation);
+  if (currentState) {
+    render(currentState);
+  }
+  try {
+    const evalApi = bridge.evalParticipation;
+    const evalRes = evalApi ? await evalApi.getState() : null;
+    if (evalRes) {
+      if (evalRes.data) {
+        evalParticipationState = evalRes.data;
+      }
+      if (!evalRes.ok && evalRes.errorMessage) {
+        evalParticipationFeedback = { tone: "error", message: evalRes.errorMessage };
+      }
+    }
+  } catch (err) {
+    evalParticipationFeedback = {
+      tone: "error",
+      message: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
     evalParticipationLoading = false;
     if (currentState) {
       render(currentState);
@@ -859,16 +917,27 @@ function renderSidebar(state: AppUiState): void {
   vaultBtn.addEventListener("click", () => navigateTo({ kind: "vault" }));
   fragment.appendChild(vaultBtn);
 
-  const settingsBtn = document.createElement("button");
-  settingsBtn.type = "button";
-  settingsBtn.className = "nav-item";
-  settingsBtn.dataset["focusKey"] = "nav:settings";
-  if (isSameNavView(activeView, { kind: "settings" })) {
-    settingsBtn.classList.add("active");
+  const assistantsBtn = document.createElement("button");
+  assistantsBtn.type = "button";
+  assistantsBtn.className = "nav-item";
+  assistantsBtn.dataset["focusKey"] = "nav:assistants";
+  if (isSameNavView(activeView, { kind: "assistants" })) {
+    assistantsBtn.classList.add("active");
   }
-  settingsBtn.textContent = "AI Permissions";
-  settingsBtn.addEventListener("click", () => navigateTo({ kind: "settings" }));
-  fragment.appendChild(settingsBtn);
+  assistantsBtn.textContent = "AI Assistants";
+  assistantsBtn.addEventListener("click", () => navigateTo({ kind: "assistants" }));
+  fragment.appendChild(assistantsBtn);
+
+  const mcpBtn = document.createElement("button");
+  mcpBtn.type = "button";
+  mcpBtn.className = "nav-item";
+  mcpBtn.dataset["focusKey"] = "nav:mcp";
+  if (isSameNavView(activeView, { kind: "mcp" }) || isSameNavView(activeView, { kind: "settings" })) {
+    mcpBtn.classList.add("active");
+  }
+  mcpBtn.textContent = "MCP";
+  mcpBtn.addEventListener("click", () => navigateTo({ kind: "mcp" }));
+  fragment.appendChild(mcpBtn);
 
   const diagBtn = document.createElement("button");
   diagBtn.type = "button";
@@ -2654,7 +2723,8 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
   h1.textContent = "Updates & Diagnostics";
   const sub = document.createElement("div");
   sub.className = "sub";
-  sub.textContent = "Desktop auto-updater and connector-scoped redacted diagnostics export.";
+  sub.textContent =
+    "Desktop auto-updater, redacted diagnostics export, and optional evaluation participation.";
   left.append(h1, sub);
   header.appendChild(left);
   frag.appendChild(header);
@@ -2967,14 +3037,13 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
   diagCard.append(dHeader, dDesc, dActions, filePathEl, previewEl);
   frag.appendChild(diagCard);
 
-  frag.appendChild(renderEvalParticipationPrivacyCard(state, { compact: true }));
+  frag.appendChild(renderEvalParticipationPrivacyCard(state));
 
   return frag;
 }
 
 function renderEvalParticipationPrivacyCard(
   state: AppUiState,
-  options: { compact?: boolean } = {},
 ): HTMLElement {
   const card = document.createElement("div");
   card.className = "card";
@@ -3036,19 +3105,17 @@ function renderEvalParticipationPrivacyCard(
     : effectiveState.redactionExplanation;
   card.appendChild(desc);
 
-  if (!options.compact) {
-    const retNote = document.createElement("div");
-    retNote.className = "sub";
-    retNote.style.marginBottom = "6px";
-    retNote.textContent = `Retention: ${effectiveState.retentionExplanation}`;
-    card.appendChild(retNote);
+  const retNote = document.createElement("div");
+  retNote.className = "sub";
+  retNote.style.marginBottom = "6px";
+  retNote.textContent = `Retention: ${effectiveState.retentionExplanation}`;
+  card.appendChild(retNote);
 
-    const delNote = document.createElement("div");
-    delNote.className = "sub";
-    delNote.style.marginBottom = "10px";
-    delNote.textContent = `Opt-Out & Deletion: ${effectiveState.deletionProcedure}`;
-    card.appendChild(delNote);
-  }
+  const delNote = document.createElement("div");
+  delNote.className = "sub";
+  delNote.style.marginBottom = "10px";
+  delNote.textContent = `Opt-Out & Deletion: ${effectiveState.deletionProcedure}`;
+  card.appendChild(delNote);
 
   const row = document.createElement("div");
   row.className = "row";
@@ -3062,7 +3129,7 @@ function renderEvalParticipationPrivacyCard(
   toggle.setAttribute("aria-label", "Help improve Mnevie with redacted evaluation uploads");
   toggle.checked = effectiveOptIn;
   toggle.disabled = isAccountless || evalParticipationLoading || !bridge.evalParticipation;
-  toggle.dataset["focusKey"] = "settings:eval-opt-in";
+  toggle.dataset["focusKey"] = "diag:eval-opt-in";
   toggle.dataset["evalConsentToggle"] = "true";
   toggle.addEventListener("change", () => {
     const evalApi = bridge.evalParticipation;
@@ -3111,16 +3178,6 @@ function renderEvalParticipationPrivacyCard(
       : "Disabled (default OFF)";
   label.append(toggle, toggleText);
   row.appendChild(label);
-
-  if (options.compact) {
-    const openSettingsBtn = document.createElement("button");
-    openSettingsBtn.type = "button";
-    openSettingsBtn.className = "btn";
-    openSettingsBtn.textContent = "Manage in AI Permissions →";
-    openSettingsBtn.dataset["focusKey"] = "diag:open-eval-settings";
-    openSettingsBtn.addEventListener("click", () => navigateTo({ kind: "settings" }));
-    row.appendChild(openSettingsBtn);
-  }
 
   card.appendChild(row);
   return card;
@@ -3950,7 +4007,49 @@ function renderEmailForwardingView(state: AppUiState): DocumentFragment {
   return frag;
 }
 
-function renderSettingsView(state: AppUiState): DocumentFragment {
+function renderAssistantsView(state: AppUiState): DocumentFragment {
+  const frag = document.createDocumentFragment();
+
+  const header = document.createElement("div");
+  header.className = "page-header";
+  const left = document.createElement("div");
+  const h1 = document.createElement("h1");
+  h1.textContent = "AI Assistants";
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent =
+    "Discover and approve local AI CLI subscriptions on this device so they can be used in the Organizer for task delegation and Q&A.";
+  left.append(h1, sub);
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "btn";
+  refreshBtn.textContent = loadingExternalAssistantsState ? "Scanning…" : "Refresh";
+  refreshBtn.disabled = loadingExternalAssistantsState || !bridge.externalAssistants;
+  refreshBtn.dataset["focusKey"] = "assistants:refresh";
+  refreshBtn.addEventListener("click", () => {
+    const api = bridge.externalAssistants;
+    if (!api) return;
+    loadingExternalAssistantsState = true;
+    render(state);
+    void api
+      .discover()
+      .then((next) => {
+        cachedExternalAssistantsState = next;
+      })
+      .finally(() => {
+        loadingExternalAssistantsState = false;
+        if (currentState) render(currentState);
+      });
+  });
+
+  header.append(left, refreshBtn);
+  frag.appendChild(header);
+  frag.appendChild(renderExternalAssistantsCard());
+  return frag;
+}
+
+function renderMcpView(): DocumentFragment {
   const frag = document.createDocumentFragment();
   const permsApi = bridge.aiPermissions;
 
@@ -3958,11 +4057,11 @@ function renderSettingsView(state: AppUiState): DocumentFragment {
   header.className = "page-header";
   const left = document.createElement("div");
   const h1 = document.createElement("h1");
-  h1.textContent = "AI Permissions";
+  h1.textContent = "MCP";
   const sub = document.createElement("div");
   sub.className = "sub";
   sub.textContent =
-    "Control what local AI apps can access offline in your Vault, and review or revoke Cloud MCP app authorizations.";
+    "Configure Local MCP loopback access for offline AI apps on this device, and review or revoke Cloud MCP authorizations.";
   left.append(h1, sub);
 
   const refreshBtn = document.createElement("button");
@@ -3970,9 +4069,9 @@ function renderSettingsView(state: AppUiState): DocumentFragment {
   refreshBtn.className = "btn";
   refreshBtn.textContent = aiPermissionsLoading ? "Refreshing…" : "Refresh";
   refreshBtn.disabled = aiPermissionsLoading;
-  refreshBtn.dataset["focusKey"] = "settings:refresh";
+  refreshBtn.dataset["focusKey"] = "mcp:refresh";
   refreshBtn.addEventListener("click", () => {
-    void openSettingsView();
+    void openMcpView();
   });
   header.append(left, refreshBtn);
   frag.appendChild(header);
@@ -3986,13 +4085,13 @@ function renderSettingsView(state: AppUiState): DocumentFragment {
 
   const ap = aiPermissionsState;
 
-  // Section 1: Local AI Apps (Always editable offline, no Cloud account required)
+  // Section 1: Local MCP (Always editable offline, no Cloud account required)
   const localCard = document.createElement("div");
   localCard.className = "card";
   const lHead = document.createElement("div");
   lHead.className = "card-header";
   const lTitle = document.createElement("h2");
-  lTitle.textContent = "Local AI Apps (Offline-Capable)";
+  lTitle.textContent = "Local MCP (Offline-Capable)";
   lHead.append(lTitle, createBadge("ok", "Works Offline"));
   localCard.appendChild(lHead);
 
@@ -4166,7 +4265,7 @@ function renderSettingsView(state: AppUiState): DocumentFragment {
   const grantBtn = document.createElement("button");
   grantBtn.type = "button";
   grantBtn.className = "btn primary";
-  grantBtn.textContent = "Grant Local AI App";
+  grantBtn.textContent = "Grant Local MCP Client";
   grantBtn.disabled = !permsApi;
   grantBtn.dataset["focusKey"] = "settings:grant-local";
   grantBtn.addEventListener("click", () => {
@@ -4327,13 +4426,13 @@ function renderSettingsView(state: AppUiState): DocumentFragment {
   }
   frag.appendChild(localCard);
 
-  // Section 2: Cloud AI Apps
+  // Section 2: Cloud MCP
   const cloudCard = document.createElement("div");
   cloudCard.className = "card";
   const cHead = document.createElement("div");
   cHead.className = "card-header";
   const cTitle = document.createElement("h2");
-  cTitle.textContent = "Cloud AI Apps (Mnevie MCP)";
+  cTitle.textContent = "Cloud MCP";
   const isCloudOffline = !ap || ap.cloudOffline || !ap.signedIn;
   cHead.append(
     cTitle,
@@ -4407,53 +4506,30 @@ function renderSettingsView(state: AppUiState): DocumentFragment {
   }
 
   frag.appendChild(cloudCard);
-  frag.appendChild(renderExternalAssistantsCard(state));
-  frag.appendChild(renderEvalParticipationPrivacyCard(state));
   return frag;
 }
 
 let cachedExternalAssistantsState: ExternalAssistantsUiState | null = null;
 let loadingExternalAssistantsState = false;
 
-function renderExternalAssistantsCard(state: AppUiState): HTMLElement {
+function renderExternalAssistantsCard(): HTMLElement {
   const card = document.createElement("div");
   card.className = "card";
   card.dataset["externalAssistantsCard"] = "true";
 
   const headRow = document.createElement("div");
-  headRow.className = "card-head";
-  const title = document.createElement("h3");
-  title.textContent = "AI Assistants (Local CLI Subscriptions)";
-
-  const refreshBtn = document.createElement("button");
-  refreshBtn.type = "button";
-  refreshBtn.className = "btn btn-sm";
-  refreshBtn.textContent = loadingExternalAssistantsState ? "Scanning..." : "Refresh";
-  refreshBtn.disabled = loadingExternalAssistantsState;
-  refreshBtn.addEventListener("click", () => {
-    const api = window.messagingConnector.externalAssistants;
-    if (!api) return;
-    loadingExternalAssistantsState = true;
-    render(state);
-    void api
-      .discover()
-      .then((next) => {
-        cachedExternalAssistantsState = next;
-      })
-      .finally(() => {
-        loadingExternalAssistantsState = false;
-        if (currentState) render(currentState);
-      });
-  });
-  headRow.append(title, refreshBtn);
+  headRow.className = "card-header";
+  const title = document.createElement("h2");
+  title.textContent = "Local AI CLI Subscriptions";
+  headRow.append(title);
 
   const desc = document.createElement("p");
-  desc.className = "muted";
+  desc.className = "sub";
   desc.textContent =
     "Mnevie discovers local AI CLIs (Claude, ChatGPT Codex, Gemini, Muse) strictly on this device. Only assistants you explicitly approve below become visible in the Organizer.";
   card.append(headRow, desc);
 
-  const api = window.messagingConnector.externalAssistants;
+  const api = bridge.externalAssistants;
   if (!api) {
     return card;
   }
@@ -5419,8 +5495,12 @@ function render(state: AppUiState): void {
       case "vault":
         fragment = renderVaultView(state);
         break;
+      case "assistants":
+        fragment = renderAssistantsView(state);
+        break;
+      case "mcp":
       case "settings":
-        fragment = renderSettingsView(state);
+        fragment = renderMcpView();
         break;
       case "diagnostics":
         fragment = renderDiagnosticsView(state);
