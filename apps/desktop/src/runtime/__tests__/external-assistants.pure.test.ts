@@ -8,6 +8,7 @@ import { ExternalAssistantApprovalStore } from "../external-assistant-store.js";
 import {
   BrokerAssistantJobExecutePayloadSchema,
   ExternalAssistantRunner,
+  buildAgyCliArgs,
   formatContextPreamble,
 } from "../external-assistant-runner.js";
 import { ExternalAssistantManager } from "../external-assistant-manager.js";
@@ -519,5 +520,9 @@ describe("Desktop External AI Assistants (MNE-717)", () => {
         replyMarkdown: "Muse summary reply.",
       },
     ]);
+  });
+
+  it("places -p immediately before the prompt in buildAgyCliArgs", () => {
+    expect(buildAgyCliArgs("hello")).toEqual(["--disable-slash-commands", "-p", "hello"]);
   });
 });
