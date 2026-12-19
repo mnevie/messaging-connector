@@ -138,6 +138,7 @@ import {
   createAiPermissionsStore,
   type LocalAppTokenMetadata,
 } from "./ai-permissions-store.js";
+import { loadPersistedLeaseState } from "./lease-state-machine.js";
 import {
   DEFAULT_LOCAL_MCP_HOST,
   DEFAULT_LOCAL_MCP_PORT,
@@ -4193,18 +4194,30 @@ export async function startDesktopHostService(
     },
     externalAssistants: (() => {
       let cachedCloudAuth: { authBaseUrl: string; accessToken: string } | null = null;
+      const runtimeStatePath = path.join(hostPaths.baseDir, "vault", "brain-runtime-state.json");
       const manager = new ExternalAssistantManager({
         userDataDir: hostPaths.baseDir,
-        getCloudAuth: () => ({
-          organizerBaseUrl: cachedCloudAuth?.authBaseUrl ?? null,
-          authToken: cachedCloudAuth?.accessToken ?? null,
-          deviceId: "desktop-device-1",
-          writerGeneration: 1,
-        }),
+        getCloudAuth: () => {
+          const persistedLease = loadPersistedLeaseState(runtimeStatePath);
+          const deviceId = persistedLease?.deviceId || "desktop-device-1";
+          const writerGeneration = Math.max(
+            persistedLease?.writerGeneration ?? 0,
+            cachedVaultLifecycle.writerGeneration ?? 0,
+          );
+          return {
+            organizerBaseUrl: cachedCloudAuth?.authBaseUrl ?? null,
+            authToken: cachedCloudAuth?.accessToken ?? null,
+            deviceId,
+            writerGeneration,
+          };
+        },
       });
       return {
         getState: () => manager.getState(),
-        discover: () => manager.discoverAndGetState(),
+        discover: async () => {
+          cachedCloudAuth = await resolveCloudAuth();
+          return manager.discoverAndGetState({ syncIfApproved: true });
+        },
         setApproval: async (input) => {
           cachedCloudAuth = await resolveCloudAuth();
           return manager.setApproval(input);
