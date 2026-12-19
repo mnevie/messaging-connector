@@ -82,6 +82,8 @@ export type DesktopNavView =
   | { kind: "add-destination" }
   | { kind: "email-forwarding" }
   | { kind: "vault" }
+  | { kind: "assistants" }
+  | { kind: "mcp" }
   | { kind: "settings" }
   | { kind: "diagnostics" };
 
@@ -1299,7 +1301,7 @@ export interface WorkspaceState {
 export interface DesktopEmbeddedOrganizerBridge {
   readonly isDesktopEmbedded: true;
   openBrainView(options?: {
-    kind?: "overview" | "memory-explorer" | "vault" | "settings";
+    kind?: "overview" | "memory-explorer" | "vault" | "assistants" | "mcp" | "settings" | "diagnostics";
     returnLabel?: string;
   }): Promise<void>;
   setUnreadCount(count: number): void;

@@ -1664,7 +1664,10 @@ export function createControlWindowController(
       overview: { kind: "overview" },
       "memory-explorer": { kind: "memory-explorer" },
       vault: { kind: "vault" },
-      settings: { kind: "settings" },
+      assistants: { kind: "assistants" },
+      mcp: { kind: "mcp" },
+      settings: { kind: "mcp" },
+      diagnostics: { kind: "diagnostics" },
     };
     const targetView = viewMap[kindRaw] ?? { kind: "overview" };
 
