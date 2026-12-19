@@ -1,6 +1,6 @@
 {
   "name": "@mnevie/messaging-connector",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "private": true,
   "description": "Mnevie Brain desktop application (Apache-2.0).",
   "license": "Apache-2.0",
