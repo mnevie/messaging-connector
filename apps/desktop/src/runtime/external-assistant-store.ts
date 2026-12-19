@@ -50,6 +50,7 @@ function createEmptyPayload(): PersistedApprovalsPayload {
       claude: createDefaultRecord("claude", "Claude"),
       chatgpt: createDefaultRecord("chatgpt", "ChatGPT"),
       gemini: createDefaultRecord("gemini", "Gemini"),
+      muse: createDefaultRecord("muse", "Muse"),
     },
   };
 }
@@ -128,6 +129,7 @@ export class ExternalAssistantApprovalStore {
           claude: parsed.records?.claude ?? base.records.claude,
           chatgpt: parsed.records?.chatgpt ?? base.records.chatgpt,
           gemini: parsed.records?.gemini ?? base.records.gemini,
+          muse: parsed.records?.muse ?? base.records.muse,
         },
       };
     } catch {

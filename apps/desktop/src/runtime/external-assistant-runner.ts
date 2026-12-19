@@ -10,7 +10,7 @@ const execFileAsync = promisify(execFile);
 export const BrokerAssistantJobExecutePayloadSchema = z.object({
   jobId: z.string().uuid(),
   assistantId: z.string().uuid(),
-  provider: z.enum(["chatgpt", "claude", "gemini"]),
+  provider: z.enum(["chatgpt", "claude", "gemini", "muse"]),
   kind: z.enum(["task_delegation", "feed_question"]),
   taskId: z.string().uuid().nullable().optional(),
   feedThreadId: z.string().nullable().optional(),
@@ -166,6 +166,14 @@ async function defaultCliExecutor(
   }
   if (provider === "chatgpt") {
     const { stdout } = await execFileAsync("codex", ["exec", prompt], {
+      timeout: timeoutMs,
+      encoding: "utf8",
+      env,
+    });
+    return stdout.trim();
+  }
+  if (provider === "muse") {
+    const { stdout } = await execFileAsync("muse", ["exec", prompt], {
       timeout: timeoutMs,
       encoding: "utf8",
       env,

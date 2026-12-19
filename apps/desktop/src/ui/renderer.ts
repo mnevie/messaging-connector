@@ -4450,7 +4450,7 @@ function renderExternalAssistantsCard(state: AppUiState): HTMLElement {
   const desc = document.createElement("p");
   desc.className = "muted";
   desc.textContent =
-    "Mnevie discovers local AI CLIs (Claude, ChatGPT Codex, Gemini) strictly on this device. Only assistants you explicitly approve below become visible in the Organizer.";
+    "Mnevie discovers local AI CLIs (Claude, ChatGPT Codex, Gemini, Muse) strictly on this device. Only assistants you explicitly approve below become visible in the Organizer.";
   card.append(headRow, desc);
 
   const api = window.messagingConnector.externalAssistants;

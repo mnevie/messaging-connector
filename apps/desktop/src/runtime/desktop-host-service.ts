@@ -408,7 +408,7 @@ export interface DesktopHostServiceHandle {
     getState(): Promise<ExternalAssistantsUiState>;
     discover(): Promise<ExternalAssistantsUiState>;
     setApproval(input: {
-      provider: "chatgpt" | "claude" | "gemini";
+      provider: "chatgpt" | "claude" | "gemini" | "muse";
       approved?: boolean;
       canFeedQa?: boolean;
       canTaskDelegation?: boolean;
