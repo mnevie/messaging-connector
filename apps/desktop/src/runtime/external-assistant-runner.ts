@@ -150,6 +150,10 @@ export type CliExecutor = (
   prompt: string,
 ) => Promise<string>;
 
+export function buildAgyCliArgs(prompt: string): string[] {
+  return ["--disable-slash-commands", "-p", prompt];
+}
+
 async function defaultCliExecutor(
   provider: ExternalAssistantProvider,
   prompt: string,
@@ -194,7 +198,7 @@ async function defaultCliExecutor(
   if (hasAgy) {
     const { stdout } = await execFileAsync(
       "agy",
-      ["-p", "--disable-slash-commands", prompt],
+      buildAgyCliArgs(prompt),
       {
         timeout: timeoutMs,
         encoding: "utf8",
