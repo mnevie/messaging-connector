@@ -3752,6 +3752,7 @@ export class BrainWorkerMemoryExplorerService {
         ...(input.claimText ? { claimText: input.claimText } : {}),
         reason,
         pushOrganizerSnapshot: true,
+        deferSlowWork: true,
       });
 
       for (const key of res.suppressedPreferenceKeys) {
