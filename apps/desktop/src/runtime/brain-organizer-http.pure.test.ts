@@ -145,12 +145,16 @@ describe("BrainOrganizerHttpAdapter", () => {
         channel: "whatsapp",
       },
       notifyPolicy: "auto",
+      promptVersion: "2026.12.22-cloud.1",
     });
     expect(created.outcome).toBe("created");
     expect(calls[0]?.url).toBe("https://mnevie.com/api/mobile/brain/proposals/upsert");
     expect(calls[0]?.headers.Authorization).toBe("Bearer tok-123");
     expect(calls[0]?.headers["x-mnevie-brain-version"]).toBe("0.2.6");
     expect(calls[0]?.headers["x-mnevie-device-id"]).toBe("desktop-device-1");
+    expect(calls[0]?.body).toMatchObject({
+      promptVersion: "2026.12.22-cloud.1",
+    });
 
     const stale = await adapter.upsertProposal({
       requestId: "req-2",
