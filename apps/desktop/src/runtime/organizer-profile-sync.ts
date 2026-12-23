@@ -208,7 +208,7 @@ export function sanitizeDerivedSnapshotForUpload(params: {
 
     if (
       (pref.category === "scheduling" || pref.category === "calendar" || pref.category === "meeting") &&
-      Object.keys(schedulingPreferences).length < 30
+      Object.keys(schedulingPreferences).length < 200
     ) {
       const safeKey = pref.key.trim().slice(0, 128);
       const safeVal = pref.value.trim().slice(0, 128);
