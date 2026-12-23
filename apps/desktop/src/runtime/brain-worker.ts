@@ -708,6 +708,8 @@ export function createBrainWorkerController(
     actionProcessor: OpenBufferActionProcessor;
     memoryExtractor: ClosedWindowMemoryExtractor;
     compactionService: HistoricalCompactionService;
+    inference: InferencePort;
+    embeddings?: EmbeddingPort;
   }
   let shadowPipeline: ShadowPipelineContext | null = null;
 
@@ -1130,6 +1132,8 @@ export function createBrainWorkerController(
         storage: getActiveStoragePort(),
         searchIndex: getActiveSearchIndexPort(),
         organizerPort: bundle.organizer,
+        inference: bundle.inference,
+        embeddings: bundle.embeddings,
         fetchImpl: deps.fetchImpl,
         getAuthToken: () => runtimeAuthToken,
         getWriterGeneration: () =>
@@ -2303,6 +2307,8 @@ export function createBrainWorkerController(
       actionProcessor,
       memoryExtractor,
       compactionService,
+      inference: activeInference,
+      embeddings: activeEmbedding,
     };
   }
 
