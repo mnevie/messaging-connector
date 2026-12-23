@@ -2382,7 +2382,7 @@ export function createBrainWorkerController(
       localContactEnrichmentCount: actionResult.contactProposals.length,
       outcomeCode: actionResult.status,
       durationMs: Math.max(0, actionResult.telemetry.latencyMs),
-      promptBundleVersion: "2026.12.08-p1-bundled.1",
+      promptBundleVersion: actionResult.promptVersion ?? "2026.12.08-p1-bundled.1",
       modelProfile: actionResult.telemetry.tokenUsage.model || "default",
       runId: actionResult.runId,
       bufferId: actionResult.bufferId,
