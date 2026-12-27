@@ -27,6 +27,7 @@ import type {
   V4BrainContextQueryExtension,
   V4BrainStoragePortExtension,
 } from "./brain-worker-memory-explorer.js";
+import { detectUnreadImportantMessages } from "./unread-important-messages.js";
 
 const BROKER_READ_THROUGH_METHODS = [
   "mcp.tool.invoke",
@@ -61,6 +62,7 @@ export const BrokerExplorerQueryPayloadSchema = z
       "provenance",
       "entity",
       "evidence",
+      "unread_important",
       "decision_trace",
       "links",
     ]),
@@ -103,6 +105,7 @@ export const BrokerExplorerQueryPayloadSchema = z
     includeSourceExcerpts: z.boolean().optional(),
     maxSources: z.number().int().positive().max(20).optional(),
     limit: z.number().int().positive().max(200).optional(),
+    windowHours: z.number().int().min(1).max(168).optional(),
   })
   .strict();
 
@@ -924,6 +927,27 @@ export function createBrainWorkerBrokerRpcHandler(ports: BrokerRpcDependencyPort
           relationships: entityRes.relationships,
           recentMemory: entityRes.recentMemory,
           evidenceCount: entityRes.evidenceCount,
+        },
+      };
+    }
+
+    if (queryPayload.action === "unread_important") {
+      const [recentEvidence, people] = await Promise.all([
+        storage.listEvidence({ limit: 250 }),
+        storage.people.list({ limit: 200 }).catch(() => []),
+      ]);
+      const result = detectUnreadImportantMessages({
+        evidence: recentEvidence,
+        knownPersonNames: people.map((p) => p.displayName),
+        windowHours: queryPayload.windowHours,
+        limit: queryPayload.limit,
+      });
+      return {
+        status: 200,
+        body: {
+          messages: result.messages,
+          scannedCount: result.scannedCount,
+          generatedAt: result.generatedAt,
         },
       };
     }
