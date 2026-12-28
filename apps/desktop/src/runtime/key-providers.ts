@@ -169,7 +169,7 @@ function unwrapWithMasterKey(
     const iv = Buffer.from(envelope.ivB64, "base64");
     const authTag = Buffer.from(envelope.authTagB64, "base64");
     const ciphertext = Buffer.from(envelope.ciphertextB64, "base64");
-    const decipher = crypto.createDecipheriv("aes-256-gcm", subKey, iv);
+    const decipher = crypto.createDecipheriv("aes-256-gcm", subKey, iv, { authTagLength: 16 });
     decipher.setAAD(buildScopeAad(scope));
     decipher.setAuthTag(authTag);
     return Buffer.concat([decipher.update(ciphertext), decipher.final()]);

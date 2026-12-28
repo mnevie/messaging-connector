@@ -234,6 +234,7 @@ function decryptJson(key: Buffer, raw: string): string {
     "aes-256-gcm",
     key,
     Buffer.from(parsed.iv, "base64"),
+    { authTagLength: 16 },
   );
   decipher.setAuthTag(Buffer.from(parsed.tag, "base64"));
   const decrypted = Buffer.concat([
