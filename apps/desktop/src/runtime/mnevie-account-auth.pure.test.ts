@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { INGESTION_API_BASE_URL } from "@mnevie/ingestion-protocol";
 import type { TokenProvider, TokenProviderStatus } from "@mnevie/connector-kit/auth";
 import { createInMemorySecretStore } from "@mnevie/connector-kit/platform";
-import { MnevieAccountAuthService } from "./mnevie-account-auth.js";
+import { DEFAULT_MNEVIE_RESOURCE_URL, MnevieAccountAuthService } from "./mnevie-account-auth.js";
 
 describe("MnevieAccountAuthService", () => {
+  it("defaults DEFAULT_MNEVIE_RESOURCE_URL to INGESTION_API_BASE_URL (/v1)", () => {
+    expect(DEFAULT_MNEVIE_RESOURCE_URL).toBe(INGESTION_API_BASE_URL);
+    expect(DEFAULT_MNEVIE_RESOURCE_URL).toBe("https://ingest.mnevie.com/v1");
+  });
+
   it("hydrates initial state, handles signIn, getCloudAuthContext (including forceRefresh), requires_reconnect, and signOut", async () => {
     let tokenStatus: TokenProviderStatus = "signed_out";
     let currentToken = "tok-initial";
@@ -36,16 +42,19 @@ describe("MnevieAccountAuthService", () => {
     };
 
     const seenStates: string[] = [];
+    let capturedResourceUrl: string | undefined;
     const svc = new MnevieAccountAuthService({
       secretStore: createInMemorySecretStore(),
       clientVersion: "0.3.0",
       deviceName: "Test Mac",
       openBrowser: async () => {},
-      tokenProviderFactory: ({ onAuthEvent }) => {
+      tokenProviderFactory: ({ onAuthEvent, resourceUrl }) => {
+        capturedResourceUrl = resourceUrl;
         onAuthEventRef.current = onAuthEvent;
         return fakeProvider;
       },
     });
+    expect(capturedResourceUrl).toBe("https://ingest.mnevie.com/v1");
     svc.onStateChanged((s) => seenStates.push(s.status));
 
     await svc.start();
