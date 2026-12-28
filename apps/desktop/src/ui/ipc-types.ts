@@ -408,7 +408,17 @@ export interface MemoryExplorerBrowseFilters {
 export interface MemoryExplorerBrowseInput {
   scope: MemoryExplorerScope;
   limit?: number;
+  offset?: number;
   filters?: MemoryExplorerBrowseFilters;
+}
+
+export interface MemoryExplorerBrowsePagination {
+  limit: number;
+  offset: number;
+  totalCount: number;
+  hasMore: boolean;
+  summariesTotalCount?: number;
+  episodesTotalCount?: number;
 }
 
 export interface MemoryExplorerBrowseResult {
@@ -426,6 +436,7 @@ export interface MemoryExplorerBrowseResult {
   links?: MemoryExplorerOrganizerLinkView[];
   revisions?: MemoryExplorerRevisionView[];
   decisionTraces?: MemoryExplorerDecisionTraceView[];
+  pagination?: MemoryExplorerBrowsePagination;
 }
 
 export interface MemoryExplorerSearchInput {

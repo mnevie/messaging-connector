@@ -951,4 +951,173 @@ describe("MNE-687 Desktop Memory Explorer SQLite Integration", () => {
     expect(openExportRes.v4Counts.knowledgeEntries).toBe(1);
     expect(openExportRes.v4Counts.memoryRevisions).toBe(2);
   });
+
+  it("(d) returns newest items first on page 1, paginates cleanly across >105 items, and applies date/kind filters before slicing", async () => {
+    const tmpDir = makeTempDir("me-pagination-");
+    const dbPath = path.join(tmpDir, "vault.sqlite");
+    const dekHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const storage = SqliteBrainStorage.open({
+      dbPath,
+      encryptionKeyHexOrBuffer: dekHex,
+      vaultId: "vault-pagination-test",
+    });
+    const searchIndex = new SqliteSearchIndex({ db: storage.db });
+
+    try {
+      const baseMs = Date.parse("2026-09-01T00:00:00.000Z");
+      for (let i = 0; i < 110; i++) {
+        const ts = new Date(baseMs + i * 86_400_000).toISOString();
+        const pad = String(i).padStart(3, "0");
+        await storage.episodes.upsert({
+          id: `ep_${pad}`,
+          title: `Episode ${pad}`,
+          summary: `Summary for episode ${pad}`,
+          occurredAt: ts,
+          participantIds: ["self"],
+          evidenceIds: [`ev_${pad}`],
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        await storage.facts.upsert({
+          id: `fact_${pad}`,
+          subjectId: "self",
+          predicate: "visited",
+          objectValue: `City ${pad}`,
+          confidence: 0.9,
+          evidenceIds: [`ev_${pad}`],
+          status: "active",
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        storage.db
+          .prepare(
+            `INSERT INTO evidence (
+               evidence_id, local_ingestion_seq, connector_id, source_account_id, channel_id,
+               source_event_id, evidence_revision, event_kind, conversation_external_id,
+               conversation_type, occurred_at, committed_at, deleted_at, payload_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+          )
+          .run(
+            `ev_${pad}`,
+            i + 1,
+            "imessage",
+            "acc_1",
+            "chat_1",
+            `src_${pad}`,
+            "1",
+            "message.created",
+            "conv_1",
+            "dm",
+            ts,
+            ts,
+            JSON.stringify({ message: { text: `Message ${pad}` } }),
+          );
+      }
+
+      // Summaries across old and recent months
+      await storage.summaries.upsert({
+        id: "sum_old",
+        granularity: "monthly",
+        periodKey: "2026-09",
+        scopeType: "user",
+        title: "September Summary",
+        content: "Old summary",
+        themes: [],
+        sourceEpisodeIds: ["ep_000"],
+        status: "active",
+        createdAt: "2026-09-30T00:00:00.000Z",
+        updatedAt: "2026-09-30T00:00:00.000Z",
+      });
+      await storage.summaries.upsert({
+        id: "sum_new",
+        granularity: "monthly",
+        periodKey: "2026-12",
+        scopeType: "user",
+        title: "December Summary",
+        content: "Recent summary",
+        themes: [],
+        sourceEpisodeIds: ["ep_109"],
+        status: "active",
+        createdAt: "2026-12-19T00:00:00.000Z",
+        updatedAt: "2026-12-19T00:00:00.000Z",
+      });
+
+      const service = new BrainWorkerMemoryExplorerService({
+        getStorage: () => storage,
+        getSearchIndex: () => searchIndex,
+        getSqliteDb: () => storage.db,
+        getAuthority: () =>
+          evaluateVaultWriteAuthority({
+            boundUserId: "user_pag",
+            leaseMode: "active_self",
+            vaultLocked: false,
+            signedOutLocked: false,
+            deviceSwitchReadOnly: false,
+          }),
+      });
+
+      // Page 1 returns newest items (ep_109 down to ep_085)
+      const page1 = await service.browse({ scope: "timeline", limit: 25, offset: 0 });
+      expect(page1.episodes).toHaveLength(25);
+      expect(page1.episodes[0]?.id).toBe("ep_109");
+      expect(page1.episodes[24]?.id).toBe("ep_085");
+      expect(page1.summaries.map((s) => s.id)).toEqual(["sum_new", "sum_old"]);
+      expect(page1.pagination).toEqual({
+        limit: 25,
+        offset: 0,
+        totalCount: 110,
+        hasMore: true,
+        summariesTotalCount: 2,
+        episodesTotalCount: 110,
+      });
+
+      // Page 2 returns next newest slice (ep_084 down to ep_060)
+      const page2 = await service.browse({ scope: "timeline", limit: 25, offset: 25 });
+      expect(page2.episodes).toHaveLength(25);
+      expect(page2.episodes[0]?.id).toBe("ep_084");
+      expect(page2.episodes[24]?.id).toBe("ep_060");
+      expect(page2.pagination?.hasMore).toBe(true);
+
+      // Evidence & Facts also return newest first and paginate
+      const evPage1 = await service.browse({ scope: "evidence", limit: 25, offset: 0 });
+      expect(evPage1.evidence).toHaveLength(25);
+      expect(evPage1.evidence[0]?.evidenceId).toBe("ev_109");
+      expect(evPage1.pagination).toEqual({
+        limit: 25,
+        offset: 0,
+        totalCount: 110,
+        hasMore: true,
+      });
+
+      const factsPage1 = await service.browse({ scope: "facts", limit: 25, offset: 0 });
+      expect(factsPage1.facts).toHaveLength(25);
+      expect(factsPage1.facts[0]?.id).toBe("fact_109");
+      expect(factsPage1.pagination?.totalCount).toBe(110);
+
+      // EffectiveFrom + inclusive EffectiveUntil (YYYY-MM-DD) filter recent items even when >100 older exist
+      const cutoffDate = new Date(baseMs + 107 * 86_400_000).toISOString().slice(0, 10);
+      const filteredTimeline = await service.browse({
+        scope: "timeline",
+        limit: 50,
+        offset: 0,
+        filters: { effectiveFrom: cutoffDate },
+      });
+      expect(filteredTimeline.episodes.map((e) => e.id)).toEqual(["ep_109", "ep_108", "ep_107"]);
+      expect(filteredTimeline.summaries.map((s) => s.id)).toEqual(["sum_new"]);
+      expect(filteredTimeline.pagination?.episodesTotalCount).toBe(3);
+      expect(filteredTimeline.pagination?.summariesTotalCount).toBe(1);
+
+      // Inclusive effectiveUntil with date-only string matches items with timestamps on that day
+      const exactDay = new Date(baseMs + 108 * 86_400_000).toISOString().slice(0, 10);
+      const filteredEvDay = await service.browse({
+        scope: "evidence",
+        limit: 50,
+        offset: 0,
+        filters: { effectiveFrom: exactDay, effectiveUntil: exactDay },
+      });
+      expect(filteredEvDay.evidence.map((e) => e.evidenceId)).toEqual(["ev_108"]);
+    } finally {
+      storage.close();
+    }
+  });
 });
