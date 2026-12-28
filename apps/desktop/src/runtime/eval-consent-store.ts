@@ -194,6 +194,7 @@ export class EvalConsentStore {
         "aes-256-gcm",
         key,
         Buffer.from(raw.ivB64, "base64"),
+        { authTagLength: 16 },
       );
       decipher.setAuthTag(Buffer.from(raw.tagB64, "base64"));
       const plaintext = Buffer.concat([

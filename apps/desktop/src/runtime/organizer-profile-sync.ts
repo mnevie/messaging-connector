@@ -392,7 +392,9 @@ function unwrapDekWithPrivateKey(params: {
     const ctWithTag = Buffer.from(parsed.ct, "base64");
     const ct = ctWithTag.subarray(0, ctWithTag.length - GCM_TAG_BYTES);
     const tag = ctWithTag.subarray(ctWithTag.length - GCM_TAG_BYTES);
-    const decipher = createDecipheriv("aes-256-gcm", kek, wrapNonce);
+    const decipher = createDecipheriv("aes-256-gcm", kek, wrapNonce, {
+      authTagLength: GCM_TAG_BYTES,
+    });
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(ct), decipher.final()]);
   }
@@ -416,7 +418,9 @@ export function unsealAttachmentWithPrivateKey(params: {
   });
   const ct = params.ciphertext.subarray(0, params.ciphertext.length - GCM_TAG_BYTES);
   const tag = params.ciphertext.subarray(params.ciphertext.length - GCM_TAG_BYTES);
-  const decipher = createDecipheriv("aes-256-gcm", dek, Buffer.from(params.nonce, "base64"));
+  const decipher = createDecipheriv("aes-256-gcm", dek, Buffer.from(params.nonce, "base64"), {
+    authTagLength: GCM_TAG_BYTES,
+  });
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ct), decipher.final()]);
 }
@@ -454,7 +458,9 @@ export function decryptSealedPendingInboxPayload(params: {
   const nonce = Buffer.from(params.item.nonce ?? "", "base64");
   const ct = combined.subarray(0, combined.length - GCM_TAG_BYTES);
   const tag = combined.subarray(combined.length - GCM_TAG_BYTES);
-  const decipher = createDecipheriv("aes-256-gcm", dek, nonce);
+  const decipher = createDecipheriv("aes-256-gcm", dek, nonce, {
+    authTagLength: GCM_TAG_BYTES,
+  });
   decipher.setAuthTag(tag);
   const plaintext = Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
   return JSON.parse(plaintext) as Record<string, unknown>;

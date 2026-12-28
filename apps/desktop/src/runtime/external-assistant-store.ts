@@ -115,6 +115,7 @@ export class ExternalAssistantApprovalStore {
         "aes-256-gcm",
         key,
         Buffer.from(envelope.iv, "base64"),
+        { authTagLength: 16 },
       );
       decipher.setAuthTag(Buffer.from(envelope.tag, "base64"));
       const decrypted = Buffer.concat([
