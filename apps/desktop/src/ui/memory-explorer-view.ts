@@ -323,6 +323,9 @@ export function createMemoryExplorerViewController(options: {
       if (res.ok && res.data) {
         searchResult = res.data;
         authoritySnapshot = res.data.authority;
+        if (feedback?.tone === "error") {
+          feedback = null;
+        }
       } else {
         feedback = {
           tone: "error",
@@ -2584,6 +2587,12 @@ export function createMemoryExplorerViewController(options: {
             scoreBadge.className = "badge";
             scoreBadge.textContent = `${hit.matchedBy.join("+")} (${hit.score.toFixed(3)})`;
             badgeWrap.appendChild(scoreBadge);
+            if (hit.occurredAt) {
+              const dt = document.createElement("span");
+              dt.className = "sub";
+              dt.textContent = hit.occurredAt;
+              badgeWrap.appendChild(dt);
+            }
             h.append(t, badgeWrap);
 
             const snip = document.createElement("div");

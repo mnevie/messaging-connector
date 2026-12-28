@@ -1120,4 +1120,181 @@ describe("MNE-687 Desktop Memory Explorer SQLite Integration", () => {
       storage.close();
     }
   });
+
+  it("(e) searches across summaries, episodes, facts, preferences, routines, people, and raw evidence even when search_documents is empty, honoring tombstones and filters", async () => {
+    const tmpDir = makeTempDir("me-search-fallback-");
+    const dbPath = path.join(tmpDir, "vault.sqlite");
+    const dekHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const storage = SqliteBrainStorage.open({
+      dbPath,
+      encryptionKeyHexOrBuffer: dekHex,
+      vaultId: "vault-search-fallback-test",
+    });
+    const searchIndex = new SqliteSearchIndex({ db: storage.db });
+
+    try {
+      // Deliberately do NOT insert anything into search_documents / search_fts
+      await storage.summaries.upsert({
+        id: "sum_concert",
+        granularity: "quarterly",
+        periodKey: "2026-Q4",
+        scopeType: "user",
+        title: "Johnny Chang: Concert Tickets, Dinner, and an Apology",
+        content: "Johnny Chang and I discussed concert tickets and dinner plans.",
+        themes: ["concert", "dinner"],
+        sourceEpisodeIds: ["ep_concert"],
+        status: "active",
+        createdAt: "2026-12-20T10:00:00.000Z",
+        updatedAt: "2026-12-20T10:00:00.000Z",
+      });
+
+      await storage.episodes.upsert({
+        id: "ep_concert",
+        title: "Concert planning with Johnny",
+        summary: "Booked two front-row tickets for Friday night.",
+        occurredAt: "2026-12-26T18:00:00.000Z",
+        participantIds: ["person_johnny"],
+        evidenceIds: ["ev_concert"],
+        createdAt: "2026-12-26T18:00:00.000Z",
+        updatedAt: "2026-12-26T18:00:00.000Z",
+      });
+
+      await storage.people.upsert({
+        id: "person_johnny",
+        displayName: "Johnny Chang",
+        emails: ["johnny@example.com"],
+        phones: [],
+        relationshipLabel: "friend",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      });
+
+      await storage.facts.upsert({
+        id: "fact_concert",
+        subjectId: "person_johnny",
+        predicate: "favorite_venue",
+        objectValue: "Red Rocks Amphitheatre",
+        confidence: 0.9,
+        evidenceIds: ["ev_concert"],
+        status: "active",
+        createdAt: "2026-12-26T18:05:00.000Z",
+        updatedAt: "2026-12-26T18:05:00.000Z",
+      });
+
+      await storage.facts.upsert({
+        id: "fact_tombstoned",
+        subjectId: "self",
+        predicate: "likes",
+        objectValue: "forgotten concert venue",
+        confidence: 0.9,
+        evidenceIds: ["ev_forgotten"],
+        status: "active",
+        createdAt: "2026-12-10T00:00:00.000Z",
+        updatedAt: "2026-12-10T00:00:00.000Z",
+      });
+      await storage.tombstones.upsert({
+        id: "tomb_1",
+        claimText: "User likes forgotten concert venue",
+        subjectId: "self",
+        reason: "forgotten",
+        blockedEvidenceIds: ["ev_forgotten"],
+        createdAt: "2026-12-11T00:00:00.000Z",
+      });
+
+      await storage.preferences.upsert({
+        id: "pref_seating",
+        category: "events",
+        key: "concert_seating",
+        value: "aisle ticket near stage",
+        explicit: true,
+        confidence: 0.95,
+        evidenceIds: ["ev_concert"],
+        createdAt: "2026-12-26T18:10:00.000Z",
+        updatedAt: "2026-12-26T18:10:00.000Z",
+      });
+
+      await storage.routines.upsert({
+        id: "rout_friday",
+        title: "Friday evening concert ticket check-in",
+        cadence: "weekly",
+        confidence: 0.88,
+        evidenceIds: ["ev_concert"],
+        active: true,
+        createdAt: "2026-12-26T18:15:00.000Z",
+        updatedAt: "2026-12-26T18:15:00.000Z",
+      });
+
+      storage.db
+        .prepare(
+          `INSERT INTO evidence (
+             evidence_id, local_ingestion_seq, connector_id, source_account_id, channel_id,
+             source_event_id, evidence_revision, event_kind, conversation_external_id,
+             conversation_type, occurred_at, committed_at, deleted_at, payload_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+        )
+        .run(
+          "ev_concert",
+          1,
+          "imessage",
+          "acc_1",
+          "chat_1",
+          "src_concert",
+          "1",
+          "message.created",
+          "conv_1",
+          "dm",
+          "2026-12-26T18:00:00.000Z",
+          "2026-12-26T18:00:01.000Z",
+          JSON.stringify({
+            sender: { displayName: "Johnny Chang" },
+            message: { text: "Grabbed the concert tickets for Friday!" },
+          }),
+        );
+
+      const service = new BrainWorkerMemoryExplorerService({
+        getStorage: () => storage,
+        getSearchIndex: () => searchIndex,
+        getSqliteDb: () => storage.db,
+        getAuthority: () =>
+          evaluateVaultWriteAuthority({
+            boundUserId: "user_search",
+            leaseMode: "active_self",
+            vaultLocked: false,
+            signedOutLocked: false,
+            deviceSwitchReadOnly: false,
+          }),
+      });
+
+      // Multi-word + substring query ("concert ticket" -> "concert tickets") finds all scopes
+      const allRes = await service.search({ query: "concert ticket", scope: "all", limit: 30 });
+      const hitIds = new Set(allRes.hits.map((h) => h.docId));
+      expect(hitIds.has("sum_concert")).toBe(true);
+      expect(hitIds.has("ep_concert")).toBe(true);
+      expect(hitIds.has("pref_seating")).toBe(true);
+      expect(hitIds.has("rout_friday")).toBe(true);
+      expect(hitIds.has("ev_concert")).toBe(true);
+      expect(hitIds.has("fact_tombstoned")).toBe(false);
+
+      // People & Facts scopes work even without search_documents entries
+      const peopleRes = await service.search({ query: "john", scope: "people", limit: 10 });
+      expect(peopleRes.hits.map((h) => h.docId)).toEqual(["person_johnny"]);
+
+      const factsRes = await service.search({ query: "red rocks", scope: "facts", limit: 10 });
+      expect(factsRes.hits.map((h) => h.docId)).toEqual(["fact_concert"]);
+
+      // Date filter applies to search hits (inclusive YYYY-MM-DD)
+      const filteredRes = await service.search({
+        query: "concert",
+        scope: "all",
+        filters: { effectiveFrom: "2026-12-26", effectiveUntil: "2026-12-26" },
+      });
+      const filteredIds = new Set(filteredRes.hits.map((h) => h.docId));
+      expect(filteredIds.has("ep_concert")).toBe(true);
+      expect(filteredIds.has("ev_concert")).toBe(true);
+      expect(filteredIds.has("sum_concert")).toBe(true); // 2026-Q4 overlaps 2026-12-26
+      expect(filteredIds.has("fact_tombstoned")).toBe(false);
+    } finally {
+      storage.close();
+    }
+  });
 });
