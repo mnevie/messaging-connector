@@ -3,12 +3,13 @@ import {
   OAuthPkceTokenProvider,
   type TokenProvider,
 } from "@mnevie/connector-kit/auth";
+import { INGESTION_API_BASE_URL } from "@mnevie/ingestion-protocol";
 import { sanitizeErrorCode } from "@mnevie/connector-kit/diagnostics";
 import type { SecretStore } from "@mnevie/connector-kit/platform";
 import type { MnevieAccountActionResult, MnevieAccountStatus, MnevieAccountUiState } from "../ui/ipc-types.js";
 
 export const DEFAULT_MNEVIE_OAUTH_CLIENT_ID = "mnevie-whatsapp-connector" as const;
-export const DEFAULT_MNEVIE_RESOURCE_URL = "https://ingest.mnevie.com" as const;
+export const DEFAULT_MNEVIE_RESOURCE_URL = INGESTION_API_BASE_URL;
 
 export interface MnevieAccountAuthServiceOptions {
   secretStore: SecretStore;
