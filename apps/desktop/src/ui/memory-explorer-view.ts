@@ -51,7 +51,10 @@ const KIND_FILTER_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: "preference", label: "Preferences" },
   { value: "routine", label: "Routines" },
   { value: "episode", label: "Episodes" },
+  { value: "summary", label: "Summaries" },
 ];
+
+const PAGE_SIZE = 50;
 
 const ORGANIZER_ITEM_TYPES: ReadonlyArray<MemoryExplorerOrganizerItemType> = [
   "task",
@@ -150,6 +153,7 @@ export function createMemoryExplorerViewController(options: {
   let revisionDrawerOpen = false;
   let loading = false;
   let mutating = false;
+  let pageOffset = 0;
   let feedback: { tone: "ok" | "error"; message: string } | null = null;
   let pendingModal: PendingMutationModal | null = null;
 
@@ -247,7 +251,7 @@ export function createMemoryExplorerViewController(options: {
     );
   }
 
-  async function loadBrowse(scope: MemoryExplorerScope): Promise<void> {
+  async function loadBrowse(scope: MemoryExplorerScope, retriedClamp = false): Promise<void> {
     const api = options.bridge.memoryExplorer;
     if (!api) {
       feedback = {
@@ -263,10 +267,18 @@ export function createMemoryExplorerViewController(options: {
       const filters = buildActiveFilters();
       const res = await api.browse({
         scope,
-        limit: 100,
+        limit: PAGE_SIZE,
+        offset: pageOffset,
         ...(filters ? { filters } : {}),
       });
       if (res.ok && res.data) {
+        const pg = res.data.pagination;
+        if (!retriedClamp && pg && pg.totalCount > 0 && pageOffset >= pg.totalCount) {
+          pageOffset = Math.max(0, Math.floor((pg.totalCount - 1) / PAGE_SIZE) * PAGE_SIZE);
+          loading = false;
+          await loadBrowse(scope, true);
+          return;
+        }
         browseResult = res.data;
         authoritySnapshot = res.data.authority;
         if (feedback?.tone === "error") {
@@ -311,6 +323,9 @@ export function createMemoryExplorerViewController(options: {
       if (res.ok && res.data) {
         searchResult = res.data;
         authoritySnapshot = res.data.authority;
+        if (feedback?.tone === "error") {
+          feedback = null;
+        }
       } else {
         feedback = {
           tone: "error",
@@ -394,6 +409,7 @@ export function createMemoryExplorerViewController(options: {
   async function jumpToSourceEvidence(evidenceId: string): Promise<void> {
     highlightedEvidenceId = evidenceId;
     activeScope = "evidence";
+    pageOffset = 0;
     pendingModal = null;
     await loadBrowse("evidence");
   }
@@ -1725,10 +1741,15 @@ export function createMemoryExplorerViewController(options: {
     list.className = "step-list";
 
     if (activeScope === "timeline") {
+      const summariesTotal = data.pagination?.summariesTotalCount ?? data.summaries.length;
+      const episodesTotal = data.pagination?.episodesTotalCount ?? data.episodes.length;
       if (data.summaries.length > 0) {
         const sh = document.createElement("div");
         sh.className = "section-heading";
-        sh.textContent = `Summaries (${data.summaries.length})`;
+        sh.textContent =
+          summariesTotal > data.summaries.length
+            ? `Summaries (${data.summaries.length} of ${summariesTotal})`
+            : `Summaries (${summariesTotal})`;
         list.appendChild(sh);
         for (const sum of data.summaries) {
           const item = document.createElement("div");
@@ -1752,7 +1773,10 @@ export function createMemoryExplorerViewController(options: {
 
       const eh = document.createElement("div");
       eh.className = "section-heading";
-      eh.textContent = `Episodes (${data.episodes.length})`;
+      eh.textContent =
+        episodesTotal > data.episodes.length
+          ? `Episodes (${data.episodes.length} of ${episodesTotal})`
+          : `Episodes (${episodesTotal})`;
       list.appendChild(eh);
       if (data.episodes.length === 0) {
         const empty = document.createElement("div");
@@ -2156,6 +2180,49 @@ export function createMemoryExplorerViewController(options: {
     }
 
     card.appendChild(list);
+
+    if (data.pagination && data.pagination.totalCount > 0) {
+      const pg = data.pagination;
+      const currentPage = Math.floor(pg.offset / pg.limit) + 1;
+      const totalPages = Math.max(1, Math.ceil(pg.totalCount / pg.limit));
+      const rangeStart = pg.offset + 1;
+      const rangeEnd = Math.min(pg.offset + pg.limit, pg.totalCount);
+
+      const pgBar = document.createElement("div");
+      pgBar.className = "me-pagination-bar";
+      pgBar.dataset["memoryExplorerPagination"] = "true";
+
+      const pgSummary = document.createElement("span");
+      pgSummary.className = "sub";
+      pgSummary.textContent = `Showing ${rangeStart}–${rangeEnd} of ${pg.totalCount} · Page ${currentPage} of ${totalPages}`;
+
+      const pgControls = document.createElement("div");
+      pgControls.className = "row";
+      pgControls.append(
+        createButton("Previous", {
+          disabled: loading || pg.offset <= 0,
+          focusKey: "me:page-prev",
+          dataset: { memoryPagination: "prev" },
+          onClick: () => {
+            pageOffset = Math.max(0, pg.offset - pg.limit);
+            void loadBrowse(activeScope);
+          },
+        }),
+        createButton("Next", {
+          disabled: loading || !pg.hasMore,
+          focusKey: "me:page-next",
+          dataset: { memoryPagination: "next" },
+          onClick: () => {
+            pageOffset = pg.offset + pg.limit;
+            void loadBrowse(activeScope);
+          },
+        }),
+      );
+
+      pgBar.append(pgSummary, pgControls);
+      card.appendChild(pgBar);
+    }
+
     return card;
   }
 
@@ -2165,6 +2232,7 @@ export function createMemoryExplorerViewController(options: {
       pendingModal = null;
       provenanceResult = null;
       decisionTraceResult = null;
+      pageOffset = 0;
       await loadBrowse(activeScope);
     },
     async refresh() {
@@ -2441,6 +2509,7 @@ export function createMemoryExplorerViewController(options: {
         createButton("Apply Filters", {
           focusKey: "me:filter-apply",
           onClick: () => {
+            pageOffset = 0;
             void loadBrowse(activeScope);
             if (searchQueryDraft.trim()) {
               void runSearch();
@@ -2456,6 +2525,7 @@ export function createMemoryExplorerViewController(options: {
             filterUntilDraft = "";
             filterIncludeSuperseded = false;
             filterOrganizerItemIdDraft = "";
+            pageOffset = 0;
             void loadBrowse(activeScope);
           },
         }),
@@ -2517,6 +2587,12 @@ export function createMemoryExplorerViewController(options: {
             scoreBadge.className = "badge";
             scoreBadge.textContent = `${hit.matchedBy.join("+")} (${hit.score.toFixed(3)})`;
             badgeWrap.appendChild(scoreBadge);
+            if (hit.occurredAt) {
+              const dt = document.createElement("span");
+              dt.className = "sub";
+              dt.textContent = hit.occurredAt;
+              badgeWrap.appendChild(dt);
+            }
             h.append(t, badgeWrap);
 
             const snip = document.createElement("div");
@@ -2620,6 +2696,7 @@ export function createMemoryExplorerViewController(options: {
         tabBtn.addEventListener("click", () => {
           if (activeScope !== scopeDef.id) {
             activeScope = scopeDef.id;
+            pageOffset = 0;
             pendingModal = null;
             void loadBrowse(scopeDef.id);
           }
@@ -2629,11 +2706,13 @@ export function createMemoryExplorerViewController(options: {
           if (e.key === "ArrowRight") {
             const next = EXPLORER_SCOPES[(idx + 1) % EXPLORER_SCOPES.length]!;
             activeScope = next.id;
+            pageOffset = 0;
             pendingModal = null;
             void loadBrowse(next.id);
           } else if (e.key === "ArrowLeft") {
             const prev = EXPLORER_SCOPES[(idx - 1 + EXPLORER_SCOPES.length) % EXPLORER_SCOPES.length]!;
             activeScope = prev.id;
+            pageOffset = 0;
             pendingModal = null;
             void loadBrowse(prev.id);
           }

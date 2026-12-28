@@ -984,6 +984,14 @@ export function registerControlWindowIpcHandlers(
     return Math.min(500, Math.floor(value));
   };
 
+  const assertOptionalOffset = (value: unknown): number | undefined => {
+    if (value === undefined) return undefined;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new TypeError(`Invalid IPC argument "offset": expected non-negative number.`);
+    }
+    return Math.floor(value);
+  };
+
   const assertOptionalFilters = (raw: unknown): MemoryExplorerBrowseFilters | undefined => {
     if (raw === undefined) return undefined;
     const valid = assertPlainRecord(raw, "filters");
@@ -1111,10 +1119,12 @@ export function registerControlWindowIpcHandlers(
     const valid = assertPlainRecord(rawInput, "input");
     const scope = assertMemoryExplorerScope(valid["scope"]);
     const limit = assertOptionalLimit(valid["limit"]);
+    const offset = assertOptionalOffset(valid["offset"]);
     const filters = assertOptionalFilters(valid["filters"]);
     const input: MemoryExplorerBrowseInput = {
       scope,
       ...(limit !== undefined ? { limit } : {}),
+      ...(offset !== undefined ? { offset } : {}),
       ...(filters !== undefined ? { filters } : {}),
     };
     return service.memoryExplorer.browse(input);

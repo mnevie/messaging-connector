@@ -949,26 +949,29 @@ export class BrainWorkerMemoryExplorerService {
     limit?: number;
   }): Promise<KnowledgeEntryRecord[]> {
     const ext = this.getExtendedStorage();
+    let items: KnowledgeEntryRecord[];
     if (ext.knowledgeEntries) {
-      return ext.knowledgeEntries.list({
-        ...filter,
+      items = await ext.knowledgeEntries.list({
+        ...(filter?.kind !== undefined ? { kind: filter.kind } : {}),
+        ...(filter?.status !== undefined ? { status: filter.status } : {}),
+        ...(filter?.decisionId !== undefined ? { decisionId: filter.decisionId } : {}),
         includeSuperseded: filter?.includeSuperseded ?? true,
       });
-    }
-    const db = this.deps.getSqliteDb?.() ?? null;
-    let items: KnowledgeEntryRecord[];
-    if (db && hasSqliteTable(db, "knowledge_entries")) {
-      const rows = db
-        .prepare("SELECT * FROM knowledge_entries ORDER BY updated_at DESC, id ASC")
-        .all() as Record<string, unknown>[];
-      items = rows.map((r) => this.rowToKnowledgeEntry(r));
     } else {
-      items = Array.from(this.fallbackKnowledge.values());
+      const db = this.deps.getSqliteDb?.() ?? null;
+      if (db && hasSqliteTable(db, "knowledge_entries")) {
+        const rows = db
+          .prepare("SELECT * FROM knowledge_entries ORDER BY updated_at DESC, id ASC")
+          .all() as Record<string, unknown>[];
+        items = rows.map((r) => this.rowToKnowledgeEntry(r));
+      } else {
+        items = Array.from(this.fallbackKnowledge.values());
+      }
+      if (filter?.kind) items = items.filter((i) => i.kind === filter.kind);
+      if (filter?.status) items = items.filter((i) => i.status === filter.status);
+      if (filter?.decisionId) items = items.filter((i) => i.decisionId === filter.decisionId);
     }
-    if (filter?.kind) items = items.filter((i) => i.kind === filter.kind);
-    if (filter?.status) items = items.filter((i) => i.status === filter.status);
-    if (filter?.decisionId) items = items.filter((i) => i.decisionId === filter.decisionId);
-    items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+    items = [...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
     return filter?.limit ? items.slice(0, filter.limit) : items;
   }
 
@@ -1372,6 +1375,50 @@ export class BrainWorkerMemoryExplorerService {
     };
   }
 
+  private normalizeEffectiveUntil(value: string): string {
+    return /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T23:59:59.999Z` : value;
+  }
+
+  private resolveSummaryDateBounds(summary: {
+    periodKey: string;
+    updatedAt: string;
+  }): { start: string; end: string } {
+    const pk = summary.periodKey.trim();
+    const dayMatch = /^(\d{4}-\d{2}-\d{2})$/.exec(pk);
+    if (dayMatch) {
+      return { start: `${dayMatch[1]}T00:00:00.000Z`, end: `${dayMatch[1]}T23:59:59.999Z` };
+    }
+    const monthMatch = /^(\d{4})-(\d{2})$/.exec(pk);
+    if (monthMatch) {
+      const year = Number(monthMatch[1]);
+      const month = Number(monthMatch[2]);
+      if (month >= 1 && month <= 12) {
+        const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+        return {
+          start: `${monthMatch[1]}-${monthMatch[2]}-01T00:00:00.000Z`,
+          end: `${monthMatch[1]}-${monthMatch[2]}-${String(lastDay).padStart(2, "0")}T23:59:59.999Z`,
+        };
+      }
+    }
+    const quarterMatch = /^(\d{4})-Q([1-4])$/i.exec(pk);
+    if (quarterMatch) {
+      const year = Number(quarterMatch[1]);
+      const q = Number(quarterMatch[2]);
+      const startMonth = (q - 1) * 3 + 1;
+      const endMonth = q * 3;
+      const lastDay = new Date(Date.UTC(year, endMonth, 0)).getUTCDate();
+      return {
+        start: `${year}-${String(startMonth).padStart(2, "0")}-01T00:00:00.000Z`,
+        end: `${year}-${String(endMonth).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}T23:59:59.999Z`,
+      };
+    }
+    const yearMatch = /^(\d{4})$/.exec(pk);
+    if (yearMatch) {
+      return { start: `${yearMatch[1]}-01-01T00:00:00.000Z`, end: `${yearMatch[1]}-12-31T23:59:59.999Z` };
+    }
+    return { start: summary.updatedAt, end: summary.updatedAt };
+  }
+
   private matchesFilters(
     candidate: {
       kind?: string;
@@ -1412,7 +1459,8 @@ export class BrainWorkerMemoryExplorerService {
     }
     if (filters.effectiveUntil) {
       const upperAnchor = candidate.effectiveUntil ?? candidate.effectiveFrom ?? candidate.occurredAt ?? null;
-      if (upperAnchor && upperAnchor > filters.effectiveUntil) {
+      const upperBound = this.normalizeEffectiveUntil(filters.effectiveUntil);
+      if (upperAnchor && upperAnchor > upperBound) {
         return false;
       }
     }
@@ -1459,19 +1507,21 @@ export class BrainWorkerMemoryExplorerService {
     allViews: MemoryExplorerOrganizerLinkView[];
     byMemoryKey: Map<string, MemoryExplorerOrganizerLinkView[]>;
   }> {
-    const rawLinks = allLinks ?? (await this.listOrganizerLinks({ limit: 500 }));
-    const allViews: MemoryExplorerOrganizerLinkView[] = rawLinks.map((l) => ({
-      linkId: l.linkId,
-      memoryKind: l.memoryKind,
-      memoryId: l.memoryId,
-      organizerItemType: l.organizerItemType,
-      organizerItemId: l.organizerItemId,
-      organizerItemTitle: l.organizerItemTitle ?? null,
-      linkRole: l.linkRole,
-      createdBy: l.createdBy,
-      createdAt: l.createdAt,
-      updatedAt: l.updatedAt,
-    }));
+    const rawLinks = allLinks ?? (await this.listOrganizerLinks());
+    const allViews: MemoryExplorerOrganizerLinkView[] = rawLinks
+      .map((l) => ({
+        linkId: l.linkId,
+        memoryKind: l.memoryKind,
+        memoryId: l.memoryId,
+        organizerItemType: l.organizerItemType,
+        organizerItemId: l.organizerItemId,
+        organizerItemTitle: l.organizerItemTitle ?? null,
+        linkRole: l.linkRole,
+        createdBy: l.createdBy,
+        createdAt: l.createdAt,
+        updatedAt: l.updatedAt,
+      }))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.linkId.localeCompare(b.linkId));
     const byMemoryKey = new Map<string, MemoryExplorerOrganizerLinkView[]>();
     for (const v of allViews) {
       const key = `${v.memoryKind}:${v.memoryId}`;
@@ -1813,7 +1863,8 @@ export class BrainWorkerMemoryExplorerService {
 
   async browse(input: MemoryExplorerBrowseInput): Promise<MemoryExplorerBrowseResult> {
     const authority = this.getAuthority();
-    const limit = Math.min(Math.max(input.limit ?? 100, 1), 500);
+    const limit = Math.min(Math.max(Math.floor(input.limit ?? 100), 1), 500);
+    const offset = Math.max(Math.floor(input.offset ?? 0), 0);
     const storage = this.deps.getStorage();
     const filters = input.filters;
     const [{ allViews: allLinks, byMemoryKey: linksByMemoryKey }, revisions] = await Promise.all([
@@ -1841,11 +1892,11 @@ export class BrainWorkerMemoryExplorerService {
     switch (input.scope) {
       case "timeline": {
         const [episodes, summaries, personMap] = await Promise.all([
-          storage.episodes.list({ limit }),
-          storage.summaries.list({ limit }),
+          storage.episodes.list(),
+          storage.summaries.list(),
           this.resolvePersonMap(),
         ]);
-        const sortedEpisodes: MemoryExplorerEpisodeView[] = [...episodes]
+        const filteredEpisodes: MemoryExplorerEpisodeView[] = [...episodes]
           .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt) || a.id.localeCompare(b.id))
           .map((ep) => ({
             id: ep.id,
@@ -1873,13 +1924,30 @@ export class BrainWorkerMemoryExplorerService {
               },
               filters,
             ),
-          )
-          .slice(0, limit);
+          );
 
-        const sortedSummaries: MemoryExplorerSummaryView[] = summaries
+        const filteredSummaries: MemoryExplorerSummaryView[] = [...summaries]
           .filter((s) => s.status !== "retracted")
-          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
-          .slice(0, limit)
+          .sort(
+            (a, b) =>
+              b.periodKey.localeCompare(a.periodKey) ||
+              b.updatedAt.localeCompare(a.updatedAt) ||
+              a.id.localeCompare(b.id),
+          )
+          .filter((s) => {
+            const bounds = this.resolveSummaryDateBounds(s);
+            return this.matchesFilters(
+              {
+                kind: "summary",
+                status: s.status,
+                confirmedByUser: true,
+                effectiveFrom: bounds.end,
+                effectiveUntil: bounds.start,
+                links: linksByMemoryKey.get(`summary:${s.id}`) ?? [],
+              },
+              filters,
+            );
+          })
           .map((s) => ({
             id: s.id,
             granularity: s.granularity,
@@ -1894,16 +1962,28 @@ export class BrainWorkerMemoryExplorerService {
             updatedAt: s.updatedAt,
           }));
 
+        const episodesTotalCount = filteredEpisodes.length;
+        const summariesTotalCount = filteredSummaries.length;
+        const totalCount = Math.max(summariesTotalCount, episodesTotalCount);
+
         return {
           ...empty,
-          episodes: sortedEpisodes,
-          summaries: sortedSummaries,
+          episodes: filteredEpisodes.slice(offset, offset + limit),
+          summaries: filteredSummaries.slice(offset, offset + limit),
+          pagination: {
+            limit,
+            offset,
+            totalCount,
+            hasMore: offset + limit < totalCount,
+            summariesTotalCount,
+            episodesTotalCount,
+          },
         };
       }
 
       case "people": {
         const [people, relationships, facts] = await Promise.all([
-          storage.people.list({ limit }),
+          storage.people.list(),
           storage.relationships.list(),
           storage.facts.list(),
         ]);
@@ -1925,9 +2005,21 @@ export class BrainWorkerMemoryExplorerService {
           if (fact.status === "retracted") continue;
           factCountByPerson.set(fact.subjectId, (factCountByPerson.get(fact.subjectId) ?? 0) + 1);
         }
-        const views: MemoryExplorerPersonView[] = [...people]
-          .sort((a, b) => a.displayName.localeCompare(b.displayName) || a.id.localeCompare(b.id))
-          .slice(0, limit)
+        const effectiveUntilBound = filters?.effectiveUntil
+          ? this.normalizeEffectiveUntil(filters.effectiveUntil)
+          : undefined;
+        const filteredPeople: MemoryExplorerPersonView[] = [...people]
+          .sort(
+            (a, b) =>
+              b.updatedAt.localeCompare(a.updatedAt) ||
+              a.displayName.localeCompare(b.displayName) ||
+              a.id.localeCompare(b.id),
+          )
+          .filter((p) => {
+            if (filters?.effectiveFrom && p.updatedAt < filters.effectiveFrom) return false;
+            if (effectiveUntilBound && p.updatedAt > effectiveUntilBound) return false;
+            return true;
+          })
           .map((p) => ({
             id: p.id,
             displayName: p.displayName,
@@ -1940,7 +2032,17 @@ export class BrainWorkerMemoryExplorerService {
             factCount: factCountByPerson.get(p.id) ?? 0,
             updatedAt: p.updatedAt,
           }));
-        return { ...empty, people: views };
+        const totalCount = filteredPeople.length;
+        return {
+          ...empty,
+          people: filteredPeople.slice(offset, offset + limit),
+          pagination: {
+            limit,
+            offset,
+            totalCount,
+            hasMore: offset + limit < totalCount,
+          },
+        };
       }
 
       case "places": {
@@ -2018,9 +2120,16 @@ export class BrainWorkerMemoryExplorerService {
           for (const eid of fact.evidenceIds) entry.evidenceIds.add(eid);
         }
 
-        const places: MemoryExplorerPlaceView[] = Array.from(placesMap.values())
+        const effectiveUntilBound = filters?.effectiveUntil
+          ? this.normalizeEffectiveUntil(filters.effectiveUntil)
+          : undefined;
+        const filteredPlaces: MemoryExplorerPlaceView[] = Array.from(placesMap.values())
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.name.localeCompare(b.name))
-          .slice(0, limit)
+          .filter((p) => {
+            if (filters?.effectiveFrom && p.updatedAt < filters.effectiveFrom) return false;
+            if (effectiveUntilBound && p.updatedAt > effectiveUntilBound) return false;
+            return true;
+          })
           .map((p) => {
             const relatedIds = Array.from(p.relatedEntityIds);
             return {
@@ -2035,15 +2144,25 @@ export class BrainWorkerMemoryExplorerService {
             };
           });
 
-        return { ...empty, places };
+        const totalCount = filteredPlaces.length;
+        return {
+          ...empty,
+          places: filteredPlaces.slice(offset, offset + limit),
+          pagination: {
+            limit,
+            offset,
+            totalCount,
+            hasMore: offset + limit < totalCount,
+          },
+        };
       }
 
       case "facts": {
         const [facts, personMap] = await Promise.all([
-          storage.facts.list({ limit: 500 }),
+          storage.facts.list(),
           this.resolvePersonMap(),
         ]);
-        const factViews: MemoryExplorerFactView[] = facts
+        const filteredFacts: MemoryExplorerFactView[] = facts
           .filter((f) => f.status !== "retracted")
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
           .map((f) => ({
@@ -2070,14 +2189,23 @@ export class BrainWorkerMemoryExplorerService {
               },
               filters,
             ),
-          )
-          .slice(0, limit);
-        return { ...empty, facts: factViews };
+          );
+        const totalCount = filteredFacts.length;
+        return {
+          ...empty,
+          facts: filteredFacts.slice(offset, offset + limit),
+          pagination: {
+            limit,
+            offset,
+            totalCount,
+            hasMore: offset + limit < totalCount,
+          },
+        };
       }
 
       case "preferences": {
-        const prefs = await storage.preferences.list({ limit: 500 });
-        const prefViews: MemoryExplorerPreferenceView[] = [...prefs]
+        const prefs = await storage.preferences.list();
+        const filteredPrefs: MemoryExplorerPreferenceView[] = [...prefs]
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
           .map((p) => ({
             id: p.id,
@@ -2102,14 +2230,23 @@ export class BrainWorkerMemoryExplorerService {
               },
               filters,
             ),
-          )
-          .slice(0, limit);
-        return { ...empty, preferences: prefViews };
+          );
+        const totalCount = filteredPrefs.length;
+        return {
+          ...empty,
+          preferences: filteredPrefs.slice(offset, offset + limit),
+          pagination: {
+            limit,
+            offset,
+            totalCount,
+            hasMore: offset + limit < totalCount,
+          },
+        };
       }
 
       case "routines": {
-        const routines = await storage.routines.list({ limit: 500 });
-        const routineViews: MemoryExplorerRoutineView[] = [...routines]
+        const routines = await storage.routines.list();
+        const filteredRoutines: MemoryExplorerRoutineView[] = [...routines]
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
           .map((r) => ({
             id: r.id,
@@ -2133,9 +2270,18 @@ export class BrainWorkerMemoryExplorerService {
               },
               filters,
             ),
-          )
-          .slice(0, limit);
-        return { ...empty, routines: routineViews };
+          );
+        const totalCount = filteredRoutines.length;
+        return {
+          ...empty,
+          routines: filteredRoutines.slice(offset, offset + limit),
+          pagination: {
+            limit,
+            offset,
+            totalCount,
+            hasMore: offset + limit < totalCount,
+          },
+        };
       }
 
       case "decisions":
@@ -2144,11 +2290,12 @@ export class BrainWorkerMemoryExplorerService {
           input.scope === "decisions" ? DECISION_SCOPE_KINDS : GOAL_SCOPE_KINDS,
         );
         const [entries, personMap] = await Promise.all([
-          this.listKnowledgeEntries({ limit: 500 }),
+          this.listKnowledgeEntries(),
           this.resolvePersonMap(),
         ]);
-        const knowledgeViews = entries
+        const filteredKnowledge = entries
           .filter((e) => targetKinds.has(e.kind))
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
           .map((e) => this.toKnowledgeView(e, personMap, linksByMemoryKey))
           .filter((e) =>
             this.matchesFilters(
@@ -2163,13 +2310,14 @@ export class BrainWorkerMemoryExplorerService {
               },
               filters,
             ),
-          )
-          .slice(0, limit);
+          );
+        const totalCount = filteredKnowledge.length;
+        const pagedKnowledge = filteredKnowledge.slice(offset, offset + limit);
 
         const decisionTraces: MemoryExplorerDecisionTraceView[] = [];
         if (input.scope === "decisions") {
           const seenTraceIds = new Set<string>();
-          for (const k of knowledgeViews) {
+          for (const k of pagedKnowledge) {
             const traceTarget = k.kind === "decision" ? k.id : k.decisionId;
             if (traceTarget && !seenTraceIds.has(traceTarget)) {
               seenTraceIds.add(traceTarget);
@@ -2179,70 +2327,217 @@ export class BrainWorkerMemoryExplorerService {
         }
         return {
           ...empty,
-          knowledgeEntries: knowledgeViews,
+          knowledgeEntries: pagedKnowledge,
           decisionTraces,
+          pagination: {
+            limit,
+            offset,
+            totalCount,
+            hasMore: offset + limit < totalCount,
+          },
         };
       }
 
       case "links": {
         const [entries, personMap] = await Promise.all([
-          this.listKnowledgeEntries({ limit: 500 }),
+          this.listKnowledgeEntries(),
           this.resolvePersonMap(),
         ]);
-        const filteredLinks = allLinks
-          .filter((l) => {
-            if (filters?.organizerItemId && l.organizerItemId !== filters.organizerItemId) {
-              return false;
-            }
-            if (filters?.organizerItemType && l.organizerItemType !== filters.organizerItemType) {
-              return false;
-            }
-            if (filters?.kind && filters.kind !== "all" && l.memoryKind !== filters.kind) {
-              return false;
-            }
-            return true;
-          })
-          .slice(0, limit);
-        const linkedIds = new Set(filteredLinks.map((l) => l.memoryId));
+        const effectiveUntilBound = filters?.effectiveUntil
+          ? this.normalizeEffectiveUntil(filters.effectiveUntil)
+          : undefined;
+        const filteredLinks = allLinks.filter((l) => {
+          if (filters?.organizerItemId && l.organizerItemId !== filters.organizerItemId) {
+            return false;
+          }
+          if (filters?.organizerItemType && l.organizerItemType !== filters.organizerItemType) {
+            return false;
+          }
+          if (filters?.kind && filters.kind !== "all" && l.memoryKind !== filters.kind) {
+            return false;
+          }
+          if (filters?.effectiveFrom && l.updatedAt < filters.effectiveFrom) {
+            return false;
+          }
+          if (effectiveUntilBound && l.updatedAt > effectiveUntilBound) {
+            return false;
+          }
+          return true;
+        });
+        const totalCount = filteredLinks.length;
+        const pagedLinks = filteredLinks.slice(offset, offset + limit);
+        const linkedIds = new Set(pagedLinks.map((l) => l.memoryId));
         const linkedKnowledge = entries
           .filter((e) => linkedIds.has(e.id))
           .map((e) => this.toKnowledgeView(e, personMap, linksByMemoryKey));
         return {
           ...empty,
           knowledgeEntries: linkedKnowledge,
-          links: filteredLinks,
+          links: pagedLinks,
+          pagination: {
+            limit,
+            offset,
+            totalCount,
+            hasMore: offset + limit < totalCount,
+          },
         };
       }
 
       case "evidence": {
-        const rawEvidence = await storage.listEvidence({ limit });
-        const sorted = [...rawEvidence]
+        const effectiveUntilBound = filters?.effectiveUntil
+          ? this.normalizeEffectiveUntil(filters.effectiveUntil)
+          : undefined;
+        const hasOrgFilter = Boolean(filters?.organizerItemId || filters?.organizerItemType);
+        const matchedEvidenceIds = hasOrgFilter
+          ? Array.from(
+              new Set(
+                allLinks
+                  .filter(
+                    (l) =>
+                      l.memoryKind === "evidence" &&
+                      (!filters?.organizerItemId || l.organizerItemId === filters.organizerItemId) &&
+                      (!filters?.organizerItemType ||
+                        l.organizerItemType === filters.organizerItemType),
+                  )
+                  .map((l) => l.memoryId),
+              ),
+            )
+          : null;
+
+        if (matchedEvidenceIds && matchedEvidenceIds.length === 0) {
+          return {
+            ...empty,
+            evidence: [],
+            pagination: { limit, offset, totalCount: 0, hasMore: false },
+          };
+        }
+
+        const db = this.deps.getSqliteDb?.() ?? null;
+        if (db && hasSqliteTable(db, "evidence")) {
+          const conditions: string[] = ["deleted_at IS NULL"];
+          const params: Array<string | number> = [];
+          if (filters?.effectiveFrom) {
+            conditions.push("occurred_at >= ?");
+            params.push(filters.effectiveFrom);
+          }
+          if (effectiveUntilBound) {
+            conditions.push("occurred_at <= ?");
+            params.push(effectiveUntilBound);
+          }
+          if (matchedEvidenceIds) {
+            const placeholders = matchedEvidenceIds.map(() => "?").join(", ");
+            conditions.push(`evidence_id IN (${placeholders})`);
+            params.push(...matchedEvidenceIds);
+          }
+          const whereClause = `WHERE ${conditions.join(" AND ")}`;
+          const countRow = db
+            .prepare(`SELECT COUNT(*) AS cnt FROM evidence ${whereClause}`)
+            .get(...params) as { cnt: number };
+          const totalCount = Number(countRow?.cnt ?? 0);
+
+          const rows = db
+            .prepare(
+              `SELECT evidence_id, local_ingestion_seq, connector_id, source_account_id, channel_id,
+                      source_event_id, evidence_revision, event_kind, conversation_external_id,
+                      conversation_type, occurred_at, committed_at, deleted_at, payload_json
+               FROM evidence
+               ${whereClause}
+               ORDER BY occurred_at DESC, local_ingestion_seq DESC
+               LIMIT ? OFFSET ?`,
+            )
+            .all(...params, limit, offset) as Array<{
+            evidence_id: string;
+            local_ingestion_seq: number;
+            connector_id: StoredEvidenceRecord["connectorId"];
+            source_account_id: string;
+            channel_id: string;
+            source_event_id: string;
+            evidence_revision: number;
+            event_kind: StoredEvidenceRecord["eventKind"];
+            conversation_external_id: string;
+            conversation_type: StoredEvidenceRecord["conversationType"];
+            occurred_at: string;
+            committed_at: string;
+            deleted_at: string | null;
+            payload_json: string;
+          }>;
+          const pageRecords: StoredEvidenceRecord[] = rows.map((r) => ({
+            evidenceId: r.evidence_id,
+            localIngestionSeq: r.local_ingestion_seq,
+            connectorId: r.connector_id,
+            sourceAccountId: r.source_account_id,
+            channelId: r.channel_id,
+            sourceEventId: r.source_event_id,
+            evidenceRevision: r.evidence_revision,
+            eventKind: r.event_kind,
+            conversationExternalId: r.conversation_external_id,
+            conversationType: r.conversation_type,
+            occurredAt: r.occurred_at,
+            committedAt: r.committed_at,
+            deletedAt: r.deleted_at,
+            payloadJson: r.payload_json,
+          }));
+          const evidenceViews = (await this.buildEvidenceViews(pageRecords)).map((ev) => ({
+            ...ev,
+            organizerLinks: linksByMemoryKey.get(`evidence:${ev.evidenceId}`) ?? [],
+          }));
+          return {
+            ...empty,
+            evidence: evidenceViews,
+            pagination: {
+              limit,
+              offset,
+              totalCount,
+              hasMore: offset + limit < totalCount,
+            },
+          };
+        }
+
+        const rawEvidence = await storage.listEvidence();
+        const filteredRaw = [...rawEvidence]
           .filter((e) => !e.deletedAt)
           .sort(
             (a, b) =>
               b.occurredAt.localeCompare(a.occurredAt) ||
               b.localIngestionSeq - a.localIngestionSeq,
           )
-          .slice(0, limit);
-        const evidenceViews = (await this.buildEvidenceViews(sorted)).map((ev) => ({
+          .filter((ev) => {
+            if (filters?.effectiveFrom && ev.occurredAt < filters.effectiveFrom) return false;
+            if (effectiveUntilBound && ev.occurredAt > effectiveUntilBound) return false;
+            if (matchedEvidenceIds && !matchedEvidenceIds.includes(ev.evidenceId)) return false;
+            return true;
+          });
+        const totalCount = filteredRaw.length;
+        const pageRecords = filteredRaw.slice(offset, offset + limit);
+        const evidenceViews = (await this.buildEvidenceViews(pageRecords)).map((ev) => ({
           ...ev,
           organizerLinks: linksByMemoryKey.get(`evidence:${ev.evidenceId}`) ?? [],
         }));
-        const filteredEvidence = evidenceViews.filter((ev) => {
-          if (filters?.organizerItemId || filters?.organizerItemType) {
-            return (ev.organizerLinks ?? []).some(
-              (l) =>
-                (!filters.organizerItemId || l.organizerItemId === filters.organizerItemId) &&
-                (!filters.organizerItemType || l.organizerItemType === filters.organizerItemType),
-            );
-          }
-          if (filters?.effectiveFrom && ev.occurredAt < filters.effectiveFrom) return false;
-          if (filters?.effectiveUntil && ev.occurredAt > filters.effectiveUntil) return false;
-          return true;
-        });
-        return { ...empty, evidence: filteredEvidence };
+        return {
+          ...empty,
+          evidence: evidenceViews,
+          pagination: {
+            limit,
+            offset,
+            totalCount,
+            hasMore: offset + limit < totalCount,
+          },
+        };
       }
     }
+  }
+
+  private matchesSearchQuery(haystack: string, query: string): boolean {
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return false;
+    const lowerHay = haystack.toLowerCase();
+    if (lowerHay.includes(trimmed)) return true;
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    return tokens.length > 0 && tokens.every((tok) => lowerHay.includes(tok));
+  }
+
+  private escapeSqlLike(token: string): string {
+    return token.replace(/[\\%_]/g, "\\$&");
   }
 
   async search(input: MemoryExplorerSearchInput): Promise<MemoryExplorerSearchResult> {
@@ -2251,7 +2546,21 @@ export class BrainWorkerMemoryExplorerService {
     const searchIndex = this.deps.getSearchIndex();
     const scope = input.scope ?? "all";
     const limit = Math.min(Math.max(input.limit ?? 30, 1), 100);
+    const trimmedQuery = input.query.trim();
     const { kinds, knowledgeKinds } = mapScopeToSearchKinds(scope);
+
+    if (!trimmedQuery) {
+      return {
+        query: input.query,
+        scope,
+        authority,
+        searchMode: "fts_only_fallback",
+        lexicalCount: 0,
+        vectorCount: 0,
+        excludedTombstoneCount: 0,
+        hits: [],
+      };
+    }
 
     const engine = new LocalHybridSearchEngine({
       searchIndex,
@@ -2266,17 +2575,55 @@ export class BrainWorkerMemoryExplorerService {
       },
     });
 
-    const result = await engine.search({
-      query: input.query,
-      ...(kinds ? { kinds } : {}),
-      limit,
-    });
+    const needsWidePool = Boolean(input.filters || knowledgeKinds || scope === "links");
+    const candidateLimit = needsWidePool ? Math.min(200, Math.max(limit * 4, 100)) : limit;
 
-    const [allKnowledge, linkBundle] = await Promise.all([
-      this.listKnowledgeEntries({ limit: 500 }),
+    let result: Awaited<ReturnType<LocalHybridSearchEngine["search"]>>;
+    try {
+      result = await engine.search({
+        query: trimmedQuery,
+        ...(kinds ? { kinds } : {}),
+        limit: candidateLimit,
+      });
+    } catch {
+      result = {
+        hits: [],
+        searchMode: "fts_only_fallback",
+        lexicalCount: 0,
+        vectorCount: 0,
+        excludedTombstoneCount: 0,
+      };
+    }
+
+    const [allKnowledge, linkBundle, tombstones] = await Promise.all([
+      this.listKnowledgeEntries(),
       this.buildLinksByMemoryKey(),
+      storage.tombstones.list(),
     ]);
     const knowledgeById = new Map(allKnowledge.map((k) => [k.id, k]));
+
+    const blockedIds = new Set<string>();
+    const rejectedClaimTexts = new Set<string>();
+    for (const t of tombstones) {
+      for (const bid of t.blockedEvidenceIds) blockedIds.add(bid);
+      if (t.reason !== "source_deleted" && t.claimText.trim()) {
+        rejectedClaimTexts.add(t.claimText.trim().toLowerCase());
+      }
+    }
+    const isSuppressedByTombstone = (
+      docId: string,
+      provenanceIds: readonly string[],
+      claimText?: string,
+    ): boolean => {
+      if (blockedIds.has(docId)) return true;
+      if (provenanceIds.length > 0 && provenanceIds.every((pid) => blockedIds.has(pid))) {
+        return true;
+      }
+      if (claimText && rejectedClaimTexts.has(claimText.trim().toLowerCase())) {
+        return true;
+      }
+      return false;
+    };
 
     const hits: MemoryExplorerSearchHitView[] = result.hits.map((h) => {
       const linkedKnowledge = knowledgeById.get(h.docId);
@@ -2297,19 +2644,26 @@ export class BrainWorkerMemoryExplorerService {
       };
     });
 
-    // Ensure knowledge entries matching query are surfaced even on v0.1.2 SearchDocumentKindSchema
-    const needle = input.query.trim().toLowerCase();
     const hitIdSet = new Set(hits.map((h) => h.docId));
-    if (needle.length > 0 && (!kinds || knowledgeKinds)) {
+    const summaryById = new Map<string, { periodKey: string; updatedAt: string; status: string }>();
+
+    // Ensure knowledge entries matching query are surfaced even when absent from FTS5
+    if (!kinds || knowledgeKinds) {
       const allowedKinds = knowledgeKinds ? new Set(knowledgeKinds) : null;
       for (const entry of allKnowledge) {
         if (hitIdSet.has(entry.id)) continue;
         if (allowedKinds && !allowedKinds.has(entry.kind)) continue;
-        if (entry.status === "retracted" || (!input.filters?.includeSuperseded && entry.status === "superseded")) {
+        if (
+          entry.status === "retracted" ||
+          (!input.filters?.includeSuperseded && entry.status === "superseded")
+        ) {
           continue;
         }
-        const hay = `${entry.title} ${entry.content}`.toLowerCase();
-        if (hay.includes(needle)) {
+        const hay = `${entry.title} ${entry.content}`;
+        if (
+          this.matchesSearchQuery(hay, trimmedQuery) &&
+          !isSuppressedByTombstone(entry.id, entry.evidenceIds, hay)
+        ) {
           hits.push({
             docId: entry.id,
             kind: entry.kind,
@@ -2327,32 +2681,310 @@ export class BrainWorkerMemoryExplorerService {
       }
     }
 
-    const filteredHits = hits.filter((hit) => {
-      if (knowledgeKinds && !knowledgeKinds.includes(hit.kind as VaultKnowledgeKind)) {
-        return false;
+    // Supplement from canonical Vault tables so imported/unindexed or substring queries always work
+    if (scope === "all" || scope === "timeline") {
+      const [episodes, summaries] = await Promise.all([
+        storage.episodes.list(),
+        storage.summaries.list(),
+      ]);
+      for (const s of summaries) {
+        summaryById.set(s.id, { periodKey: s.periodKey, updatedAt: s.updatedAt, status: s.status });
+        if (hitIdSet.has(s.id) || s.status === "retracted") continue;
+        const hay = `${s.title ?? ""} ${s.content} ${s.periodKey} ${(s.themes ?? []).join(" ")}`;
+        if (
+          this.matchesSearchQuery(hay, trimmedQuery) &&
+          !isSuppressedByTombstone(s.id, s.sourceEpisodeIds, hay)
+        ) {
+          hits.push({
+            docId: s.id,
+            kind: "summary",
+            score: 0.45,
+            snippet: `${s.title ?? s.periodKey}: ${s.content}`.slice(0, 200),
+            trustLevel: "canonical_memory",
+            isUntrustedSource: false,
+            matchedBy: ["lexical"],
+            provenanceIds: [...s.sourceEpisodeIds],
+            entityIds: s.personId ? [s.personId] : [],
+            occurredAt: s.updatedAt,
+          });
+          hitIdSet.add(s.id);
+        }
       }
-      if (scope === "links") {
-        const links = linkBundle.byMemoryKey.get(`${hit.kind}:${hit.docId}`) ?? [];
-        if (links.length === 0) return false;
+      for (const ep of episodes) {
+        if (hitIdSet.has(ep.id)) continue;
+        const hay = `${ep.title} ${ep.summary}`;
+        if (
+          this.matchesSearchQuery(hay, trimmedQuery) &&
+          !isSuppressedByTombstone(ep.id, ep.evidenceIds, hay)
+        ) {
+          hits.push({
+            docId: ep.id,
+            kind: "episode",
+            score: 0.45,
+            snippet: `${ep.title}: ${ep.summary}`.slice(0, 200),
+            trustLevel: "canonical_memory",
+            isUntrustedSource: false,
+            matchedBy: ["lexical"],
+            provenanceIds: [...ep.evidenceIds],
+            entityIds: [...ep.participantIds],
+            occurredAt: ep.occurredAt,
+          });
+          hitIdSet.add(ep.id);
+        }
       }
-      if (input.filters) {
-        const entry = knowledgeById.get(hit.docId);
-        const links = linkBundle.byMemoryKey.get(`${hit.kind}:${hit.docId}`) ?? [];
-        return this.matchesFilters(
-          {
-            kind: hit.kind,
-            status: entry?.status ?? "active",
-            confirmedByUser: entry?.confirmedByUser ?? true,
-            effectiveFrom: entry?.effectiveFrom,
-            effectiveUntil: entry?.effectiveUntil,
-            occurredAt: hit.occurredAt,
-            links,
-          },
-          input.filters,
-        );
+    }
+
+    if (scope === "all" || scope === "facts" || scope === "places") {
+      const [facts, personMap] = await Promise.all([
+        storage.facts.list(),
+        this.resolvePersonMap(),
+      ]);
+      for (const f of facts) {
+        if (hitIdSet.has(f.id)) continue;
+        if (f.status === "retracted" || (!input.filters?.includeSuperseded && f.status === "superseded")) {
+          continue;
+        }
+        const subjectLabel = this.resolveEntityLabel(f.subjectId, personMap);
+        const claim = formatFactClaim(f);
+        const hay = `${subjectLabel} ${f.predicate.replace(/_/g, " ")} ${f.objectValue}`;
+        if (
+          this.matchesSearchQuery(hay, trimmedQuery) &&
+          !isSuppressedByTombstone(f.id, f.evidenceIds, claim)
+        ) {
+          hits.push({
+            docId: f.id,
+            kind: "fact",
+            score: 0.45,
+            snippet: hay.slice(0, 200),
+            trustLevel: "canonical_memory",
+            isUntrustedSource: false,
+            matchedBy: ["lexical"],
+            provenanceIds: [...f.evidenceIds],
+            entityIds: [f.subjectId],
+            occurredAt: f.updatedAt,
+          });
+          hitIdSet.add(f.id);
+        }
       }
-      return true;
-    });
+    }
+
+    if (scope === "all" || scope === "preferences") {
+      const prefs = await storage.preferences.list();
+      for (const p of prefs) {
+        if (hitIdSet.has(p.id)) continue;
+        const claim = formatPreferenceClaim(p);
+        const hay = `${p.category} ${p.key.replace(/_/g, " ")} ${p.value}`;
+        if (
+          this.matchesSearchQuery(hay, trimmedQuery) &&
+          !isSuppressedByTombstone(p.id, p.evidenceIds, claim)
+        ) {
+          hits.push({
+            docId: p.id,
+            kind: "preference",
+            score: 0.4,
+            snippet: hay.slice(0, 200),
+            trustLevel: "canonical_memory",
+            isUntrustedSource: false,
+            matchedBy: ["lexical"],
+            provenanceIds: [...p.evidenceIds],
+            entityIds: ["self"],
+            occurredAt: p.updatedAt,
+          });
+          hitIdSet.add(p.id);
+        }
+      }
+    }
+
+    if (scope === "all" || scope === "routines") {
+      const routines = await storage.routines.list();
+      for (const r of routines) {
+        if (hitIdSet.has(r.id)) continue;
+        if (!r.active && !input.filters?.includeSuperseded) continue;
+        const claim = formatRoutineClaim(r);
+        const hay = `${r.title} ${r.cadence}`;
+        if (
+          this.matchesSearchQuery(hay, trimmedQuery) &&
+          !isSuppressedByTombstone(r.id, r.evidenceIds, claim)
+        ) {
+          hits.push({
+            docId: r.id,
+            kind: "routine",
+            score: 0.4,
+            snippet: `${r.title} (${r.cadence})`.slice(0, 200),
+            trustLevel: "canonical_memory",
+            isUntrustedSource: false,
+            matchedBy: ["lexical"],
+            provenanceIds: [...r.evidenceIds],
+            entityIds: ["self"],
+            occurredAt: r.updatedAt,
+          });
+          hitIdSet.add(r.id);
+        }
+      }
+    }
+
+    if (scope === "all" || scope === "people") {
+      const people = await storage.people.list();
+      for (const p of people) {
+        if (hitIdSet.has(p.id)) continue;
+        const hay = `${p.displayName} ${p.emails.join(" ")} ${p.phones.join(" ")} ${p.relationshipLabel ?? ""} ${p.notes ?? ""}`;
+        if (this.matchesSearchQuery(hay, trimmedQuery) && !blockedIds.has(p.id)) {
+          hits.push({
+            docId: p.id,
+            kind: "person",
+            score: 0.4,
+            snippet: [p.displayName, p.relationshipLabel, ...p.emails, ...p.phones]
+              .filter(Boolean)
+              .join(" · ")
+              .slice(0, 200),
+            trustLevel: "canonical_memory",
+            isUntrustedSource: false,
+            matchedBy: ["lexical"],
+            provenanceIds: [],
+            entityIds: [p.id],
+            occurredAt: p.updatedAt,
+          });
+          hitIdSet.add(p.id);
+        }
+      }
+    }
+
+    if (scope === "all" || scope === "evidence") {
+      const db = this.deps.getSqliteDb?.() ?? null;
+      const tokens = trimmedQuery.toLowerCase().split(/\s+/).filter(Boolean);
+      const evLimit = Math.max(limit * 3, 100);
+      if (db && hasSqliteTable(db, "evidence")) {
+        const conditions: string[] = ["deleted_at IS NULL"];
+        const params: Array<string | number> = [];
+        for (const tok of tokens) {
+          conditions.push("LOWER(payload_json) LIKE ? ESCAPE '\\'");
+          params.push(`%${this.escapeSqlLike(tok)}%`);
+        }
+        if (input.filters?.effectiveFrom) {
+          conditions.push("occurred_at >= ?");
+          params.push(input.filters.effectiveFrom);
+        }
+        if (input.filters?.effectiveUntil) {
+          conditions.push("occurred_at <= ?");
+          params.push(this.normalizeEffectiveUntil(input.filters.effectiveUntil));
+        }
+        const rows = db
+          .prepare(
+            `SELECT evidence_id, occurred_at, payload_json
+             FROM evidence
+             WHERE ${conditions.join(" AND ")}
+             ORDER BY occurred_at DESC, local_ingestion_seq DESC
+             LIMIT ?`,
+          )
+          .all(...params, evLimit) as Array<{
+          evidence_id: string;
+          occurred_at: string;
+          payload_json: string;
+        }>;
+        for (const row of rows) {
+          if (hitIdSet.has(row.evidence_id) || blockedIds.has(row.evidence_id)) continue;
+          const parsed = parseEvidencePayload(row.payload_json);
+          const hay = `${parsed.subject ?? ""} ${parsed.senderLabel ?? ""} ${parsed.text}`;
+          if (!this.matchesSearchQuery(hay, trimmedQuery)) continue;
+          const rawSnippet = (parsed.subject ? `${parsed.subject}: ${parsed.text}` : parsed.text).slice(0, 200);
+          const snippetText = rawSnippet || "(no text content)";
+          hits.push({
+            docId: row.evidence_id,
+            kind: "evidence",
+            score: 0.35,
+            snippet: snippetText,
+            framedSnippet: frameUntrustedEvidence({
+              text: snippetText,
+              sourceId: row.evidence_id,
+              occurredAt: row.occurred_at,
+              ...(parsed.direction ? { direction: parsed.direction } : {}),
+              ...(parsed.senderLabel ? { senderLabel: parsed.senderLabel } : {}),
+            }).framedText,
+            trustLevel: "untrusted_external_evidence",
+            isUntrustedSource: true,
+            matchedBy: ["lexical"],
+            provenanceIds: [row.evidence_id],
+            entityIds: [],
+            occurredAt: row.occurred_at,
+          });
+          hitIdSet.add(row.evidence_id);
+        }
+      } else {
+        const rawEvidence = await storage.listEvidence();
+        const sortedEv = [...rawEvidence]
+          .filter((e) => !e.deletedAt)
+          .sort(
+            (a, b) =>
+              b.occurredAt.localeCompare(a.occurredAt) ||
+              b.localIngestionSeq - a.localIngestionSeq,
+          );
+        for (const ev of sortedEv) {
+          if (hitIdSet.has(ev.evidenceId) || blockedIds.has(ev.evidenceId)) continue;
+          const parsed = parseEvidencePayload(ev.payloadJson);
+          const hay = `${parsed.subject ?? ""} ${parsed.senderLabel ?? ""} ${parsed.text}`;
+          if (!this.matchesSearchQuery(hay, trimmedQuery)) continue;
+          const rawSnippet = (parsed.subject ? `${parsed.subject}: ${parsed.text}` : parsed.text).slice(0, 200);
+          const snippetText = rawSnippet || "(no text content)";
+          hits.push({
+            docId: ev.evidenceId,
+            kind: "evidence",
+            score: 0.35,
+            snippet: snippetText,
+            framedSnippet: frameUntrustedEvidence({
+              text: snippetText,
+              sourceId: ev.evidenceId,
+              occurredAt: ev.occurredAt,
+              ...(parsed.direction ? { direction: parsed.direction } : {}),
+              ...(parsed.senderLabel ? { senderLabel: parsed.senderLabel } : {}),
+            }).framedText,
+            trustLevel: "untrusted_external_evidence",
+            isUntrustedSource: true,
+            matchedBy: ["lexical"],
+            provenanceIds: [ev.evidenceId],
+            entityIds: [],
+            occurredAt: ev.occurredAt,
+          });
+          hitIdSet.add(ev.evidenceId);
+          if (hits.length >= evLimit) break;
+        }
+      }
+    }
+
+    const filteredHits = hits
+      .filter((hit) => {
+        if (knowledgeKinds && !knowledgeKinds.includes(hit.kind as VaultKnowledgeKind)) {
+          return false;
+        }
+        if (scope === "links") {
+          const links = linkBundle.byMemoryKey.get(`${hit.kind}:${hit.docId}`) ?? [];
+          if (links.length === 0) return false;
+        }
+        if (input.filters) {
+          const entry = knowledgeById.get(hit.docId);
+          const sumMeta = hit.kind === "summary" ? summaryById.get(hit.docId) : undefined;
+          const sumBounds = sumMeta ? this.resolveSummaryDateBounds(sumMeta) : null;
+          const links = linkBundle.byMemoryKey.get(`${hit.kind}:${hit.docId}`) ?? [];
+          return this.matchesFilters(
+            {
+              kind: hit.kind,
+              status: entry?.status ?? sumMeta?.status ?? "active",
+              confirmedByUser: entry?.confirmedByUser ?? true,
+              effectiveFrom: entry?.effectiveFrom ?? sumBounds?.end,
+              effectiveUntil: entry?.effectiveUntil ?? sumBounds?.start,
+              occurredAt: hit.occurredAt,
+              links,
+            },
+            input.filters,
+          );
+        }
+        return true;
+      })
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          (b.occurredAt ?? "").localeCompare(a.occurredAt ?? "") ||
+          a.docId.localeCompare(b.docId),
+      );
 
     return {
       query: input.query,
@@ -2362,7 +2994,7 @@ export class BrainWorkerMemoryExplorerService {
       ...(result.embeddingsDegradedReason
         ? { embeddingsDegradedReason: result.embeddingsDegradedReason }
         : {}),
-      lexicalCount: result.lexicalCount,
+      lexicalCount: Math.max(result.lexicalCount, filteredHits.length),
       vectorCount: result.vectorCount,
       excludedTombstoneCount: result.excludedTombstoneCount,
       hits: filteredHits.slice(0, limit),

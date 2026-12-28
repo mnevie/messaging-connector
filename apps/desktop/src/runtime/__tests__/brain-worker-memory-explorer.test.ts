@@ -777,4 +777,167 @@ describe("Memory Explorer UI Read-Only & Writable Controls (pure-TS)", () => {
       g["HTMLElement"] = prevHtmlElement;
     }
   });
+
+  it("supports pagination controls (Next / Previous) and resets offset on filter apply and scope tab switch", async () => {
+    const viewHost = new MockDomElement("DIV");
+    viewHost.id = "view-host";
+    const byId = new Map<string, MockDomElement>([["view-host", viewHost]]);
+
+    const readOnlyAuthority: MemoryExplorerWriteAuthority = {
+      isReadOnly: true,
+      reasonCode: "unleased",
+      reasonLabel: "Unleased / Offline — Read-Only",
+      boundUserId: null,
+      leaseMode: "unleased",
+      vaultLocked: false,
+      signedOutLocked: false,
+      deviceSwitchReadOnly: false,
+      holderDeviceLabel: null,
+    };
+
+    const browseCalls: Array<{ scope: string; limit?: number; offset?: number }> = [];
+    const bridge = {
+      memoryExplorer: {
+        getAuthority: async () => ({ ok: true as const, data: readOnlyAuthority }),
+        browse: async (input: { scope: string; limit?: number; offset?: number }) => {
+          browseCalls.push(input);
+          const offset = input.offset ?? 0;
+          const limit = input.limit ?? 50;
+          return {
+            ok: true as const,
+            data: {
+              scope: input.scope as "timeline" | "facts",
+              authority: readOnlyAuthority,
+              episodes: [],
+              summaries: [],
+              people: [],
+              places: [],
+              facts: [],
+              preferences: [],
+              routines: [],
+              evidence: [],
+              pagination: {
+                limit,
+                offset,
+                totalCount: 120,
+                hasMore: offset + limit < 120,
+                summariesTotalCount: 0,
+                episodesTotalCount: 120,
+              },
+            },
+          };
+        },
+        search: async () => ({
+          ok: true as const,
+          data: {
+            query: "",
+            scope: "all" as const,
+            searchMode: "offline_fts5" as const,
+            authority: readOnlyAuthority,
+            hits: [],
+            excludedTombstoneCount: 0,
+          },
+        }),
+        getProvenance: async () => ({
+          ok: true as const,
+          data: {
+            targetKind: "episode" as const,
+            targetId: "ep_1",
+            authority: readOnlyAuthority,
+            evidence: [],
+          },
+        }),
+        mutate: async () => ({
+          ok: true as const,
+          data: { ok: true, action: "edit", targetKind: "episode", targetId: "ep_1", authority: readOnlyAuthority },
+        }),
+      },
+    } as unknown as MessagingConnectorBridge;
+
+    const g = globalThis as unknown as Record<string, unknown>;
+    const prevWindow = g["window"];
+    const prevDocument = g["document"];
+    const prevHtmlElement = g["HTMLElement"];
+    g["HTMLElement"] = MockDomElement;
+    g["window"] = {};
+    g["document"] = {
+      createElement: (tag: string) => new MockDomElement(tag),
+      createDocumentFragment: () => new MockDomElement("FRAGMENT"),
+      getElementById: (id: string) => byId.get(id) ?? null,
+    };
+
+    let controller!: {
+      open: () => Promise<void>;
+      render: (state: AppUiState) => MockDomElement;
+      getSelectedScope: () => string;
+    };
+    const requestRender = () => {
+      viewHost.children = [];
+      viewHost.appendChild(
+        controller.render({
+          vaultLifecycle: {
+            boundUserId: null,
+            leaseMode: "unleased",
+            vaultLocked: false,
+            signedOutLocked: false,
+            pendingCollision: null,
+            deviceSwitch: { readOnlyMode: false },
+          },
+        } as unknown as AppUiState),
+      );
+    };
+
+    try {
+      const explorerViewPath = new URL("../../ui/memory-explorer-view.ts", import.meta.url).href;
+      const { createMemoryExplorerViewController } = (await import(explorerViewPath)) as {
+        createMemoryExplorerViewController: (opts: {
+          bridge: MessagingConnectorBridge;
+          requestRender: () => void;
+        }) => typeof controller;
+      };
+      controller = createMemoryExplorerViewController({ bridge, requestRender });
+      await controller.open();
+
+      expect(browseCalls[0]).toMatchObject({ scope: "timeline", limit: 50, offset: 0 });
+      const prevBtn = walkDom(viewHost).find((n) => n.dataset["focusKey"] === "me:page-prev")!;
+      const nextBtn = walkDom(viewHost).find((n) => n.dataset["focusKey"] === "me:page-next")!;
+      expect(prevBtn.disabled).toBe(true);
+      expect(nextBtn.disabled).toBe(false);
+      expect(
+        walkDom(viewHost).some((n) => getTextRecursive(n).includes("Showing 1–50 of 120 · Page 1 of 3")),
+      ).toBe(true);
+
+      // Click Next -> offset 50
+      nextBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(browseCalls[1]).toMatchObject({ scope: "timeline", limit: 50, offset: 50 });
+      expect(
+        walkDom(viewHost).some((n) => getTextRecursive(n).includes("Showing 51–100 of 120 · Page 2 of 3")),
+      ).toBe(true);
+
+      // Click Apply Filters -> resets offset to 0
+      walkDom(viewHost)
+        .find((n) => n.dataset["focusKey"] === "me:filter-apply")!
+        .click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(browseCalls[2]).toMatchObject({ scope: "timeline", limit: 50, offset: 0 });
+
+      // Advance to page 2 again, then switch tab -> resets offset to 0
+      walkDom(viewHost)
+        .find((n) => n.dataset["focusKey"] === "me:page-next")!
+        .click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(browseCalls[3]).toMatchObject({ scope: "timeline", limit: 50, offset: 50 });
+
+      walkDom(viewHost)
+        .find((n) => n.dataset["focusKey"] === "me:tab:facts")!
+        .click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(browseCalls[4]).toMatchObject({ scope: "facts", limit: 50, offset: 0 });
+    } finally {
+      g["window"] = prevWindow;
+      g["document"] = prevDocument;
+      g["HTMLElement"] = prevHtmlElement;
+    }
+  });
 });
