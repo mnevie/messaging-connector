@@ -11,6 +11,7 @@
     "src/ui/vault-backup-view.ts",
     "src/ui/web-bridge.ts",
     "src/ui/household-views.ts",
+    "src/ui/onboarding-wizard.ts",
     "src/**/*.test.ts"
   ]
 }

@@ -48,6 +48,11 @@ import {
   renderStreamingVaultBackupsCard,
   renderUpdatesAndDiagnosticsPanel,
 } from "./household-views.js";
+import {
+  createInitialDesktopOnboardingState,
+  renderDesktopOnboardingWizard,
+  type DesktopOnboardingWizardState,
+} from "./onboarding-wizard.js";
 
 declare global {
   interface Window {
@@ -101,6 +106,8 @@ let vaultActionFeedback: { tone: "ok" | "error"; message: string } | null = null
 let mnevieAccountLoading = false;
 let mnevieAccountFeedback: { tone: "ok" | "error"; message: string } | null = null;
 let vaultBackupInspectResult: VaultBackupInspectionView | null = null;
+let desktopOnboardingWizardState: DesktopOnboardingWizardState | null = null;
+let desktopOnboardingDismissed = false;
 let vaultExportPathDraft = "";
 let vaultExportPasswordDraft = "";
 let vaultRestorePathDraft = "";
@@ -1759,6 +1766,37 @@ function renderOverviewView(state: AppUiState): DocumentFragment {
     colBanner.append(colTitle, colBody, colActions);
     frag.appendChild(colBanner);
   }
+
+  if (!desktopOnboardingDismissed) {
+    if (!desktopOnboardingWizardState) {
+      desktopOnboardingWizardState = createInitialDesktopOnboardingState({
+        signedIn: state.mnevieAccount?.status === "authenticated",
+        anotherComputerLinked: Boolean(state.vaultLifecycle?.deviceSwitch.required),
+        previousDeviceLabel: state.vaultLifecycle?.deviceSwitch.currentHolderDeviceLabel ?? null,
+        emailForwardingAddress: null,
+      });
+    }
+    const wizardCard = renderDesktopOnboardingWizard(
+      desktopOnboardingWizardState,
+      (nextState) => {
+        desktopOnboardingWizardState = nextState;
+        if (currentState) render(currentState);
+      },
+      {
+        onSignIn: () => {
+          void bridge.mnevieAccount?.signIn?.().catch(reportAsyncUiError);
+        },
+        onOpenOrganizer: () => {
+          navigateTo({ kind: "overview" });
+        },
+        onFinish: () => {
+          desktopOnboardingDismissed = true;
+          if (currentState) render(currentState);
+        },
+      },
+    );
+    frag.appendChild(wizardCard);
+  }
   if (vl?.deviceSwitch.required) {
     const swBanner = document.createElement("div");
     swBanner.className = "banner error";
@@ -2312,6 +2350,37 @@ function renderConnectorDetailView(
     colBanner.append(colTitle, colBody, colActions);
     frag.appendChild(colBanner);
   }
+
+  if (!desktopOnboardingDismissed) {
+    if (!desktopOnboardingWizardState) {
+      desktopOnboardingWizardState = createInitialDesktopOnboardingState({
+        signedIn: state.mnevieAccount?.status === "authenticated",
+        anotherComputerLinked: Boolean(state.vaultLifecycle?.deviceSwitch.required),
+        previousDeviceLabel: state.vaultLifecycle?.deviceSwitch.currentHolderDeviceLabel ?? null,
+        emailForwardingAddress: null,
+      });
+    }
+    const wizardCard = renderDesktopOnboardingWizard(
+      desktopOnboardingWizardState,
+      (nextState) => {
+        desktopOnboardingWizardState = nextState;
+        if (currentState) render(currentState);
+      },
+      {
+        onSignIn: () => {
+          void bridge.mnevieAccount?.signIn?.().catch(reportAsyncUiError);
+        },
+        onOpenOrganizer: () => {
+          navigateTo({ kind: "overview" });
+        },
+        onFinish: () => {
+          desktopOnboardingDismissed = true;
+          if (currentState) render(currentState);
+        },
+      },
+    );
+    frag.appendChild(wizardCard);
+  }
   if (vl?.deviceSwitch.required) {
     const swBanner = document.createElement("div");
     swBanner.className = "banner error";
@@ -2628,6 +2697,37 @@ function renderFiltersView(state: AppUiState, connectorId: string): DocumentFrag
     colBanner.append(colTitle, colBody, colActions);
     frag.appendChild(colBanner);
   }
+
+  if (!desktopOnboardingDismissed) {
+    if (!desktopOnboardingWizardState) {
+      desktopOnboardingWizardState = createInitialDesktopOnboardingState({
+        signedIn: state.mnevieAccount?.status === "authenticated",
+        anotherComputerLinked: Boolean(state.vaultLifecycle?.deviceSwitch.required),
+        previousDeviceLabel: state.vaultLifecycle?.deviceSwitch.currentHolderDeviceLabel ?? null,
+        emailForwardingAddress: null,
+      });
+    }
+    const wizardCard = renderDesktopOnboardingWizard(
+      desktopOnboardingWizardState,
+      (nextState) => {
+        desktopOnboardingWizardState = nextState;
+        if (currentState) render(currentState);
+      },
+      {
+        onSignIn: () => {
+          void bridge.mnevieAccount?.signIn?.().catch(reportAsyncUiError);
+        },
+        onOpenOrganizer: () => {
+          navigateTo({ kind: "overview" });
+        },
+        onFinish: () => {
+          desktopOnboardingDismissed = true;
+          if (currentState) render(currentState);
+        },
+      },
+    );
+    frag.appendChild(wizardCard);
+  }
   if (vl?.deviceSwitch.required) {
     const swBanner = document.createElement("div");
     swBanner.className = "banner error";
@@ -2813,6 +2913,37 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
     colActions.appendChild(resolveBtn);
     colBanner.append(colTitle, colBody, colActions);
     frag.appendChild(colBanner);
+  }
+
+  if (!desktopOnboardingDismissed) {
+    if (!desktopOnboardingWizardState) {
+      desktopOnboardingWizardState = createInitialDesktopOnboardingState({
+        signedIn: state.mnevieAccount?.status === "authenticated",
+        anotherComputerLinked: Boolean(state.vaultLifecycle?.deviceSwitch.required),
+        previousDeviceLabel: state.vaultLifecycle?.deviceSwitch.currentHolderDeviceLabel ?? null,
+        emailForwardingAddress: null,
+      });
+    }
+    const wizardCard = renderDesktopOnboardingWizard(
+      desktopOnboardingWizardState,
+      (nextState) => {
+        desktopOnboardingWizardState = nextState;
+        if (currentState) render(currentState);
+      },
+      {
+        onSignIn: () => {
+          void bridge.mnevieAccount?.signIn?.().catch(reportAsyncUiError);
+        },
+        onOpenOrganizer: () => {
+          navigateTo({ kind: "overview" });
+        },
+        onFinish: () => {
+          desktopOnboardingDismissed = true;
+          if (currentState) render(currentState);
+        },
+      },
+    );
+    frag.appendChild(wizardCard);
   }
   if (vl?.deviceSwitch.required) {
     const swBanner = document.createElement("div");
