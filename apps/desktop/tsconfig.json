@@ -5,6 +5,7 @@
     "src/ui/renderer.ts",
     "src/ui/memory-explorer-view.ts",
     "src/ui/vault-backup-view.ts",
-    "src/ui/household-views.ts"
+    "src/ui/household-views.ts",
+    "src/ui/onboarding-wizard.ts"
   ]
 }
