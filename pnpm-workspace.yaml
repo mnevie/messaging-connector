@@ -19,6 +19,9 @@ allowBuilds:
 patchedDependencies:
   "@whiskeysockets/baileys@7.0.0-rc14": patches/@whiskeysockets__baileys@7.0.0-rc14.patch
 overrides:
+  "app-builder-lib@26.18.0>js-yaml": "4.3.3"
+  "builder-util@26.16.0>js-yaml": "4.3.3"
+  "dmg-builder@26.18.0>js-yaml": "4.3.3"
   "app-builder-lib@26.18.0>semver": "7.8.6"
   "electron-updater@6.8.11>semver": "7.8.6"
   "@mnevie/brain-actions": "file:vendor/mnevie-brain-actions-0.1.16.tgz"
