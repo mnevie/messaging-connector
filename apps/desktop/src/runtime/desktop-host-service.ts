@@ -3810,6 +3810,10 @@ export async function startDesktopHostService(
           }),
         deleteAccount: (input) =>
           runLifecycleAction(async () => {
+            await incomingInstances
+              .get("email")
+              ?.invokeAction("email_disconnect_account")
+              .catch(() => {});
             if (options.vaultLifecycleBridge) {
               const out = await options.vaultLifecycleBridge.deleteAccount(input);
               await clearMnevieCloudSession();

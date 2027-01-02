@@ -366,6 +366,7 @@ describe("DesktopHostService", () => {
         "apple-messages",
         "whatsapp",
         "google-messages",
+        "email",
       ]);
       expect(state.outgoing.map((s) => s.manifest.id)).toEqual(["local-brain"]);
       expect(state.incoming.every((s) => s.available && s.snapshot !== null)).toBe(true);

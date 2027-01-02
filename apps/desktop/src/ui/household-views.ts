@@ -620,6 +620,86 @@ export function renderHouseholdSourcesCard(params: {
           codeBox.append(lbl, codeVal);
           row.appendChild(codeBox);
         }
+      } else if (item.manifest.id === "email") {
+        let emailDraft = "";
+        let passDraft = "";
+        let providerDraft = "gmail";
+
+        const providerSelect = document.createElement("select");
+        providerSelect.dataset["input"] = "email-provider";
+        for (const [val, label] of [
+          ["gmail", "Gmail (App Password)"],
+          ["icloud", "iCloud Mail (App-Specific Password)"],
+          ["fastmail", "Fastmail (App Password)"],
+          ["custom", "Custom IMAP (TLS 993)"],
+        ] as const) {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = label;
+          providerSelect.appendChild(opt);
+        }
+        providerSelect.addEventListener("change", () => {
+          providerDraft = providerSelect.value;
+        });
+
+        const emailInput = document.createElement("input");
+        emailInput.type = "email";
+        emailInput.placeholder = "you@example.com";
+        emailInput.dataset["input"] = "email-address";
+        emailInput.addEventListener("input", () => {
+          emailDraft = emailInput.value;
+        });
+
+        const passInput = document.createElement("input");
+        passInput.type = "password";
+        passInput.placeholder = "App Password";
+        passInput.dataset["input"] = "email-app-password";
+        passInput.addEventListener("input", () => {
+          passDraft = passInput.value;
+        });
+
+        const connectImapBtn = document.createElement("button");
+        connectImapBtn.type = "button";
+        connectImapBtn.className = "btn primary";
+        connectImapBtn.textContent = "Connect IMAP";
+        connectImapBtn.dataset["action"] = "email-connect-imap";
+        connectImapBtn.addEventListener("click", () =>
+          params.onConnectorAction("email", "email_connect_imap", {
+            provider: providerDraft,
+            email: emailDraft,
+            password: passDraft,
+          }),
+        );
+
+        const msDeviceBtn = document.createElement("button");
+        msDeviceBtn.type = "button";
+        msDeviceBtn.className = "btn";
+        msDeviceBtn.textContent = "Microsoft OAuth2 (Device Code)";
+        msDeviceBtn.dataset["action"] = "email-ms-oauth-start";
+        msDeviceBtn.addEventListener("click", () =>
+          params.onConnectorAction("email", "email_ms_oauth_start", {
+            mode: "device_code",
+            headless: true,
+          }),
+        );
+
+        const syncBtn = document.createElement("button");
+        syncBtn.type = "button";
+        syncBtn.className = "btn";
+        syncBtn.textContent = "Sync Now";
+        syncBtn.dataset["action"] = "email-sync-now";
+        syncBtn.addEventListener("click", () =>
+          params.onConnectorAction("email", "sync_now", {}),
+        );
+
+        btnRow.append(
+          providerSelect,
+          emailInput,
+          passInput,
+          connectImapBtn,
+          msDeviceBtn,
+          syncBtn,
+        );
       } else {
         const startBtn = document.createElement("button");
         startBtn.type = "button";

@@ -1773,7 +1773,7 @@ function renderOverviewView(state: AppUiState): DocumentFragment {
         signedIn: state.mnevieAccount?.status === "authenticated",
         anotherComputerLinked: Boolean(state.vaultLifecycle?.deviceSwitch.required),
         previousDeviceLabel: state.vaultLifecycle?.deviceSwitch.currentHolderDeviceLabel ?? null,
-        emailForwardingAddress: null,
+        connectedEmailCount: directEmailAccountsCache.length,
       });
     }
     const wizardCard = renderDesktopOnboardingWizard(
@@ -2203,6 +2203,324 @@ function renderUiBlock(
   }
 }
 
+let directEmailProviderDraft = "gmail";
+let directEmailAddressDraft = "";
+let directEmailPasswordDraft = "";
+let directEmailCustomHostDraft = "";
+let directEmailCustomPortDraft = "993";
+let directEmailProtonBridgeDraft = false;
+let directEmailFeedback: { tone: "ok" | "error"; message: string } | null = null;
+let directEmailAccountsCache: Array<{
+  accountId: string;
+  provider: string;
+  authKind: string;
+  email: string;
+  imapHost: string;
+  imapPort: number;
+  syncMode: string;
+  status: string;
+  paused: boolean;
+  lastErrorMessage?: string | null;
+  todayStats?: { processedCount: number; skippedSecurityCount: number; skippedNewsletterCount: number };
+  dailyCap?: number;
+}> = [];
+let directEmailAccountsLoaded = false;
+
+function refreshDirectEmailAccounts(): void {
+  void bridge
+    .invokeAction("incoming", "email", "email_list_accounts", {})
+    .then((res) => {
+      directEmailAccountsLoaded = true;
+      if (res.ok && res.data && Array.isArray(res.data["accounts"])) {
+        directEmailAccountsCache = res.data["accounts"] as typeof directEmailAccountsCache;
+      }
+      if (currentState) render(currentState);
+    })
+    .catch(() => {});
+}
+
+function renderDirectEmailConnectorView(
+  slot: ConnectorSlotState,
+): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  if (!directEmailAccountsLoaded) {
+    refreshDirectEmailAccounts();
+  }
+
+  if (directEmailFeedback) {
+    const fb = document.createElement("div");
+    fb.className = `banner ${directEmailFeedback.tone === "ok" ? "ok" : "error"}`;
+    fb.textContent = directEmailFeedback.message;
+    frag.appendChild(fb);
+  }
+
+  const addCard = document.createElement("div");
+  addCard.className = "card";
+  const h2 = document.createElement("h2");
+  h2.textContent = "Add Email Account (Direct IMAP & Microsoft OAuth2)";
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent =
+    "Connects directly from your computer or appliance over TLS 993. Works 100% Local-Only with zero Mnevie Cloud relay.";
+  addCard.append(h2, sub);
+
+  const provRow = document.createElement("div");
+  provRow.className = "ui-form-field";
+  provRow.style.marginTop = "12px";
+  const provLbl = document.createElement("label");
+  provLbl.className = "ui-form-label";
+  provLbl.textContent = "Email Provider";
+  const provSelect = document.createElement("select");
+  provSelect.dataset["focusKey"] = "direct-email:provider";
+  for (const [val, label] of [
+    ["gmail", "Gmail (App Password)"],
+    ["icloud", "iCloud Mail (App-Specific Password)"],
+    ["microsoft", "Outlook / Microsoft 365 (Microsoft OAuth2)"],
+    ["fastmail", "Fastmail (App Password)"],
+    ["yahoo", "Yahoo Mail (App Password)"],
+    ["proton_bridge", "Proton Mail Bridge (Local 127.0.0.1)"],
+    ["custom", "Custom IMAP (TLS 993)"],
+  ] as const) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    provSelect.appendChild(opt);
+  }
+  provSelect.value = directEmailProviderDraft;
+  provSelect.addEventListener("change", () => {
+    directEmailProviderDraft = provSelect.value;
+    directEmailProtonBridgeDraft = provSelect.value === "proton_bridge";
+    directEmailFeedback = null;
+    if (currentState) render(currentState);
+  });
+  provRow.append(provLbl, provSelect);
+  addCard.appendChild(provRow);
+
+  if (directEmailProviderDraft === "microsoft") {
+    const msInfo = document.createElement("div");
+    msInfo.className = "sub";
+    msInfo.style.marginTop = "8px";
+    msInfo.textContent =
+      "Authorizes read-only IMAP (XOAUTH2) on outlook.office365.com:993 via PKCE loopback. Tokens are sealed in your local keychain.";
+    const msBtn = document.createElement("button");
+    msBtn.type = "button";
+    msBtn.className = "btn primary";
+    msBtn.style.marginTop = "10px";
+    msBtn.textContent = "Sign in with Microsoft ↗";
+    msBtn.dataset["focusKey"] = "direct-email:ms-oauth";
+    msBtn.addEventListener("click", () => {
+      directEmailFeedback = null;
+      void bridge
+        .invokeAction("incoming", "email", "email_ms_oauth_start", {})
+        .then((res) => {
+          if (res.ok) {
+            directEmailFeedback = {
+              tone: "ok",
+              message: "Microsoft mailbox connected via OAuth2 (XOAUTH2).",
+            };
+            refreshDirectEmailAccounts();
+          } else {
+            directEmailFeedback = {
+              tone: "error",
+              message: res.errorMessage ?? res.errorCode ?? "Microsoft sign-in failed.",
+            };
+            if (currentState) render(currentState);
+          }
+        })
+        .catch(reportAsyncUiError);
+    });
+    addCard.append(msInfo, msBtn);
+  } else {
+    const emailRow = document.createElement("div");
+    emailRow.className = "ui-form-field";
+    const emailLbl = document.createElement("label");
+    emailLbl.className = "ui-form-label";
+    emailLbl.textContent = "Email Address";
+    const emailIn = document.createElement("input");
+    emailIn.type = "email";
+    emailIn.placeholder = "you@example.com";
+    emailIn.value = directEmailAddressDraft;
+    emailIn.dataset["focusKey"] = "direct-email:address";
+    emailIn.addEventListener("input", () => {
+      directEmailAddressDraft = emailIn.value;
+    });
+    emailRow.append(emailLbl, emailIn);
+
+    const passRow = document.createElement("div");
+    passRow.className = "ui-form-field";
+    const passLbl = document.createElement("label");
+    passLbl.className = "ui-form-label";
+    passLbl.textContent =
+      directEmailProviderDraft === "icloud" ? "App-Specific Password" : "App Password";
+    const passIn = document.createElement("input");
+    passIn.type = "password";
+    passIn.placeholder = "xxxx xxxx xxxx xxxx";
+    passIn.value = directEmailPasswordDraft;
+    passIn.dataset["focusKey"] = "direct-email:password";
+    passIn.addEventListener("input", () => {
+      directEmailPasswordDraft = passIn.value;
+    });
+    passRow.append(passLbl, passIn);
+    addCard.append(emailRow, passRow);
+
+    if (directEmailProviderDraft === "custom" || directEmailProviderDraft === "proton_bridge") {
+      const hostRow = document.createElement("div");
+      hostRow.className = "ui-form-field";
+      const hostLbl = document.createElement("label");
+      hostLbl.className = "ui-form-label";
+      hostLbl.textContent = "IMAP Host & Port";
+      const hostIn = document.createElement("input");
+      hostIn.type = "text";
+      hostIn.placeholder = directEmailProtonBridgeDraft ? "127.0.0.1" : "imap.example.com";
+      hostIn.value = directEmailCustomHostDraft;
+      hostIn.addEventListener("input", () => {
+        directEmailCustomHostDraft = hostIn.value;
+      });
+      const portIn = document.createElement("input");
+      portIn.type = "number";
+      portIn.value = directEmailCustomPortDraft;
+      portIn.addEventListener("input", () => {
+        directEmailCustomPortDraft = portIn.value;
+      });
+      hostRow.append(hostLbl, hostIn, portIn);
+      addCard.appendChild(hostRow);
+    }
+
+    const connectBtn = document.createElement("button");
+    connectBtn.type = "button";
+    connectBtn.className = "btn primary";
+    connectBtn.style.marginTop = "10px";
+    connectBtn.textContent = "Test & Connect Mailbox";
+    connectBtn.dataset["focusKey"] = "direct-email:connect-imap";
+    connectBtn.addEventListener("click", () => {
+      directEmailFeedback = null;
+      void bridge
+        .invokeAction("incoming", "email", "email_connect_imap", {
+          provider: directEmailProviderDraft,
+          email: directEmailAddressDraft,
+          password: directEmailPasswordDraft,
+          ...(directEmailCustomHostDraft.trim()
+            ? { imapHost: directEmailCustomHostDraft.trim() }
+            : {}),
+          ...(directEmailCustomPortDraft.trim()
+            ? { imapPort: Number(directEmailCustomPortDraft) }
+            : {}),
+          allowLoopbackBridge: directEmailProtonBridgeDraft,
+        })
+        .then((res) => {
+          if (res.ok) {
+            directEmailPasswordDraft = "";
+            directEmailFeedback = {
+              tone: "ok",
+              message: "Mailbox connected and sealed in local keychain.",
+            };
+            refreshDirectEmailAccounts();
+          } else {
+            directEmailFeedback = {
+              tone: "error",
+              message: res.errorMessage ?? res.errorCode ?? "Connection failed.",
+            };
+            if (currentState) render(currentState);
+          }
+        })
+        .catch(reportAsyncUiError);
+    });
+    addCard.appendChild(connectBtn);
+  }
+  frag.appendChild(addCard);
+
+  const acctsCard = document.createElement("div");
+  acctsCard.className = "card";
+  const acctsHeader = document.createElement("div");
+  acctsHeader.className = "card-header";
+  const acctsH2 = document.createElement("h2");
+  acctsH2.textContent = `Connected Mailboxes (${directEmailAccountsCache.length})`;
+  const syncAllBtn = document.createElement("button");
+  syncAllBtn.type = "button";
+  syncAllBtn.className = "btn";
+  syncAllBtn.textContent = "Sync Now";
+  syncAllBtn.dataset["focusKey"] = "direct-email:sync-now";
+  syncAllBtn.disabled = directEmailAccountsCache.length === 0;
+  syncAllBtn.addEventListener("click", () => {
+    void bridge
+      .invokeAction("incoming", "email", "email_sync_now", {})
+      .then(() => {
+        directEmailFeedback = { tone: "ok", message: "Email sync completed." };
+        refreshDirectEmailAccounts();
+      })
+      .catch(reportAsyncUiError);
+  });
+  acctsHeader.append(acctsH2, syncAllBtn);
+  acctsCard.appendChild(acctsHeader);
+
+  if (directEmailAccountsCache.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "sub";
+    const statusText = slot.snapshot?.statusLabel ?? "No mailboxes connected";
+    empty.textContent =
+      statusText === "No mailboxes connected"
+        ? "No email accounts connected yet."
+        : statusText;
+    acctsCard.appendChild(empty);
+  } else {
+    for (const acct of directEmailAccountsCache) {
+      const row = document.createElement("div");
+      row.className = "step-item";
+      row.style.marginTop = "8px";
+      const title = document.createElement("div");
+      title.style.fontWeight = "600";
+      title.textContent = `${acct.email} (${acct.authKind === "microsoft_oauth2" ? "Microsoft OAuth2" : "IMAP"})`;
+      const meta = document.createElement("div");
+      meta.className = "sub";
+      meta.textContent = `${acct.status} · ${acct.syncMode} · ${acct.todayStats?.processedCount ?? 0}/${acct.dailyCap ?? 150} today`;
+      const actions = document.createElement("div");
+      actions.className = "row";
+      actions.style.marginTop = "6px";
+
+      const pauseBtn = document.createElement("button");
+      pauseBtn.type = "button";
+      pauseBtn.className = "btn";
+      pauseBtn.textContent = acct.paused ? "Resume" : "Pause";
+      pauseBtn.addEventListener("click", () => {
+        void bridge
+          .invokeAction(
+            "incoming",
+            "email",
+            acct.paused ? "email_resume_account" : "email_pause_account",
+            { accountId: acct.accountId },
+          )
+          .then(() => refreshDirectEmailAccounts())
+          .catch(reportAsyncUiError);
+      });
+
+      const discBtn = document.createElement("button");
+      discBtn.type = "button";
+      discBtn.className = "btn danger";
+      discBtn.textContent = "Disconnect & Wipe Key";
+      discBtn.addEventListener("click", () => {
+        void bridge
+          .invokeAction("incoming", "email", "email_disconnect_account", {
+            accountId: acct.accountId,
+          })
+          .then(() => {
+            directEmailFeedback = {
+              tone: "ok",
+              message: `Disconnected ${acct.email} and wiped local credentials.`,
+            };
+            refreshDirectEmailAccounts();
+          })
+          .catch(reportAsyncUiError);
+      });
+
+      actions.append(pauseBtn, discBtn);
+      row.append(title, meta, actions);
+      acctsCard.appendChild(row);
+    }
+  }
+  frag.appendChild(acctsCard);
+  return frag;
+}
+
 function renderConnectorDetailView(
   state: AppUiState,
   direction: ConnectorDirection,
@@ -2264,6 +2582,11 @@ function renderConnectorDetailView(
     header.appendChild(headerActions);
   }
   frag.appendChild(header);
+
+  if (direction === "incoming" && slot.manifest.id === "email" && slot.available) {
+    frag.appendChild(renderDirectEmailConnectorView(slot));
+    return frag;
+  }
 
   const mnevieAcct = state.mnevieAccount;
   if (mnevieAcct && mnevieAcct.status !== "authenticated") {
@@ -2357,7 +2680,7 @@ function renderConnectorDetailView(
         signedIn: state.mnevieAccount?.status === "authenticated",
         anotherComputerLinked: Boolean(state.vaultLifecycle?.deviceSwitch.required),
         previousDeviceLabel: state.vaultLifecycle?.deviceSwitch.currentHolderDeviceLabel ?? null,
-        emailForwardingAddress: null,
+        connectedEmailCount: directEmailAccountsCache.length,
       });
     }
     const wizardCard = renderDesktopOnboardingWizard(
@@ -2704,7 +3027,7 @@ function renderFiltersView(state: AppUiState, connectorId: string): DocumentFrag
         signedIn: state.mnevieAccount?.status === "authenticated",
         anotherComputerLinked: Boolean(state.vaultLifecycle?.deviceSwitch.required),
         previousDeviceLabel: state.vaultLifecycle?.deviceSwitch.currentHolderDeviceLabel ?? null,
-        emailForwardingAddress: null,
+        connectedEmailCount: directEmailAccountsCache.length,
       });
     }
     const wizardCard = renderDesktopOnboardingWizard(
@@ -2921,7 +3244,7 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
         signedIn: state.mnevieAccount?.status === "authenticated",
         anotherComputerLinked: Boolean(state.vaultLifecycle?.deviceSwitch.required),
         previousDeviceLabel: state.vaultLifecycle?.deviceSwitch.currentHolderDeviceLabel ?? null,
-        emailForwardingAddress: null,
+        connectedEmailCount: directEmailAccountsCache.length,
       });
     }
     const wizardCard = renderDesktopOnboardingWizard(

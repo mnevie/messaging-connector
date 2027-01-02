@@ -19,6 +19,12 @@
       "package": "@mnevie/incoming-google-messages",
       "enabled": true,
       "config": {}
+    },
+    {
+      "id": "email",
+      "package": "@mnevie/incoming-email",
+      "enabled": true,
+      "config": {}
     }
   ],
   "outgoing": [
@@ -46,6 +52,11 @@
     },
     {
       "incomingId": "google-messages",
+      "outgoingId": "local-brain",
+      "enabled": true
+    },
+    {
+      "incomingId": "email",
       "outgoingId": "local-brain",
       "enabled": true
     }
