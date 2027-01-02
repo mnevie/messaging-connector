@@ -30,6 +30,7 @@ describe("@mnevie/incoming-email App Password auth & multi-account SecretStore (
       allowLoopbackBridge: false,
       email: "alex@example.com",
       password: "bad-pass",
+      lookupAll: async () => [{ address: "142.250.190.109", family: 4 }],
     });
     expect(failRes.ok).toBe(false);
     if (!failRes.ok) {
@@ -46,6 +47,7 @@ describe("@mnevie/incoming-email App Password auth & multi-account SecretStore (
       allowLoopbackBridge: false,
       email: "alex@example.com",
       password: "good-app-password",
+      lookupAll: async () => [{ address: "142.250.190.109", family: 4 }],
     });
     expect(okRes.ok).toBe(true);
 

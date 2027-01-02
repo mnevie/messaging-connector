@@ -103,6 +103,7 @@ describe("@mnevie/incoming-email plugin lifecycle & zero-PII diagnostics (pure)"
     const instance = new EmailIncomingInstance(ctx, {
       imapAdapter: adapter,
       now: () => Date.parse("2026-12-10T16:05:00.000Z"),
+      lookupAll: async () => [{ address: "142.250.190.109", family: 4 }],
     });
     const received: NormalizedIncomingEvent[] = [];
     instance.onEvents((evts) => {

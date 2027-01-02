@@ -190,6 +190,7 @@ describe("Direct Email -> Local Brain E2E & ADR 008 Multi-User Isolation", () =>
     const emailInstance = new EmailIncomingInstance(emailCtx, {
       imapAdapter: adapter,
       now: () => Date.parse("2026-12-10T14:05:00.000Z"),
+      lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
     });
 
     const brainOutCtx = makeTestCtx("local-brain", makeTempDir(), {
@@ -291,9 +292,11 @@ describe("Direct Email -> Local Brain E2E & ADR 008 Multi-User Isolation", () =>
 
     const instA = new EmailIncomingInstance(ctxA, {
       imapAdapter: makeMemberAdapter("alice-contact@example.com", "Alice Note"),
+      lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
     });
     const instB = new EmailIncomingInstance(ctxB, {
       imapAdapter: makeMemberAdapter("bob-contact@example.com", "Bob Note"),
+      lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
     });
 
     await instA.start();

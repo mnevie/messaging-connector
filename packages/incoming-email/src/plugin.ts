@@ -29,6 +29,7 @@ import {
 } from "./auth/secret-store.js";
 import {
   EMAIL_PROVIDER_PRESETS,
+  type LookupAllFn,
   discoverImapEndpointForEmail,
   validateImapHostAndTls,
 } from "./presets.js";
@@ -90,6 +91,7 @@ export interface EmailIncomingDeps {
   imapAdapter?: ImapClientAdapter;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  lookupAll?: LookupAllFn;
 }
 
 export class EmailIncomingInstance implements IncomingConnectorInstance {
@@ -99,6 +101,7 @@ export class EmailIncomingInstance implements IncomingConnectorInstance {
   private readonly imapAdapter: ImapClientAdapter;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly lookupAll?: LookupAllFn;
 
   private readonly stateListeners = new Set<(snapshot: ConnectorSnapshot) => void>();
   private readonly eventListeners = new Set<
@@ -129,6 +132,7 @@ export class EmailIncomingInstance implements IncomingConnectorInstance {
     this.imapAdapter = deps.imapAdapter ?? new ImapFlowClientAdapter();
     this.fetchImpl = deps.fetchImpl ?? fetch;
     this.now = deps.now ?? (() => Date.now());
+    this.lookupAll = deps.lookupAll;
 
     this.filters = {
       getFilterState: () => this.buildFilterState(),
@@ -489,6 +493,7 @@ export class EmailIncomingInstance implements IncomingConnectorInstance {
           allowLoopbackBridge,
           email: input.email,
           password: input.password,
+          lookupAll: this.lookupAll,
         });
 
         if (!probe.ok) {

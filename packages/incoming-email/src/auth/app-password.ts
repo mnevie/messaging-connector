@@ -1,6 +1,6 @@
 import type { ImapClientAdapter } from "../sync/imap-client-adapter.js";
 import type { EmailFolderInfo, EmailProviderId } from "../types.js";
-import { resolveAndValidateImapHost } from "../presets.js";
+import { type LookupAllFn, resolveAndValidateImapHost } from "../presets.js";
 
 export interface AppPasswordProbeResult {
   ok: true;
@@ -115,6 +115,7 @@ export async function verifyAppPasswordConnection(params: {
   email: string;
   password: string;
   timeoutMs?: number;
+  lookupAll?: LookupAllFn;
 }): Promise<AppPasswordProbeResult | AppPasswordProbeFailure> {
   const email = params.email.trim().toLowerCase();
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -133,12 +134,15 @@ export async function verifyAppPasswordConnection(params: {
     };
   }
 
-  const hostValidation = await resolveAndValidateImapHost({
-    host: params.host,
-    port: params.port,
-    secure: params.secure,
-    allowLoopbackBridge: params.allowLoopbackBridge,
-  });
+  const hostValidation = await resolveAndValidateImapHost(
+    {
+      host: params.host,
+      port: params.port,
+      secure: params.secure,
+      allowLoopbackBridge: params.allowLoopbackBridge,
+    },
+    { lookupAll: params.lookupAll },
+  );
   if (!hostValidation.ok) {
     return {
       ok: false,
