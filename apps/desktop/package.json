@@ -31,6 +31,7 @@
     "@mnevie/connector-core": "workspace:*",
     "@mnevie/connector-kit": "0.2.0",
     "@mnevie/incoming-apple-messages": "workspace:*",
+    "@mnevie/incoming-email": "workspace:*",
     "@mnevie/incoming-google-messages": "workspace:*",
     "@mnevie/incoming-whatsapp": "workspace:*",
     "@mnevie/ingestion-client": "0.2.0",

@@ -18,6 +18,7 @@ export const ALLOWED_MNEVIE_PACKAGES = new Set([
   "@mnevie/brain-context",
   "@mnevie/outgoing-local-brain",
   "@mnevie/incoming-apple-messages",
+  "@mnevie/incoming-email",
   "@mnevie/incoming-whatsapp",
   "@mnevie/incoming-google-messages",
   "@mnevie/messaging-connector",

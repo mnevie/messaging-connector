@@ -94,6 +94,15 @@ export const ALLOWLISTED_CONNECTOR_ACTIONS = [
   "disconnect",
   "set_chat_filter",
   "sync_now",
+  "email_list_accounts",
+  "email_connect_imap",
+  "email_ms_oauth_start",
+  "email_ms_oauth_poll",
+  "email_ms_oauth_cancel",
+  "email_update_settings",
+  "email_pause_account",
+  "email_resume_account",
+  "email_disconnect_account",
 ] as const;
 
 export type AllowlistedConnectorAction = (typeof ALLOWLISTED_CONNECTOR_ACTIONS)[number];
@@ -575,6 +584,75 @@ function createDefaultConnectorProvider(): ProfileConnectorProvider {
       }
       if (action === "sync_now") {
         return { ok: true, status: item.status, data: { syncedAtIso: new Date().toISOString() } };
+      }
+      if (action === "email_list_accounts") {
+        return { ok: true, status: item.status, data: { accounts: [] } };
+      }
+      if (action === "email_connect_imap") {
+        const email = typeof payload["email"] === "string" ? payload["email"].trim().toLowerCase() : "";
+        if (!email) {
+          return { ok: false, error: "Email address is required." };
+        }
+        item.enabled = true;
+        item.status = "connected";
+        item.statusLabel = "Connected";
+        return {
+          ok: true,
+          status: item.status,
+          data: {
+            account: {
+              accountId: `email_${crypto.randomBytes(4).toString("hex")}`,
+              provider: typeof payload["provider"] === "string" ? payload["provider"] : "custom",
+              authKind: "app_password",
+              email,
+              status: "connected",
+            },
+          },
+        };
+      }
+      if (action === "email_ms_oauth_start") {
+        const code = `${crypto.randomBytes(2).toString("hex").toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+        return {
+          ok: true,
+          status: "connecting",
+          data: {
+            mode: "device_code",
+            flow: {
+              flowId: `ms_dev_${crypto.randomBytes(4).toString("hex")}`,
+              userCode: code,
+              verificationUri: "https://microsoft.com/devicelogin",
+              expiresAtIso: new Date(Date.now() + 900_000).toISOString(),
+              intervalSec: 5,
+              status: "pending",
+            },
+          },
+        };
+      }
+      if (action === "email_ms_oauth_poll") {
+        return {
+          ok: true,
+          status: item.status,
+          data: {
+            flow: {
+              flowId: typeof payload["flowId"] === "string" ? payload["flowId"] : "",
+              status: "pending",
+              intervalSec: 5,
+            },
+          },
+        };
+      }
+      if (
+        action === "email_ms_oauth_cancel" ||
+        action === "email_update_settings" ||
+        action === "email_pause_account" ||
+        action === "email_resume_account" ||
+        action === "email_disconnect_account"
+      ) {
+        if (action === "email_disconnect_account" && !payload["accountId"]) {
+          item.status = "disconnected";
+          item.statusLabel = "Disconnected";
+        }
+        return { ok: true, status: item.status };
       }
       return { ok: false, error: "Unsupported connector action." };
     },
@@ -2119,6 +2197,9 @@ export class DaemonWebApiServer {
           this.sendError(res, 400, "invalid_filter_mode", 'Filter mode must be "opt_in" or "opt_out".');
           return;
         }
+      } else if (typedAction === "email_connect_imap") {
+        this.requireString(payload["email"], "payload.email");
+        this.requireString(payload["password"], "payload.password");
       }
 
       const result = await this.connectorProvider.executeConnectorAction({

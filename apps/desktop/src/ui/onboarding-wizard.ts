@@ -224,9 +224,9 @@ export function renderDesktopOnboardingWizard(
     const emailCard = document.createElement("div");
     emailCard.className = "step-item";
     emailCard.textContent =
-      state.cloudChoice === "cloud"
-        ? `Email (Email Forwarding): ${state.emailForwardingAddress ?? "inbox@in.mnevie.com"}`
-        : "Email (Email Forwarding): Email Forwarding uses Mnevie Cloud — connect a Mnevie account later in Settings";
+      state.connectedEmailCount > 0
+        ? `Email (Direct IMAP & Outlook): ${state.connectedEmailCount} mailbox(es) connected ✓`
+        : "Email (Direct IMAP & Outlook): Connect Gmail, iCloud, Outlook/M365, Fastmail, or custom IMAP locally (Local-Only Ready)";
 
     sourcesGrid.append(appleCard, waCard, gmCard, emailCard);
 

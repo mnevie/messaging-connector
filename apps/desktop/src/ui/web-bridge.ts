@@ -8,7 +8,16 @@ export type AllowlistedConnectorAction =
   | "pair_with_phone_code"
   | "disconnect"
   | "set_chat_filter"
-  | "sync_now";
+  | "sync_now"
+  | "email_list_accounts"
+  | "email_connect_imap"
+  | "email_ms_oauth_start"
+  | "email_ms_oauth_poll"
+  | "email_ms_oauth_cancel"
+  | "email_update_settings"
+  | "email_pause_account"
+  | "email_resume_account"
+  | "email_disconnect_account";
 
 export type WebContentFreeDomain =
   | "health"

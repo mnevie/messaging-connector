@@ -24,7 +24,7 @@ export interface DesktopOnboardingWizardState {
   backupPasswordSet: boolean;
   backupDeferred: boolean;
   appleMessagesFdaGranted: boolean;
-  emailForwardingAddress: string | null;
+  connectedEmailCount: number;
   chatFilter: DesktopChatFilterChoice;
   localOcrEnabled: boolean;
   calendarConnected: boolean;
@@ -48,7 +48,7 @@ export function createInitialDesktopOnboardingState(
     backupPasswordSet: false,
     backupDeferred: false,
     appleMessagesFdaGranted: false,
-    emailForwardingAddress: "inbox+setup@in.mnevie.com",
+    connectedEmailCount: 0,
     chatFilter: "opt_out",
     localOcrEnabled: true,
     calendarConnected: false,
